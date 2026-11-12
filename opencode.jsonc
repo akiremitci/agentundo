@@ -1,0 +1,6 @@
+{
+  // Author: Ahmet Kiremitci
+  // License: Apache-2.0 (SPDX-License-Identifier: Apache-2.0)
+  "$schema": "https://opencode.ai/config.json",
+  "default_agent": "agentundo-orchestrator"
+}
