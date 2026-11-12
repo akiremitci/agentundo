@@ -1,0 +1,118 @@
+/**
+ * Copyright (c) 2026 Ahmet Kiremitci.
+ * Licensed under the Apache License, Version 2.0.
+ *
+ * File: tokens.css
+ * Author: Ahmet Kiremitci
+ * Description: Design tokens for the white, gray and light orange AgentUndo theme
+ */
+
+/*
+ * Color policy: neutral whites and grays plus one light orange accent family.
+ * Purple, neon and saturated accents are intentionally excluded so the desktop
+ * chrome stays calm next to the user's source code.
+ */
+:root {
+    color-scheme: light;
+
+    --au-white: #ffffff;
+    --au-gray-50: #fafafa;
+    --au-gray-100: #f4f4f5;
+    --au-gray-200: #e8e8ea;
+    --au-gray-300: #d7d7db;
+    --au-gray-400: #b5b5bb;
+    --au-gray-500: #8b8b93;
+    --au-gray-600: #64646c;
+    --au-gray-700: #47474e;
+    --au-gray-800: #303035;
+    --au-gray-900: #1e1e21;
+
+    --au-accent-50: #fff8f0;
+    --au-accent-100: #ffedda;
+    --au-accent-200: #ffdbb8;
+    --au-accent-300: #ffc38c;
+    --au-accent-400: #ffa65c;
+    --au-accent-500: #f68b2c;
+    --au-accent-600: #db7115;
+    --au-accent-700: #b2570a;
+
+    /* Semantic surfaces and text */
+    --au-bg: var(--au-gray-50);
+    --au-surface: var(--au-white);
+    --au-surface-muted: var(--au-gray-100);
+    --au-surface-raised: var(--au-white);
+    --au-border: var(--au-gray-200);
+    --au-border-strong: var(--au-gray-300);
+    --au-text: var(--au-gray-900);
+    --au-text-muted: var(--au-gray-600);
+    --au-text-subtle: var(--au-gray-500);
+
+    /* Accent usage */
+    --au-accent: var(--au-accent-500);
+    --au-accent-hover: var(--au-accent-600);
+    --au-accent-text: var(--au-accent-700);
+    --au-accent-soft: var(--au-accent-50);
+    --au-accent-soft-border: var(--au-accent-200);
+    --au-on-accent: var(--au-white);
+    --au-focus-ring: rgb(246 139 44 / 45%);
+
+    /* Typography */
+    --au-font-sans:
+        'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial,
+        sans-serif;
+    --au-font-mono: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace;
+    --au-text-xs: 0.75rem;
+    --au-text-sm: 0.8125rem;
+    --au-text-base: 0.9375rem;
+    --au-text-lg: 1.0625rem;
+    --au-text-xl: 1.5rem;
+    --au-text-2xl: 1.875rem;
+    --au-leading-tight: 1.25;
+    --au-leading-normal: 1.55;
+
+    /* Spacing scale */
+    --au-space-1: 0.25rem;
+    --au-space-2: 0.5rem;
+    --au-space-3: 0.75rem;
+    --au-space-4: 1rem;
+    --au-space-5: 1.5rem;
+    --au-space-6: 2rem;
+    --au-space-7: 3rem;
+
+    /* Shape and depth */
+    --au-radius-sm: 4px;
+    --au-radius-md: 8px;
+    --au-radius-lg: 12px;
+    --au-radius-pill: 999px;
+    --au-shadow-sm: 0 1px 2px rgb(30 30 33 / 6%);
+    --au-shadow-md: 0 6px 18px rgb(30 30 33 / 8%);
+
+    /* Fixed shell metrics */
+    --au-sidebar-width: 15.5rem;
+    --au-header-height: 3.75rem;
+}
+
+[data-theme='dark'] {
+    color-scheme: dark;
+
+    --au-bg: #131315;
+    --au-surface: #1b1b1e;
+    --au-surface-muted: #232326;
+    --au-surface-raised: #202023;
+    --au-border: #2e2e33;
+    --au-border-strong: #3a3a40;
+    --au-text: #ececee;
+    --au-text-muted: #a5a5ad;
+    --au-text-subtle: #85858d;
+
+    --au-accent: var(--au-accent-400);
+    --au-accent-hover: var(--au-accent-300);
+    --au-accent-text: var(--au-accent-300);
+    --au-accent-soft: rgb(246 139 44 / 12%);
+    --au-accent-soft-border: rgb(246 139 44 / 30%);
+    --au-on-accent: #241505;
+    --au-focus-ring: rgb(255 166 92 / 55%);
+
+    --au-shadow-sm: 0 1px 2px rgb(0 0 0 / 40%);
+    --au-shadow-md: 0 6px 18px rgb(0 0 0 / 45%);
+}
