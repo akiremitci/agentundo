@@ -1,0 +1,37 @@
+# Copyright (c) 2026 Ahmet Kiremitci.
+# Licensed under the Apache License, Version 2.0.
+#
+# File: Cargo.toml
+# Author: Ahmet Kiremitci
+# Description: Manifest of the AgentUndo Tauri 2 desktop shell
+
+[package]
+name = "agentundo-app"
+version = "0.1.0-alpha"
+edition = "2021"
+license = "Apache-2.0"
+authors = ["Ahmet Kiremitci"]
+description = "Tauri 2 desktop shell and IPC surface for AgentUndo"
+publish = false
+
+[lib]
+name = "agentundo_app"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+agentundo-core = { path = "../crates/core", version = "0.1.0" }
+agentundo-storage = { path = "../crates/storage", version = "0.1.0" }
+serde = { version = "1", features = ["derive"] }
+tauri = { version = "2", features = [] }
+
+[dev-dependencies]
+# Verifies that the serialised IPC payloads match `ui/src/ipc/types.ts`.
+serde_json = "1"
+
+[features]
+# Enabled by the Tauri CLI for release builds so the frontend is embedded
+# instead of loaded from the dev server.
+custom-protocol = ["tauri/custom-protocol"]
