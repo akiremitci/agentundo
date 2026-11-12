@@ -6,116 +6,101 @@
 // Description: Recovery Engine error types
 
 //! Strict error types for the Recovery Engine.
-//! No fuzzy patching, no estimation. If a match cannot be verified exactly,
-//! a Conflict or Mismatch error is returned.
+//!
+//! No fuzzy patching and no estimation: if a state cannot be verified exactly,
+//! the engine reports a conflict or a mismatch instead of guessing.
 
+use agentundo_core::CoreError;
+use agentundo_storage::StorageError;
 use thiserror::Error;
 
-/// Recovery engine operation errors.
-#[derive(Debug, thiserror::Error)]
+/// Errors produced by recovery planning and application.
+#[derive(Debug, Error)]
 pub enum RecoveryError {
-    /// The context around a hunk didn't match exactly.
-    /// Indicates the file has been modified since the snapshot was taken,
-    /// or another agent/user made changes that conflict with the expected context.
+    /// The context around a change no longer matches the file.
+    #[error("context mismatch: {message}")]
     ContextMismatch {
-        /// Description of the mismatch
+        /// Description of the mismatch.
         message: String,
     },
-    /// A hunk conflicts with existing unmanaged edits in the file.
-    /// Safe merge is impossible; the file has been modified in overlapping ways.
+    /// The operation conflicts with unmanaged edits.
+    #[error("conflict: {message}")]
     Conflict {
-        /// Description of the conflict
+        /// Description of the conflict.
         message: String,
     },
-    /// Attempted operation cannot be applied because the target state is ambiguous.
+    /// The requested state is ambiguous and cannot be verified.
+    #[error("ambiguous state: {message}")]
     AmbiguousState {
-        /// Description of why the state is ambiguous
+        /// Why the state is ambiguous.
         message: String,
     },
-    /// The operation was rollback'd due to an error during application
+    /// The operation was rolled back after a failure.
+    #[error("rolled back: {message}")]
     RolledBack {
-        /// What was rolled back
+        /// What was rolled back.
         message: String,
     },
-    /// The operation failed and cannot be automatically recovered
+    /// The operation failed and cannot be recovered automatically.
+    #[error("failed: {message}")]
     Failed {
-        /// Error description
+        /// Error description.
         message: String,
     },
-    /// Attempted to apply a hunk to binary content without proper handling
+    /// Binary content cannot be handled by the requested operation.
+    #[error("binary mismatch: {message}")]
     BinaryMismatch {
-        /// Message describing the binary handling issue
+        /// Description of the binary handling issue.
         message: String,
     },
-    /// The hunk range is invalid or out of bounds
+    /// A change range is invalid.
+    #[error("invalid hunk: {message}")]
     InvalidHunk {
-        /// Description of the invalid hunk
+        /// Description of the invalid hunk.
         message: String,
     },
-    /// Journal operation failed — database corruption or concurrent modification
+    /// The recovery journal rejected the operation.
+    #[error("journal error: {message}")]
     JournalError {
-        /// Journal error description
+        /// Journal error description.
         message: String,
     },
-    /// Required path is outside the project root (path traversal attempt)
+    /// A path escapes the canonical project root.
+    #[error("path escape: {path}")]
     PathEscape {
-        /// Path that escaped the root
+        /// Path that escaped the root.
         path: String,
     },
-    /// Symlink swap detected — target file is a symlink
+    /// A symlink was found in the path chain and was not followed.
+    #[error("symlink detected: {path}")]
     SymlinkDetected {
-        /// Path where symlink was detected
+        /// Path where the symlink was detected.
         path: String,
     },
-    /// File permission cannot be preserved or restored
+    /// A file permission cannot be preserved or restored.
+    #[error("permission error: {message}")]
     PermissionError {
-        /// Permission description
+        /// Permission description.
         message: String,
     },
-    /// File size exceeds the allowed threshold for the operation
+    /// A file exceeds the configured size limit.
+    #[error("oversized file: {size} bytes (max: {max})")]
     OversizedFile {
-        /// Actual file size
+        /// Actual file size.
         size: u64,
-        /// Allowed maximum size
+        /// Allowed maximum size.
         max: u64,
     },
+    /// A storage repository reported a failure.
+    #[error("storage error: {0}")]
+    Storage(#[from] StorageError),
+    /// A core contract reported a failure.
+    #[error("core error: {0}")]
+    Core(#[from] CoreError),
+    /// A filesystem operation failed.
+    #[error("i/o error: {0}")]
+    Io(#[from] std::io::Error),
 }
 
-/// Result type alias for recovery operations
+/// Result type alias for recovery operations.
 pub type RecoveryResult<T> = std::result::Result<T, RecoveryError>;
-
-/// Apply result as specified in the Phase 2 plan
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ApplyResult {
-    /// Operation applied successfully
-    Applied,
-    /// Operation resulted in conflict — no changes applied
-    Conflict,
-    /// Operation was rollback'd due to error during application
-    RolledBack,
-    /// Operation failed — cannot be automatically recovered
-    Failed,
-}
-
-impl std::fmt::Display for RecoveryError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            RecoveryError::ContextMismatch { message } => write!(f, "context mismatch: {}", message),
-            RecoveryError::Conflict { message } => write!(f, "conflict: {}", message),
-            RecoveryError::AmbiguousState { message } => write!(f, "ambiguous state: {}", message),
-            RecoveryError::RolledBack { message } => write!(f, "rolled back: {}", message),
-            RecoveryError::Failed { message } => write!(f, "failed: {}", message),
-            RecoveryError::BinaryMismatch { message } => write!(f, "binary mismatch: {}", message),
-            RecoveryError::InvalidHunk { message } => write!(f, "invalid hunk: {}", message),
-            RecoveryError::JournalError { message } => write!(f, "journal error: {}", message),
-            RecoveryError::PathEscape { path } => write!(f, "path escape: {}", path),
-            RecoveryError::SymlinkDetected { path } => write!(f, "symlink detected: {}", path),
-            RecoveryError::PermissionError { message } => write!(f, "permission error: {}", message),
-            RecoveryError::OversizedFile { size, max } => {
-                write!(f, "oversized file: {} bytes (max: {})", size, max)
-            }
-        }
-    }
-}
-
-impl std::error::Error for RecoveryError {}

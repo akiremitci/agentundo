@@ -39,6 +39,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "agentundo-diff"
+version = "0.1.0"
+dependencies = [
+ "agentundo-core",
+]
+
+[[package]]
+name = "agentundo-recovery"
+version = "0.1.0"
+dependencies = [
+ "agentundo-core",
+ "agentundo-diff",
+ "agentundo-storage",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror 1.0.69",
+]
+
+[[package]]
 name = "agentundo-storage"
 version = "0.1.0-alpha"
 dependencies = [

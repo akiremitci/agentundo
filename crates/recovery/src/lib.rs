@@ -5,31 +5,41 @@
 // Author: Ahmet Kiremitci
 // Description: Recovery Engine for AgentUndo — selective undo/redo, journal, crash recovery
 
-//! This crate provides the Recovery Engine module for AgentUndo.
-//! It implements selective undo/redo operations with exact-match conflict detection,
-//! crash recovery, journal-based atomic operations, and idempotent operation tracking.
+//! Recovery Engine for AgentUndo.
 //!
-//! **Key Features**:
-//! - `plan_undo` / `plan_redo` — dry-run, never writes to filesystem or database
-//! - `apply_undo` / `apply_redo` — journal-based atomic operations with CAS verification
-//! - Exact-match only: fuzzy patching strictly OFF; context mismatch → Conflict
-//! - Selection model: Agent | Session | Operation | File | Hunks
-//! - Crash recovery: engine open verifies state, never guesses
-//! - `restore_anyway` requires explicit user confirmation with safety snapshot
-//! - Idempotent operations: `current == after → no-op`; `current == before → already undone`
+//! The engine implements selective undo/redo on top of recorded change sets:
+//!
+//! - [`RecoveryEngine::plan_undo`] / [`RecoveryEngine::plan_redo`] compute a
+//!   dry-run [`UndoPlan`]. Planning reads files and snapshots, but never writes
+//!   to the filesystem or to the recovery journal.
+//! - [`RecoveryEngine::apply_undo`] / [`RecoveryEngine::apply_redo`] journal the
+//!   plan, take a cross-process project lock, verify every file with an exact
+//!   compare-and-swap on its current content hash, then write atomically and
+//!   roll the whole batch back if any file fails.
+//! - [`RecoveryEngine::crash_recover`] reconciles operations left in the
+//!   `applying` state after a crash. It never writes files and never guesses: a
+//!   file is only considered applied when its on-disk hash equals the journaled
+//!   target hash.
+//!
+//! Exact-match only: a plan carries the content hash recorded for the state it
+//! starts from. If the file on disk matches neither that hash nor the target,
+//! the plan marks a conflict and applying it requires an explicit
+//! [`ApplyOptions::allow_restore_anyway`], which stores a safety snapshot of the
+//! current content before it is overwritten.
 
+#![forbid(unsafe_code)]
+
+mod apply_result;
+mod engine;
 mod errors;
+mod fs_ops;
 mod selection;
 mod undo_plan;
-mod apply_result;
-mod journal;
-mod engine;
 
-// Re-export public API
-pub use errors::RecoveryError;
-pub use errors::RecoveryEngineError;
-pub use journal::RecoveryJournal;
+pub use apply_result::{ApplyOptions, ApplyOutcome, ApplyResult, FileApplyResult};
+pub use engine::{EngineConfig, RecoveryEngine, RecoveryStatusSummary};
+pub use errors::{RecoveryError, RecoveryResult};
 pub use selection::Selection;
-pub use undo_plan::{ConflictOption, ConflictInfo, FileAction, FileActionType, PlanFingerprint, UndoPlan};
-pub use apply_result::{ApplyResult, FileApplyResult};
-pub use engine::{EngineConfig, RecoveryEngine};
+pub use undo_plan::{
+    ConflictInfo, ConflictOption, FileAction, FileActionType, PlanFingerprint, UndoPlan,
+};

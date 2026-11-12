@@ -3,47 +3,91 @@
 
 // File: apply_result.rs
 // Author: Ahmet Kiremitci
-// Description: ApplyResult for recovery apply operations
+// Description: Apply results, options and per-file outcomes for recovery operations
 
-/// The result of applying an undo or redo plan.
-/// 
-/// Each variant represents a different outcome of the apply operation:
-/// - `Applied`: All files were successfully restored/changed
-/// - `Conflict`: At least one file had a context mismatch — no changes applied
-/// - `RolledBack`: Some files were applied, then an error occurred and a rollback was performed
-/// - `Failed`: The operation completely failed — partial results may exist
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+//! Outcome types returned by `apply_undo` / `apply_redo`.
+//!
+//! [`ApplyResult`] stays a small, comparable enum so callers can branch on the
+//! outcome. The richer [`ApplyOutcome`] carries the human readable explanation,
+//! per-file results and any conflicts or safety snapshots created during the
+//! attempt.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::undo_plan::ConflictInfo;
+
+/// High-level result of applying an undo or redo plan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ApplyResult {
-    /// All files were successfully applied; the operation completed
+    /// Every actionable file was written or removed successfully.
     Applied,
-    /// At least one file had a context mismatch; no changes were applied (strict exact-match)
+    /// The plan was refused because of drift or a conflict; nothing changed.
     Conflict,
-    /// The operation was rollback'd due to an error during application
+    /// A file failed mid-batch and every applied file was restored.
     RolledBack,
-    /// The operation failed entirely
+    /// A file failed and the automatic rollback could not complete.
     Failed,
 }
 
 impl std::fmt::Display for ApplyResult {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            ApplyResult::Applied => write!(f, "Applied"),
-            ApplyResult::Conflict => write!(f, "Conflict"),
-            ApplyResult::RolledBack => write!(f, "RolledBack"),
-            ApplyResult::Failed => write!(f, "Failed"),
+            Self::Applied => formatter.write_str("applied"),
+            Self::Conflict => formatter.write_str("conflict"),
+            Self::RolledBack => formatter.write_str("rolled_back"),
+            Self::Failed => formatter.write_str("failed"),
         }
     }
 }
 
-/// Per-file application result
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Options that modify how a plan is applied.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApplyOptions {
+    /// Explicit user confirmation to overwrite content that no longer matches
+    /// the recorded state.
+    ///
+    /// When enabled, a conflicted file is applied only if its current content is
+    /// readable and can be stored as a safety snapshot first. The snapshot hash
+    /// is journaled before the file is replaced.
+    pub allow_restore_anyway: bool,
+}
+
+/// Per-file application result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum FileApplyResult {
-    /// File was successfully applied
+    /// The file was written or removed.
     Applied,
-    /// File had a conflict — current content kept
-    Conflict,
-    /// File was skipped (e.g., no longer exists)
+    /// The file was already in its target state or no longer needed a change.
     Skipped,
-    /// File application failed
+    /// The file conflicted with the planned state; it was left untouched.
+    Conflict,
+    /// The file operation failed.
     Failed,
+}
+
+/// Detailed outcome of an apply attempt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ApplyOutcome {
+    /// High-level result.
+    pub result: ApplyResult,
+    /// Journal operation created for this attempt, when one was created.
+    pub operation_id: Option<u64>,
+    /// Human readable explanation of the result.
+    pub message: String,
+    /// Per-file outcomes keyed by project-relative path.
+    pub file_results: BTreeMap<String, FileApplyResult>,
+    /// Conflicts that blocked the attempt, or that were explicitly overridden.
+    pub conflicts: Vec<ConflictInfo>,
+    /// Safety snapshots taken before a restore-anyway overwrite, keyed by path.
+    pub safety_snapshots: BTreeMap<String, String>,
+}
+
+impl std::fmt::Display for ApplyOutcome {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}: {}", self.result, self.message)
+    }
 }

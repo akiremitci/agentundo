@@ -5,151 +5,251 @@
 // Author: Ahmet Kiremitci
 // Description: UndoPlan — dry-run plan for undo/redo operations
 
-//! `UndoPlan` represents a dry-run plan for undo or redo operations.
-//! It is computed purely from the current state and contains:
-//! - File-level actions (restore, delete, keep)
-//! - Hunk-level selections
-//! - Diff previews for each file
-//! - Conflict list (where exact match fails)
-//! - Fingerprint (content summary for change detection)
-//! - Idempotency flags
+//! Plan types returned by `plan_undo` / `plan_redo`.
+//!
+//! A plan is pure data: it contains the per-file target state, the expected
+//! current state used for compare-and-swap verification, a unified-style diff
+//! preview and a fingerprint. Building a plan never writes a file or a journal
+//! row.
 
-use crate::errors::RecoveryResult;
-use crate::selection::Selection;
-use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::hash::{Hash, Hasher};
 use std::fmt;
 
-/// A single file's action plan for undo/redo.
-/// 
-/// Each file in the scope gets a FileAction, specifying what to do and why.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::selection::Selection;
+
+/// A single file action inside a plan.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileAction {
-    /// Project-relative path of the file
+    /// Project-relative, portable path.
     pub path: String,
-    /// Action to take: restore (to target state), delete, or keep current
+    /// What the apply step will do with this file.
     pub action: FileActionType,
-    /// Diff preview of what will change (for UI display)
+    /// Human readable unified-style preview of the content change.
     pub diff_preview: String,
-    /// Whether this action has a conflict
+    /// Whether the file conflicts with the recorded state.
     pub has_conflict: bool,
-    /// Conflict reason if has_conflict is true
+    /// Explanation of the conflict, when `has_conflict` is set.
     pub conflict_reason: Option<String>,
-    /// Current file hash (for CAS verification)
+    /// Content hash observed on disk while planning; `None` means absent.
     pub current_hash: Option<String>,
-    /// Expected after hash (target state hash)
+    /// Content hash that the action restores; `None` means delete.
     pub target_hash: Option<String>,
-    /// Expected before hash (state before the operation being undone)
-    pub before_hash: Option<String>,
-    /// Whether this file is idempotent (already in target state)
+    /// Content hash recorded for the state the operation starts from.
+    ///
+    /// For undo this is the recorded `after` state; for redo the recorded
+    /// `before` state. A file whose current hash differs from both this hash and
+    /// the target is reported as modified outside AgentUndo.
+    pub expected_hash: Option<String>,
+    /// Executable bit that the restored file must have.
+    pub target_executable: bool,
+    /// Whether the file already is in its target state.
     pub is_idempotent: bool,
 }
 
-/// The type of action to take for a file
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// The kind of action planned for a file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum FileActionType {
-    /// Restore the file to its state before the operation being undone
+    /// Restore the recorded target content.
     Restore,
-    /// Delete the file (if it was created by the operation being undone)
+    /// Remove the file because the target state is absent.
     Delete,
-    /// Keep the current content unchanged (conflict — user edited it)
+    /// Leave the file untouched (used for unrecoverable conflicts).
     KeepCurrent,
-    /// Restore anyway, even if there might be data loss (requires explicit user confirmation)
+    /// Restore despite a conflict; only produced by an explicit user request.
     RestoreAnyway,
 }
 
+impl FileActionType {
+    /// Stable text form used in fingerprints and reports.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Restore => "restore",
+            Self::Delete => "delete",
+            Self::KeepCurrent => "keep_current",
+            Self::RestoreAnyway => "restore_anyway",
+        }
+    }
+}
+
+impl fmt::Display for FileActionType {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
 /// The complete undo/redo plan.
-/// 
-/// This is the result of `plan_undo` or `plan_redo` — it is a dry-run plan.
-/// No files are written or database entries modified during plan computation.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct UndoPlan {
-    /// The selection scope that this plan applies to
+    /// Selection scope the plan was computed for.
     pub selection: Selection,
-    /// Per-file actions
+    /// Project identifier the plan belongs to.
+    pub project_id: u64,
+    /// Change sets included in the plan, in planning order.
+    pub change_set_ids: Vec<u64>,
+    /// Per-file actions keyed by portable path.
     pub file_actions: BTreeMap<String, FileAction>,
-    /// List of conflicts detected (where exact match is impossible)
+    /// Conflicts detected while planning.
     pub conflicts: Vec<ConflictInfo>,
-    /// Fingerprint of the plan summary (SHA-256 of key metadata)
-    /// Used for change detection and idempotency checking
+    /// Fingerprint of the plan (see [`PlanFingerprint`]).
     pub fingerprint: PlanFingerprint,
-    /// Whether the plan is a redo (true) or undo (false)
+    /// `true` for a redo plan, `false` for an undo plan.
     pub is_redo: bool,
-    /// Human-readable summary of the plan
+    /// Human readable summary.
     pub summary: String,
 }
 
 impl UndoPlan {
-    /// Creates a new UndoPlan with the given selection
-    pub fn new(selection: Selection, is_redo: bool) -> Self {
+    /// Creates an empty plan for a selection.
+    pub fn new(selection: Selection, project_id: u64, is_redo: bool) -> Self {
         Self {
             selection,
+            project_id,
+            change_set_ids: Vec::new(),
             file_actions: BTreeMap::new(),
             conflicts: Vec::new(),
             fingerprint: PlanFingerprint {
-                scope_hash: "".to_string(),
-                action_hash: "".to_string(),
+                scope_hash: String::new(),
+                action_hash: String::new(),
                 is_redo,
             },
-            summary: "".to_string(),
+            is_redo,
+            summary: String::new(),
         }
     }
 
-    /// Returns the action for a specific file path, or None if not in scope
+    /// Returns the action for a path, when the path is in scope.
     pub fn get_action(&self, path: &str) -> Option<&FileAction> {
         self.file_actions.get(path)
     }
 
-    /// Returns whether a file has a conflict
+    /// Returns whether a specific path conflicts.
     pub fn has_conflict_for(&self, path: &str) -> bool {
-        self.file_actions.get(path).map_or(false, |a| a.has_conflict)
+        self.file_actions
+            .get(path)
+            .is_some_and(|action| action.has_conflict)
+    }
+
+    /// Returns whether any file conflicts.
+    pub fn has_conflicts(&self) -> bool {
+        !self.conflicts.is_empty()
+    }
+
+    /// Number of files that would actually be written or removed.
+    pub fn actionable_count(&self) -> usize {
+        self.file_actions
+            .values()
+            .filter(|action| !action.is_idempotent)
+            .filter(|action| action.action != FileActionType::KeepCurrent)
+            .count()
+    }
+
+    /// Number of files already in their target state.
+    pub fn idempotent_count(&self) -> usize {
+        self.file_actions
+            .values()
+            .filter(|action| action.is_idempotent)
+            .count()
     }
 }
 
-/// Conflict information for a file where exact match impossible
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Conflict information for one file.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConflictInfo {
-    /// Project-relative path
+    /// Project-relative path.
     pub path: String,
-    /// Why the conflict occurred
+    /// Why the conflict occurred.
     pub reason: String,
-    /// Available resolution options
+    /// Resolution options offered to the caller.
     pub options: Vec<ConflictOption>,
 }
 
-/// Available conflict resolution options per file
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Resolution options offered for a conflict.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ConflictOption {
-    /// Keep the current content unchanged
+    /// Keep the current content.
     KeepCurrent,
-    /// Restore the target content anyway (with safety snapshot preview)
+    /// Restore the target content after storing a safety snapshot.
     RestoreAnyway,
-    /// Abort the entire operation
+    /// Abort the operation.
     Abort,
 }
 
-/// Plan fingerprint for idempotency and change detection.
-/// 
-/// This is a content hash of the plan's essential metadata — not the file contents themselves.
-/// If the same plan is run again (same selection, same file states), the fingerprint will be identical,
-/// enabling idempotency checks. If any file state has changed, the fingerprint will differ.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+/// SHA-256 fingerprint of a plan.
+///
+/// The fingerprint covers the serialized selection and, for every file sorted
+/// by path, `(path, current_hash, target_hash, action, is_redo)`. Re-planning
+/// against unchanged files therefore yields an identical fingerprint, while any
+/// content or scope change yields a different one.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PlanFingerprint {
-    /// Hash of the selection scope
+    /// SHA-256 of the serialized selection.
     pub scope_hash: String,
-    /// Hash of the number of file actions and their types
+    /// SHA-256 of the sorted per-file action tuple.
     pub action_hash: String,
-    /// Whether it's a redo operation
+    /// Whether the plan is a redo plan.
     pub is_redo: bool,
 }
 
+impl PlanFingerprint {
+    /// Computes a fingerprint from a selection and its planned file actions.
+    pub fn compute(
+        selection: &Selection,
+        file_actions: &BTreeMap<String, FileAction>,
+        is_redo: bool,
+    ) -> Self {
+        let scope_hash = sha256_hex(&[selection.to_scope_json().as_bytes()]);
+
+        let mut hasher = Sha256::new();
+        hasher.update([u8::from(is_redo)]);
+        for (path, action) in file_actions {
+            for field in [
+                path.as_str(),
+                action.current_hash.as_deref().unwrap_or("-"),
+                action.target_hash.as_deref().unwrap_or("-"),
+                action.action.as_str(),
+            ] {
+                hasher.update(field.as_bytes());
+                hasher.update([0u8]);
+            }
+        }
+        let action_hash = format!("{:x}", hasher.finalize());
+
+        Self {
+            scope_hash,
+            action_hash,
+            is_redo,
+        }
+    }
+
+    /// Returns the full fingerprint as a single stable string.
+    pub fn as_string(&self) -> String {
+        format!(
+            "sha256:{}{}",
+            self.scope_hash,
+            &self.action_hash[..self.action_hash.len().min(32)]
+        )
+    }
+}
 impl fmt::Display for PlanFingerprint {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
-            f,
+            formatter,
             "scope:{},actions:{},redo:{}",
             self.scope_hash, self.action_hash, self.is_redo
         )
     }
+}
+
+fn sha256_hex(parts: &[&[u8]]) -> String {
+    let mut hasher = Sha256::new();
+    for part in parts {
+        hasher.update(part);
+        hasher.update([0u8]);
+    }
+    format!("{:x}", hasher.finalize())
 }

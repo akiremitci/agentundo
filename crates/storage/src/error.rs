@@ -53,6 +53,11 @@ pub enum StorageError {
         /// Human readable explanation.
         message: String,
     },
+    /// The caller supplied data that violates a validation rule.
+    InvalidInput {
+        /// Human readable explanation of the violated rule.
+        message: String,
+    },
     /// Stored data failed an integrity check.
     Corrupted {
         /// Human readable explanation.
@@ -92,6 +97,7 @@ impl fmt::Display for StorageError {
             }
             Self::NotFound { entity, id } => write!(f, "{entity} not found: {id}"),
             Self::Conflict { message } => write!(f, "conflict: {message}"),
+            Self::InvalidInput { message } => write!(f, "invalid input: {message}"),
             Self::Corrupted { message } => write!(f, "corrupted storage: {message}"),
             Self::Unsupported { message } => write!(f, "unsupported: {message}"),
             Self::LockPoisoned => write!(f, "database connection lock poisoned"),
@@ -141,6 +147,7 @@ impl From<StorageError> for CoreError {
         match error {
             StorageError::NotFound { entity, id } => CoreError::not_found(entity, id),
             StorageError::Conflict { message } => CoreError::conflict(message),
+            StorageError::InvalidInput { message } => CoreError::invalid_input(message),
             StorageError::Unsupported { message } => CoreError::unsupported(message),
             StorageError::Corrupted { message } => CoreError::corrupted(message),
             StorageError::InvalidPath { path, reason } => {

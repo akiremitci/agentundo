@@ -24,11 +24,18 @@ pub struct Migration {
 /// Every migration known to this build, in application order.
 ///
 /// Migrations are append-only: never edit an applied migration, add a new one.
-pub const MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    name: "initial_schema",
-    sql: include_str!("migrations/001_initial_schema.sql"),
-}];
+pub const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        name: "initial_schema",
+        sql: include_str!("migrations/001_initial_schema.sql"),
+    },
+    Migration {
+        version: 2,
+        name: "recovery_journal",
+        sql: include_str!("migrations/002_recovery_journal.sql"),
+    },
+];
 
 const CREATE_SCHEMA_MIGRATIONS: &str = "
     CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -133,10 +140,34 @@ mod tests {
         connection
     }
 
+    /// Reads the column names of `table` through `PRAGMA table_info`.
+    fn table_columns(connection: &Connection, table: &str) -> Vec<String> {
+        let mut statement = connection
+            .prepare(&format!("PRAGMA table_info({table})"))
+            .expect("prepare table_info");
+        statement
+            .query_map([], |row| row.get::<_, String>(1))
+            .expect("query table_info")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("read table_info")
+    }
+
+    fn table_exists(connection: &Connection, table: &str) -> bool {
+        let found: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                [table],
+                |row| row.get(0),
+            )
+            .expect("query sqlite_master");
+        found == 1
+    }
+
     #[test]
     fn migrations_are_contiguous_starting_at_one() {
         validate_sequence().expect("valid sequence");
-        assert_eq!(latest_version(), 1);
+        // Migration 002 registers the Phase 2 recovery journal.
+        assert_eq!(latest_version(), 2);
     }
 
     #[test]
@@ -284,6 +315,156 @@ mod tests {
                 .expect("query sqlite_master");
             assert_eq!(found, 1, "missing table {table}");
         }
+    }
+
+    #[test]
+    fn recovery_journal_migration_is_additive_and_adds_expected_schema() {
+        let connection = migrated_connection();
+
+        // The journal tables are created by migration 002.
+        for table in ["recovery_operations", "recovery_file_actions"] {
+            assert!(table_exists(&connection, table), "missing table {table}");
+        }
+
+        // Both tables carry every documented column.
+        assert_eq!(
+            table_columns(&connection, "recovery_operations"),
+            [
+                "id",
+                "project_id",
+                "kind",
+                "scope_json",
+                "status",
+                "fingerprint",
+                "target_change_set_id",
+                "redo_of",
+                "created_at",
+                "started_at",
+                "finished_at",
+                "error_message",
+            ]
+        );
+        assert_eq!(
+            table_columns(&connection, "recovery_file_actions"),
+            [
+                "id",
+                "recovery_operation_id",
+                "path",
+                "action",
+                "expected_current_hash",
+                "target_hash",
+                "status",
+                "conflict_reason",
+                "applied_at",
+            ]
+        );
+
+        // Phase 2 extends the Phase 1 tables instead of replacing them.
+        let session_columns = table_columns(&connection, "sessions");
+        for column in ["agent_name", "external_ref"] {
+            assert!(
+                session_columns.iter().any(|existing| existing == column),
+                "sessions is missing column {column}"
+            );
+        }
+        let operation_columns = table_columns(&connection, "operations");
+        for column in ["source", "instruction"] {
+            assert!(
+                operation_columns.iter().any(|existing| existing == column),
+                "operations is missing column {column}"
+            );
+        }
+
+        // The Phase 1 tables are still present: migration 002 only adds.
+        for table in [
+            "projects",
+            "snapshots",
+            "sessions",
+            "operations",
+            "change_sets",
+            "file_changes",
+        ] {
+            assert!(
+                table_exists(&connection, table),
+                "migration 002 dropped {table}"
+            );
+        }
+
+        // The recorded migration rows are append-only in version order.
+        let recorded: Vec<(i64, String)> = connection
+            .prepare("SELECT version, name FROM schema_migrations ORDER BY version")
+            .expect("prepare")
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .expect("query")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("rows");
+        assert_eq!(
+            recorded,
+            vec![
+                (1, "initial_schema".to_string()),
+                (2, "recovery_journal".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn recovery_journal_tables_enforce_their_check_constraints() {
+        let connection = migrated_connection();
+        connection
+            .execute(
+                "INSERT INTO projects (id, name, root_path, created_at, updated_at) VALUES (1, 'demo', '/work/demo', 1, 1)",
+                [],
+            )
+            .expect("project");
+
+        // `kind` only accepts the two recovery directions.
+        let error = connection
+            .execute(
+                "INSERT INTO recovery_operations (project_id, kind, scope_json, fingerprint, created_at) VALUES (1, 'frobnicate', '{}', 'fp', 1)",
+                [],
+            )
+            .expect_err("invalid kind must be rejected");
+        assert!(error.to_string().to_lowercase().contains("check"));
+
+        // The journal starts in the `planned` state with the expected defaults.
+        connection
+            .execute(
+                "INSERT INTO recovery_operations (project_id, kind, scope_json, fingerprint, created_at) VALUES (1, 'undo', '{}', 'fp', 1)",
+                [],
+            )
+            .expect("valid operation");
+        let status: String = connection
+            .query_row(
+                "SELECT status FROM recovery_operations WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .expect("status default");
+        assert_eq!(status, "planned");
+
+        // A path appears at most once per recovery operation.
+        connection
+            .execute(
+                "INSERT INTO recovery_file_actions (recovery_operation_id, path, action) VALUES (1, 'src/lib.rs', 'restore')",
+                [],
+            )
+            .expect("file action");
+        let error = connection
+            .execute(
+                "INSERT INTO recovery_file_actions (recovery_operation_id, path, action) VALUES (1, 'src/lib.rs', 'restore')",
+                [],
+            )
+            .expect_err("duplicate path must be rejected");
+        assert!(error.to_string().to_lowercase().contains("unique"));
+
+        // Per-file status is constrained to the journal state machine.
+        let error = connection
+            .execute(
+                "UPDATE recovery_file_actions SET status = 'half-done' WHERE id = 1",
+                [],
+            )
+            .expect_err("invalid file status must be rejected");
+        assert!(error.to_string().to_lowercase().contains("check"));
     }
 
     #[test]

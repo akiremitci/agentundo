@@ -774,7 +774,7 @@ mod tests {
         let root = temp.path().join("project");
         let outside = temp.path().join("outside");
         fs::create_dir(&root).expect("project root");
-        fs::create_dir(&root.join("real")).expect("real dir");
+        fs::create_dir(root.join("real")).expect("real dir");
         fs::create_dir(&outside).expect("outside dir");
         fs::write(root.join("real/file.txt"), b"inside").expect("write inside");
         fs::write(outside.join("secret.txt"), b"secret").expect("write secret");

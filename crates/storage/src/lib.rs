@@ -11,6 +11,9 @@
 //!
 //! - [`SqliteProjectRepository`] for project registration.
 //! - [`FileSnapshotStore`] and [`SqliteSnapshotStore`] for snapshot content.
+//! - [`SqliteChangeRepository`] for sessions, operations and change sets.
+//! - [`SqliteRecoveryJournalStore`] for the undo/redo recovery journal.
+//! - [`ProjectLock`] for cross-process exclusive access to one project.
 //!
 //! [`Storage`] wires them together for a resolved [`DataPaths`] directory.
 //! Schema changes are append-only migrations tracked in the
@@ -19,19 +22,29 @@
 
 #![forbid(unsafe_code)]
 
+pub mod change_repository;
 pub mod data_dir;
 pub mod database;
 pub mod error;
 pub mod migrations;
 mod permissions;
+pub mod project_lock;
 pub mod project_repository;
+pub mod recovery_journal;
 pub mod snapshot_store;
 pub mod storage;
 
+pub use change_repository::SqliteChangeRepository;
 pub use data_dir::{DataPaths, Platform, BLOBS_DIR_NAME, DATABASE_FILE_NAME, DATA_DIR_ENV_VAR};
 pub use database::Database;
 pub use error::{StorageError, StorageResult};
 pub use migrations::{latest_version, MIGRATIONS};
+pub use project_lock::ProjectLock;
 pub use project_repository::SqliteProjectRepository;
+pub use recovery_journal::{
+    NewFileAction, NewRecoveryOperation, RecoveryFileActionKind, RecoveryFileActionRecord,
+    RecoveryFileActionStatus, RecoveryOperationKind, RecoveryOperationRecord,
+    RecoveryOperationStatus, SqliteRecoveryJournalStore,
+};
 pub use snapshot_store::{FileSnapshotStore, SqliteSnapshotStore};
 pub use storage::Storage;

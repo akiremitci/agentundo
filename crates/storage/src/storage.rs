@@ -5,10 +5,12 @@
 // Author: Ahmet Kiremitci
 // Description: Facade wiring the data directory, database and blob store together
 
+use crate::change_repository::SqliteChangeRepository;
 use crate::data_dir::DataPaths;
 use crate::database::Database;
 use crate::error::StorageResult;
 use crate::project_repository::SqliteProjectRepository;
+use crate::recovery_journal::SqliteRecoveryJournalStore;
 use crate::snapshot_store::{FileSnapshotStore, SqliteSnapshotStore};
 
 /// Entry point to all persistent AgentUndo state.
@@ -56,6 +58,16 @@ impl Storage {
         let blobs = FileSnapshotStore::open(self.paths.blobs_dir())?;
         Ok(SqliteSnapshotStore::new(self.database.clone(), blobs))
     }
+
+    /// Returns the recovery journal store.
+    pub fn recovery_journal(&self) -> SqliteRecoveryJournalStore {
+        SqliteRecoveryJournalStore::new(&self.database)
+    }
+
+    /// Returns the change set repository.
+    pub fn changes(&self) -> SqliteChangeRepository {
+        SqliteChangeRepository::new(&self.database)
+    }
 }
 
 #[cfg(test)]
@@ -75,6 +87,40 @@ mod tests {
             storage.schema_version().expect("version"),
             crate::migrations::latest_version()
         );
+    }
+
+    #[test]
+    fn recovery_journal_is_available_through_the_facade() {
+        use agentundo_core::ProjectId;
+
+        let temp = tempfile::tempdir().expect("temp dir");
+        let paths = DataPaths::from_root(temp.path().join("data")).expect("valid paths");
+        let storage = Storage::open(paths).expect("opens");
+
+        let journal = storage.recovery_journal();
+        assert!(journal
+            .list_recent_operations(ProjectId::new(1).expect("id"), 10)
+            .expect("lists")
+            .is_empty());
+    }
+
+    #[test]
+    fn change_repository_is_available_through_the_facade() {
+        use agentundo_core::ProjectId;
+
+        let temp = tempfile::tempdir().expect("temp dir");
+        let paths = DataPaths::from_root(temp.path().join("data")).expect("valid paths");
+        let storage = Storage::open(paths).expect("opens");
+
+        let changes = storage.changes();
+        assert!(changes
+            .change_sets_for_project(ProjectId::new(1).expect("id"), 10)
+            .expect("lists")
+            .is_empty());
+        assert!(changes
+            .latest_change_set_id(ProjectId::new(1).expect("id"))
+            .expect("reads")
+            .is_none());
     }
 
     #[test]

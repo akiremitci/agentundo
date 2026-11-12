@@ -14,8 +14,13 @@ authors = ["Ahmet Kiremitci"]
 description = "Recovery Engine for AgentUndo — selective undo/redo, journal, crash recovery"
 
 [dependencies]
-agentundo-core = { path = "../core", version = "0.1.0-alpha" }
-agentundo-storage = { path = "../storage", version = "0.1.0-alpha" }
-diff = { path = "../diff", package = "agentundo-diff" }
-thiserror = { workspace = true }
-serde = { version = "1", features = ["derive"], workspace = true }
+agentundo-core.workspace = true
+agentundo-storage.workspace = true
+agentundo-diff.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
