@@ -1,0 +1,26 @@
+# Copyright (c) 2026 Ahmet Kiremitci.
+# Licensed under the Apache License, Version 2.0.
+#
+# File: Cargo.toml
+# Author: Ahmet Kiremitci
+# Description: Manifest of the AgentUndo command line crate
+
+[package]
+name = "agentundo-cli"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+authors = ["Ahmet Kiremitci"]
+description = "Command line interface for AgentUndo"
+
+[[bin]]
+name = "agentundo"
+path = "src/main.rs"
+
+[dependencies]
+agentundo-core = { path = "../core", version = "0.1.0" }
+agentundo-storage = { path = "../storage", version = "0.1.0" }
+clap = { version = "4.6", features = ["derive"] }
+
+[dev-dependencies]
+tempfile = "3.27"

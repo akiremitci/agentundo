@@ -1,0 +1,37 @@
+// Copyright (c) 2026 Ahmet Kiremitci.
+// Licensed under the Apache License, Version 2.0.
+//
+// File: lib.rs
+// Author: Ahmet Kiremitci
+// Description: SQLite persistence and content-addressed snapshot storage
+
+//! SQLite persistence and content-addressed snapshot storage for AgentUndo.
+//!
+//! The crate implements the contracts from `agentundo-core`:
+//!
+//! - [`SqliteProjectRepository`] for project registration.
+//! - [`FileSnapshotStore`] and [`SqliteSnapshotStore`] for snapshot content.
+//!
+//! [`Storage`] wires them together for a resolved [`DataPaths`] directory.
+//! Schema changes are append-only migrations tracked in the
+//! `schema_migrations` table. Migration 001 is still editable before the first
+//! release; once a migration has shipped, never edit it again.
+
+#![forbid(unsafe_code)]
+
+pub mod data_dir;
+pub mod database;
+pub mod error;
+pub mod migrations;
+mod permissions;
+pub mod project_repository;
+pub mod snapshot_store;
+pub mod storage;
+
+pub use data_dir::{DataPaths, Platform, BLOBS_DIR_NAME, DATABASE_FILE_NAME, DATA_DIR_ENV_VAR};
+pub use database::Database;
+pub use error::{StorageError, StorageResult};
+pub use migrations::{latest_version, MIGRATIONS};
+pub use project_repository::SqliteProjectRepository;
+pub use snapshot_store::{FileSnapshotStore, SqliteSnapshotStore};
+pub use storage::Storage;

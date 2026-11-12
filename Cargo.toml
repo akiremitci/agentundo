@@ -1,0 +1,25 @@
+# Copyright (c) 2026 Ahmet Kiremitci.
+# Licensed under the Apache License, Version 2.0.
+#
+# File: Cargo.toml
+# Author: Ahmet Kiremitci
+# Description: Cargo workspace root manifest for AgentUndo
+
+[workspace]
+resolver = "2"
+members = ["crates/core", "crates/storage", "crates/cli"]
+
+[workspace.package]
+version = "0.1.0-alpha"
+edition = "2021"
+license = "Apache-2.0"
+authors = ["Ahmet Kiremitci"]
+repository = "https://github.com/ahmetkiremitci/agentundo"
+
+[workspace.dependencies]
+agentundo-core = { path = "crates/core", version = "0.1.0" }
+agentundo-storage = { path = "crates/storage", version = "0.1.0" }
+sha2 = "0.10"
+rusqlite = { version = "0.42", features = ["bundled"] }
+clap = { version = "4.6", features = ["derive"] }
+tempfile = "3.27"

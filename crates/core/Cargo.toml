@@ -1,0 +1,20 @@
+# Copyright (c) 2026 Ahmet Kiremitci.
+# Licensed under the Apache License, Version 2.0.
+#
+# File: Cargo.toml
+# Author: Ahmet Kiremitci
+# Description: Manifest of the AgentUndo core domain crate
+
+[package]
+name = "agentundo-core"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+authors = ["Ahmet Kiremitci"]
+description = "Core domain logic and inter-module contracts for AgentUndo"
+
+[dependencies]
+sha2 = "0.10"
+
+[dev-dependencies]
+tempfile = "3.27"
