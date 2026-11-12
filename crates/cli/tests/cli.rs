@@ -8,7 +8,10 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use agentundo_cli::{execute, Cli, CliCommand, InitArgs};
+use agentundo_cli::{
+    execute, execute_in, ChangesArgs, ChangesCommand, Cli, CliCommand, HistoryArgs, InitArgs,
+    OperationSource, PlanScopeArgs, RecordArgs, RecoveryArgs, StatusArgs,
+};
 use clap::{CommandFactory, Parser};
 
 fn project_directory(temp: &tempfile::TempDir) -> PathBuf {
@@ -164,4 +167,203 @@ fn relative_data_directory_overrides_are_rejected() {
     let error = execute(&init_cli(Path::new("relative-data"), &project, None))
         .expect_err("relative data dir");
     assert!(error.to_string().contains("must be absolute"));
+}
+
+fn data_dir_cli(data_dir: &Path, command: ChangesCommand) -> Cli {
+    Cli {
+        data_dir: Some(data_dir.to_path_buf()),
+        command: CliCommand::Changes(ChangesArgs { command }),
+    }
+}
+
+fn record_command(agent: &str, files: &[&str]) -> ChangesCommand {
+    ChangesCommand::Record(RecordArgs {
+        agent: agent.to_string(),
+        session: None,
+        file: files.iter().map(PathBuf::from).collect(),
+        all_changed: false,
+        source: OperationSource::Agent,
+        instruction: None,
+    })
+}
+
+fn plan_command(is_redo: bool, yes: bool) -> ChangesCommand {
+    let args = RecoveryArgs {
+        scope: PlanScopeArgs {
+            agent: None,
+            session: None,
+            file: None,
+            operation: None,
+        },
+        dry_run: false,
+        allow_restore_anyway: false,
+        yes,
+    };
+    if is_redo {
+        ChangesCommand::Redo(args)
+    } else {
+        ChangesCommand::Undo(args)
+    }
+}
+
+#[test]
+fn parses_the_changes_command_family() {
+    let cli = Cli::try_parse_from([
+        "agentundo",
+        "--data-dir",
+        "/tmp/agentundo-data",
+        "changes",
+        "record",
+        "--agent",
+        "codex",
+        "--file",
+        "src/lib.rs",
+        "--source",
+        "cli",
+        "--instruction",
+        "rename the module",
+    ])
+    .expect("parses record");
+    assert_eq!(
+        cli.data_dir.as_deref(),
+        Some(Path::new("/tmp/agentundo-data"))
+    );
+    match cli.command {
+        CliCommand::Changes(changes) => match changes.command {
+            ChangesCommand::Record(record) => {
+                assert_eq!(record.source, OperationSource::Cli);
+                assert_eq!(record.instruction.as_deref(), Some("rename the module"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        },
+        other => panic!("unexpected command: {other:?}"),
+    }
+
+    let cli = Cli::try_parse_from([
+        "agentundo",
+        "changes",
+        "undo",
+        "--operation",
+        "7",
+        "--dry-run",
+        "--allow-restore-anyway",
+    ])
+    .expect("parses undo");
+    match cli.command {
+        CliCommand::Changes(changes) => match changes.command {
+            ChangesCommand::Undo(undo) => {
+                assert_eq!(undo.scope.operation, Some(7));
+                assert!(undo.dry_run);
+                assert!(undo.allow_restore_anyway);
+                assert!(!undo.yes);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        },
+        other => panic!("unexpected command: {other:?}"),
+    }
+
+    let cli = Cli::try_parse_from(["agentundo", "changes", "history", "--limit", "5"])
+        .expect("parses history");
+    match cli.command {
+        CliCommand::Changes(changes) => match changes.command {
+            ChangesCommand::History(history) => assert_eq!(history.limit, 5),
+            other => panic!("unexpected command: {other:?}"),
+        },
+        other => panic!("unexpected command: {other:?}"),
+    }
+
+    let cli = Cli::try_parse_from(["agentundo", "changes", "status", "--recover"])
+        .expect("parses status");
+    match cli.command {
+        CliCommand::Changes(changes) => match changes.command {
+            ChangesCommand::Status(status) => assert!(status.recover),
+            other => panic!("unexpected command: {other:?}"),
+        },
+        other => panic!("unexpected command: {other:?}"),
+    }
+}
+
+#[test]
+fn changes_commands_use_the_data_dir_override() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let data_dir = data_directory(&temp);
+    let project = project_directory(&temp);
+    execute(&init_cli(&data_dir, &project, None)).expect("registers the project");
+
+    fs::write(project.join("tracked.txt"), b"tracked content\n").expect("writes file");
+    let recorded = execute_in(
+        &data_dir_cli(&data_dir, record_command("codex", &["tracked.txt"])),
+        &project,
+    )
+    .expect("records");
+    assert!(recorded.contains("Recorded change set 1."), "{recorded}");
+    assert!(recorded.contains("1 created"), "{recorded}");
+
+    let status = execute_in(
+        &data_dir_cli(
+            &data_dir,
+            ChangesCommand::Status(StatusArgs { recover: false }),
+        ),
+        &project,
+    )
+    .expect("reports status");
+    assert!(status.contains("0 total"), "{status}");
+
+    let history = execute_in(
+        &data_dir_cli(
+            &data_dir,
+            ChangesCommand::History(HistoryArgs {
+                agent: None,
+                limit: 20,
+            }),
+        ),
+        &project,
+    )
+    .expect("lists history");
+    assert!(history.contains("No recovery operations"), "{history}");
+
+    let undo = execute_in(
+        &data_dir_cli(&data_dir, plan_command(false, true)),
+        &project,
+    )
+    .expect("undoes");
+    assert!(undo.contains("result: applied"), "{undo}");
+    assert!(!project.join("tracked.txt").exists());
+
+    let redo =
+        execute_in(&data_dir_cli(&data_dir, plan_command(true, true)), &project).expect("redoes");
+    assert!(redo.contains("result: applied"), "{redo}");
+    assert_eq!(
+        fs::read_to_string(project.join("tracked.txt")).expect("reads"),
+        "tracked content\n"
+    );
+
+    let history = execute_in(
+        &data_dir_cli(
+            &data_dir,
+            ChangesCommand::History(HistoryArgs {
+                agent: None,
+                limit: 20,
+            }),
+        ),
+        &project,
+    )
+    .expect("lists history");
+    assert!(history.contains("redo"), "{history}");
+    assert!(history.contains("undo"), "{history}");
+}
+
+#[test]
+fn changes_commands_require_a_registered_project() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let project = project_directory(&temp);
+    let error = execute_in(
+        &data_dir_cli(
+            &data_directory(&temp),
+            record_command("codex", &["tracked.txt"]),
+        ),
+        &project,
+    )
+    .expect_err("unregistered project");
+    assert!(error.to_string().contains("agentundo init"), "{error}");
 }

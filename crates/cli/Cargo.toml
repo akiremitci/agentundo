@@ -20,7 +20,9 @@ path = "src/main.rs"
 [dependencies]
 agentundo-core.workspace = true
 agentundo-storage.workspace = true
+agentundo-recovery.workspace = true
 clap.workspace = true
+serde_json.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -1,0 +1,1219 @@
+// Copyright (c) 2026 Ahmet Kiremitci.
+// Licensed under the Apache License, Version 2.0.
+//
+// File: changes.rs
+// Author: Ahmet Kiremitci
+// Description: Implementation of the `agentundo changes` command family
+
+//! Change recording and recovery commands.
+//!
+//! Recording follows a revision chain per path: the `before` state of a new
+//! record is the most recent recorded `after` state of the same project and
+//! path, so undo always steps exactly one revision back. Recording, planning
+//! and applying delegate to the storage repositories and the recovery engine;
+//! this module only resolves the project and renders the results.
+
+use std::collections::BTreeSet;
+use std::fmt::Write as _;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use agentundo_core::path::{normalize_relative, to_portable_string};
+use agentundo_core::{
+    ChangeSet, FileChange, FileState, Project, ProjectId, ProjectRepository, SessionId,
+    SnapshotStore, Timestamp,
+};
+use agentundo_recovery::{
+    ApplyOptions, ApplyOutcome, ApplyResult, RecoveryEngine, RecoveryStatusSummary, Selection,
+    UndoPlan,
+};
+use agentundo_storage::project_lock::{LOCK_DIR_NAME, LOCK_FILE_NAME};
+use agentundo_storage::{RecoveryOperationRecord, Storage};
+
+use crate::cli::{HistoryArgs, PlanScopeArgs, RecordArgs, RecoveryArgs, StatusArgs};
+use crate::error::{CliError, CliResult};
+
+/// Maximum number of change sets scanned when resolving recorded paths.
+const HISTORY_SCAN_LIMIT: usize = 10_000;
+/// Number of characters kept from a stored operation error message.
+const ERROR_EXCERPT_LENGTH: usize = 60;
+/// Maximum number of diff preview lines rendered per file in a plan.
+const PREVIEW_LINE_LIMIT: usize = 40;
+
+/// Records the current content of the selected files as one change set.
+pub(crate) fn record(storage: &Storage, start_dir: &Path, args: &RecordArgs) -> CliResult<String> {
+    let project = resolve_project(storage, start_dir)?;
+
+    let targets = if args.all_changed {
+        recorded_paths(storage, project.id)?
+    } else {
+        args.file
+            .iter()
+            .map(|path| project_relative(&project.root, start_dir, path))
+            .collect::<CliResult<Vec<_>>>()?
+    };
+
+    if targets.is_empty() {
+        return Err(CliError::command_failed(
+            "nothing to record: no paths were selected. Pass --file <PATH> or --all-changed.",
+        ));
+    }
+
+    let snapshots = storage.snapshots()?;
+    let mut changes = Vec::new();
+    let mut unchanged = Vec::new();
+
+    for relative in &targets {
+        let previous = previous_state(storage, project.id, relative)?;
+        let after = match read_working_file(&project.root, relative)? {
+            Some((bytes, executable)) => {
+                let stored = snapshots.store_bytes(&bytes)?;
+                Some(FileState::new(stored.hash, stored.size, executable))
+            }
+            None => None,
+        };
+
+        if previous.is_none() && after.is_none() && !args.all_changed {
+            return Err(CliError::command_failed(format!(
+                "cannot record {}: the file does not exist and has no recorded revision",
+                to_portable_string(relative)
+            )));
+        }
+        if previous == after {
+            unchanged.push(to_portable_string(relative));
+            continue;
+        }
+
+        match FileChange::from_states(relative, previous, after)? {
+            Some(change) => changes.push(change),
+            None => unchanged.push(to_portable_string(relative)),
+        }
+    }
+
+    if changes.is_empty() {
+        let mut message = format!(
+            "nothing to record: {} path(s) were considered and all are unchanged since their last recorded revision",
+            targets.len()
+        );
+        if !unchanged.is_empty() {
+            let _ = write!(message, " ({})", unchanged.join(", "));
+        }
+        return Err(CliError::command_failed(message));
+    }
+
+    let now = Timestamp::now();
+    let changes_repository = storage.changes();
+    let session = match args.session {
+        Some(id) => SessionId::new(sql_id(id, "session")?)?,
+        None => changes_repository.record_session(project.id, Some(&args.agent), None, now)?,
+    };
+    let source = args.source.as_str();
+    let operation = changes_repository.record_operation(
+        session,
+        source,
+        source,
+        args.instruction.as_deref(),
+        now,
+    )?;
+
+    let change_set = ChangeSet::new(project.id, session, operation, now, changes.clone())?;
+    let id = changes_repository.record_change_set(&change_set)?;
+
+    Ok(render_record(
+        &project,
+        id.get(),
+        session,
+        operation,
+        &changes,
+        &unchanged,
+    ))
+}
+
+/// Plans and optionally applies an undo operation.
+pub(crate) fn undo(storage: &Storage, start_dir: &Path, args: &RecoveryArgs) -> CliResult<String> {
+    plan_and_apply(storage, start_dir, args, false)
+}
+
+/// Plans and optionally applies a redo operation.
+pub(crate) fn redo(storage: &Storage, start_dir: &Path, args: &RecoveryArgs) -> CliResult<String> {
+    plan_and_apply(storage, start_dir, args, true)
+}
+
+/// Lists the recovery operations of the project, newest first.
+pub(crate) fn history(
+    storage: &Storage,
+    start_dir: &Path,
+    args: &HistoryArgs,
+) -> CliResult<String> {
+    let project = resolve_project(storage, start_dir)?;
+    let engine = RecoveryEngine::new(storage)?;
+
+    // Filtering by agent happens after loading so that the limit applies to the
+    // filtered list instead of silently dropping matching operations.
+    let fetch_limit = if args.agent.is_some() {
+        usize::MAX
+    } else {
+        args.limit
+    };
+    let mut operations = engine.history(project.id, fetch_limit)?;
+    if let Some(agent) = &args.agent {
+        operations.retain(|operation| scope_agent(&operation.scope_json).as_deref() == Some(agent));
+        operations.truncate(args.limit);
+    }
+
+    Ok(render_history(&project, &operations))
+}
+
+/// Reports the recovery state of the project, optionally reconciling crashes.
+pub(crate) fn status(storage: &Storage, start_dir: &Path, args: &StatusArgs) -> CliResult<String> {
+    let project = resolve_project(storage, start_dir)?;
+    let engine = RecoveryEngine::new(storage)?;
+
+    let mut output = String::new();
+    if args.recover {
+        let recovered = engine.crash_recover(&project.root)?;
+        if recovered.is_empty() {
+            writeln!(
+                output,
+                "Crash recovery: no operation was left in the applying state."
+            )
+            .expect("writing to a string cannot fail");
+        } else {
+            writeln!(
+                output,
+                "Crash recovery: reconciled {} interrupted operation(s).",
+                recovered.len()
+            )
+            .expect("writing to a string cannot fail");
+            for operation in &recovered {
+                let _ = writeln!(
+                    output,
+                    "  #{:<4} {:<4} {:<12} {}",
+                    operation.id,
+                    operation.kind.as_str(),
+                    operation.status.as_str(),
+                    excerpt(operation.error_message.as_deref().unwrap_or_default(), 80)
+                );
+            }
+        }
+        output.push('\n');
+    }
+
+    let summary = engine.status(project.id)?;
+    output.push_str(&render_status(&project, &summary));
+    Ok(output)
+}
+
+/// Plans a recovery operation and applies it when the caller confirmed it.
+fn plan_and_apply(
+    storage: &Storage,
+    start_dir: &Path,
+    args: &RecoveryArgs,
+    is_redo: bool,
+) -> CliResult<String> {
+    let project = resolve_project(storage, start_dir)?;
+    let engine = RecoveryEngine::new(storage)?;
+    let selection = build_selection(storage, project.id, &args.scope)?;
+
+    let plan = if is_redo {
+        engine.plan_redo(&selection, &project.root)?
+    } else {
+        engine.plan_undo(&selection, &project.root)?
+    };
+
+    let mut output = render_plan(&plan);
+    if args.dry_run {
+        output.push_str("\nDry run: no files and no journal rows were changed.");
+        return Ok(output);
+    }
+    if !args.yes {
+        output.push_str("\nRe-run with --yes to apply this plan.");
+        return Ok(output);
+    }
+
+    let options = ApplyOptions {
+        allow_restore_anyway: args.allow_restore_anyway,
+    };
+    let outcome = if is_redo {
+        engine.apply_redo(&plan, &project.root, options)?
+    } else {
+        engine.apply_undo(&plan, &project.root, options)?
+    };
+
+    let outcome_text = render_outcome(&outcome);
+    if outcome.result == ApplyResult::Applied {
+        Ok(format!("{output}\n\n{outcome_text}"))
+    } else {
+        Err(CliError::command_failed(format!(
+            "{output}\n\n{outcome_text}"
+        )))
+    }
+}
+
+/// Resolves the registered project that contains `start_dir`.
+fn resolve_project(storage: &Storage, start_dir: &Path) -> CliResult<Project> {
+    let start = fs::canonicalize(start_dir)
+        .map_err(|source| CliError::io("resolve current directory", source))?;
+    let repository = storage.projects();
+
+    for ancestor in start.ancestors() {
+        if let Some(project) = repository.find_by_root(ancestor)? {
+            return Ok(project);
+        }
+    }
+
+    Err(CliError::command_failed(format!(
+        "no AgentUndo project is registered for {} or any parent directory.\n\
+         Run `agentundo init` in the project root first.",
+        start.display()
+    )))
+}
+
+/// Converts a user-supplied path into a normalized project-relative path.
+fn project_relative(project_root: &Path, start_dir: &Path, requested: &Path) -> CliResult<PathBuf> {
+    let relative = if requested.is_absolute() {
+        requested
+            .strip_prefix(project_root)
+            .map_err(|_| {
+                CliError::command_failed(format!(
+                    "{} is outside the project root {}",
+                    requested.display(),
+                    project_root.display()
+                ))
+            })?
+            .to_path_buf()
+    } else {
+        let start = fs::canonicalize(start_dir)
+            .map_err(|source| CliError::io("resolve current directory", source))?;
+        let base = start
+            .strip_prefix(project_root)
+            .unwrap_or_else(|_| Path::new(""));
+        base.join(requested)
+    };
+
+    Ok(normalize_relative(&relative)?)
+}
+
+/// Returns every path that has a recorded revision in the project.
+fn recorded_paths(storage: &Storage, project_id: ProjectId) -> CliResult<Vec<PathBuf>> {
+    let change_sets = storage
+        .changes()
+        .change_sets_for_project(project_id, HISTORY_SCAN_LIMIT)?;
+
+    let mut paths = BTreeSet::new();
+    for change_set in &change_sets {
+        for change in change_set.changes() {
+            paths.insert(to_portable_string(change.path()));
+        }
+    }
+
+    Ok(paths.into_iter().map(PathBuf::from).collect())
+}
+
+/// Returns the `after` state of the newest recorded revision of a path.
+fn previous_state(
+    storage: &Storage,
+    project_id: ProjectId,
+    relative: &Path,
+) -> CliResult<Option<FileState>> {
+    let portable = to_portable_string(relative);
+    let change_sets = storage
+        .changes()
+        .change_sets_for_file(project_id, relative, 1)?;
+
+    for change_set in &change_sets {
+        for change in change_set.changes() {
+            if to_portable_string(change.path()) == portable {
+                return Ok(change.after().cloned());
+            }
+        }
+    }
+
+    Ok(None)
+}
+
+/// Reads a working-tree file and its executable bit, when it exists.
+fn read_working_file(project_root: &Path, relative: &Path) -> CliResult<Option<(Vec<u8>, bool)>> {
+    let absolute = project_root.join(relative);
+    let metadata = match fs::symlink_metadata(&absolute) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(source) => return Err(CliError::io("inspect working-tree file", source)),
+    };
+
+    if metadata.file_type().is_symlink() {
+        return Err(CliError::command_failed(format!(
+            "cannot record {}: symlinks are not tracked",
+            to_portable_string(relative)
+        )));
+    }
+    if !metadata.is_file() {
+        return Err(CliError::command_failed(format!(
+            "cannot record {}: only regular files are tracked",
+            to_portable_string(relative)
+        )));
+    }
+
+    let executable = is_executable(&metadata);
+    let bytes =
+        fs::read(&absolute).map_err(|source| CliError::io("read working-tree file", source))?;
+    Ok(Some((bytes, executable)))
+}
+
+#[cfg(unix)]
+fn is_executable(metadata: &fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    metadata.permissions().mode() & 0o111 != 0
+}
+
+#[cfg(not(unix))]
+fn is_executable(_metadata: &fs::Metadata) -> bool {
+    false
+}
+
+/// Builds the recovery selection from the scope flags.
+fn build_selection(
+    storage: &Storage,
+    project_id: ProjectId,
+    scope: &PlanScopeArgs,
+) -> CliResult<Selection> {
+    if let Some(name) = &scope.agent {
+        return Ok(Selection::Agent { name: name.clone() });
+    }
+    if let Some(id) = scope.session {
+        return Ok(Selection::Session { id });
+    }
+    if let Some(path) = &scope.file {
+        return Ok(Selection::File {
+            path: to_portable_string(&normalize_relative(path)?),
+        });
+    }
+    if let Some(id) = scope.operation {
+        return Ok(Selection::Operation { id });
+    }
+
+    match storage.changes().latest_change_set_id(project_id)? {
+        Some(id) => Ok(Selection::ChangeSet {
+            id: u64::try_from(id.get())
+                .map_err(|_| CliError::command_failed("stored change set id is out of range"))?,
+        }),
+        None => Err(CliError::command_failed(
+            "no change sets are recorded for this project; run `agentundo changes record` first",
+        )),
+    }
+}
+
+/// Renders the recorded change set summary.
+fn render_record(
+    project: &Project,
+    change_set: i64,
+    session: SessionId,
+    operation: agentundo_core::OperationId,
+    changes: &[FileChange],
+    unchanged: &[String],
+) -> String {
+    let mut output = String::new();
+    let _ = writeln!(output, "Recorded change set {change_set}.");
+    let _ = writeln!(
+        output,
+        "  project: {} ({})",
+        project.id,
+        project.root.display()
+    );
+    let _ = writeln!(output, "  session: {}", session.get());
+    let _ = writeln!(output, "  operation: {}", operation.get());
+
+    let mut created = 0;
+    let mut modified = 0;
+    let mut deleted = 0;
+    let mut details = String::new();
+    for change in changes {
+        match change.kind() {
+            agentundo_core::ChangeKind::Created => created += 1,
+            agentundo_core::ChangeKind::Modified => modified += 1,
+            agentundo_core::ChangeKind::Deleted => deleted += 1,
+        }
+        let before = change.before().map_or_else(
+            || "(absent)".to_string(),
+            |state| state.hash.short(8).to_string(),
+        );
+        let after = change.after().map_or_else(
+            || "(absent)".to_string(),
+            |state| state.hash.short(8).to_string(),
+        );
+        let _ = writeln!(
+            details,
+            "    {:<8} {}: {before} -> {after}",
+            change.kind().as_str(),
+            to_portable_string(change.path())
+        );
+    }
+
+    let _ = writeln!(
+        output,
+        "  files: {created} created, {modified} modified, {deleted} deleted, {} unchanged",
+        unchanged.len()
+    );
+    output.push_str(details.trim_end_matches('\n'));
+    if !unchanged.is_empty() {
+        let _ = writeln!(output, "\n  unchanged: {}", unchanged.join(", "));
+    }
+    output.trim_end_matches('\n').to_string()
+}
+
+/// Renders a dry-run plan.
+fn render_plan(plan: &UndoPlan) -> String {
+    let mut output = String::new();
+    output.push_str(&plan.summary);
+    let _ = write!(
+        output,
+        "\n  scope: {}\n  change sets: {}\n  fingerprint: {}",
+        describe_selection(&plan.selection),
+        if plan.change_set_ids.is_empty() {
+            "-".to_string()
+        } else {
+            plan.change_set_ids
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        },
+        plan.fingerprint.as_string()
+    );
+
+    if plan.file_actions.is_empty() {
+        output.push_str("\n  files: (none)");
+    } else {
+        output.push_str("\n  files:");
+        for (path, action) in &plan.file_actions {
+            let marker = if action.is_idempotent {
+                " [already at target]"
+            } else if action.has_conflict {
+                " [conflict]"
+            } else {
+                ""
+            };
+            let _ = write!(output, "\n    {} {path}{marker}", action.action.as_str());
+            if !action.diff_preview.trim().is_empty() {
+                let mut lines = action.diff_preview.lines();
+                for line in lines.by_ref().take(PREVIEW_LINE_LIMIT) {
+                    let _ = write!(output, "\n        {line}");
+                }
+                let remaining = lines.count();
+                if remaining > 0 {
+                    let _ = write!(output, "\n        ... ({remaining} more line(s))");
+                }
+            }
+        }
+    }
+
+    if !plan.conflicts.is_empty() {
+        output.push_str("\n  conflicts:");
+        for conflict in &plan.conflicts {
+            let _ = write!(
+                output,
+                "\n    {}: {}\n      options: {}",
+                conflict.path,
+                conflict.reason,
+                conflict
+                    .options
+                    .iter()
+                    .map(|option| conflict_option_label(*option))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
+    }
+
+    output
+}
+
+/// Renders the outcome of an applied plan.
+fn render_outcome(outcome: &ApplyOutcome) -> String {
+    let mut output = String::new();
+    let _ = write!(output, "result: {}", outcome.result);
+    let _ = write!(output, "\n  {}", outcome.message);
+    if let Some(id) = outcome.operation_id {
+        let _ = write!(output, "\n  operation: {id}");
+    }
+
+    if !outcome.file_results.is_empty() {
+        output.push_str("\n  files:");
+        for (path, result) in &outcome.file_results {
+            let _ = write!(output, "\n    {:<8} {path}", file_result_label(*result));
+        }
+    }
+
+    if !outcome.safety_snapshots.is_empty() {
+        output.push_str("\n  safety snapshots:");
+        for (path, hash) in &outcome.safety_snapshots {
+            let short = &hash[..hash.len().min(8)];
+            let _ = write!(output, "\n    {path}: {short}");
+        }
+    }
+
+    if !outcome.conflicts.is_empty() {
+        output.push_str("\n  conflicts:");
+        for conflict in &outcome.conflicts {
+            let _ = write!(output, "\n    {}: {}", conflict.path, conflict.reason);
+        }
+    }
+
+    output
+}
+
+/// Renders the history table.
+fn render_history(project: &Project, operations: &[RecoveryOperationRecord]) -> String {
+    if operations.is_empty() {
+        return format!(
+            "No recovery operations recorded for project {} ({}).",
+            project.id,
+            project.root.display()
+        );
+    }
+
+    let id_width = column_width(
+        operations
+            .iter()
+            .map(|operation| operation.id.to_string().len()),
+        2,
+    );
+    let mut output = String::new();
+    let _ = writeln!(
+        output,
+        "{:<id_width$}  {:<4}  {:<11}  {:>5}  {:<20}  {:<20}  ERROR",
+        "ID", "KIND", "STATUS", "FILES", "CREATED", "FINISHED"
+    );
+    for operation in operations {
+        let _ = writeln!(
+            output,
+            "{:<id_width$}  {:<4}  {:<11}  {:>5}  {:<20}  {:<20}  {}",
+            operation.id,
+            operation.kind.as_str(),
+            operation.status.as_str(),
+            operation.file_actions.len(),
+            operation.created_at.to_rfc3339(),
+            operation
+                .finished_at
+                .map_or_else(|| "-".to_string(), Timestamp::to_rfc3339),
+            excerpt(
+                operation.error_message.as_deref().unwrap_or_default(),
+                ERROR_EXCERPT_LENGTH
+            )
+        );
+    }
+
+    output.trim_end().to_string()
+}
+
+/// Renders the recovery status summary.
+fn render_status(project: &Project, summary: &RecoveryStatusSummary) -> String {
+    let mut output = String::new();
+    let _ = writeln!(
+        output,
+        "Project {} ({})",
+        project.id,
+        project.root.display()
+    );
+    let _ = writeln!(output, "  operations: {} total", summary.total());
+    let _ = writeln!(output, "    planned      {}", summary.planned);
+    let _ = writeln!(output, "    applying     {}", summary.applying);
+    let _ = writeln!(output, "    applied      {}", summary.applied);
+    let _ = writeln!(output, "    failed       {}", summary.failed);
+    let _ = writeln!(output, "    rolled_back  {}", summary.rolled_back);
+
+    match &summary.latest {
+        Some(operation) => {
+            let _ = writeln!(
+                output,
+                "  latest: #{} {} {} ({})",
+                operation.id,
+                operation.kind.as_str(),
+                operation.status.as_str(),
+                operation.created_at.to_rfc3339()
+            );
+        }
+        None => output.push_str("  latest: none\n"),
+    }
+
+    let lock_path = project.root.join(LOCK_DIR_NAME).join(LOCK_FILE_NAME);
+    if lock_path.exists() {
+        let _ = writeln!(output, "  project lock: held ({})", lock_path.display());
+    } else {
+        output.push_str("  project lock: not held");
+    }
+
+    output
+}
+
+fn describe_selection(selection: &Selection) -> String {
+    match selection {
+        Selection::Agent { name } => format!("agent={name}"),
+        Selection::Session { id } => format!("session={id}"),
+        Selection::File { path } => format!("file={path}"),
+        Selection::Operation { id } => format!("operation={id}"),
+        Selection::ChangeSet { id } => format!("change set={id}"),
+    }
+}
+
+fn conflict_option_label(option: agentundo_recovery::ConflictOption) -> &'static str {
+    use agentundo_recovery::ConflictOption;
+    match option {
+        ConflictOption::KeepCurrent => "keep-current",
+        ConflictOption::RestoreAnyway => "restore-anyway",
+        ConflictOption::Abort => "abort",
+    }
+}
+
+fn file_result_label(result: agentundo_recovery::FileApplyResult) -> &'static str {
+    use agentundo_recovery::FileApplyResult;
+    match result {
+        FileApplyResult::Applied => "applied",
+        FileApplyResult::Skipped => "skipped",
+        FileApplyResult::Conflict => "conflict",
+        FileApplyResult::Failed => "failed",
+    }
+}
+
+/// Returns the agent name of an agent-scoped journal operation.
+fn scope_agent(scope_json: &str) -> Option<String> {
+    match serde_json::from_str::<Selection>(scope_json) {
+        Ok(Selection::Agent { name }) => Some(name),
+        _ => None,
+    }
+}
+
+fn excerpt(text: &str, limit: usize) -> String {
+    let first = text.lines().next().unwrap_or_default().trim();
+    if first.chars().count() <= limit {
+        return first.to_string();
+    }
+    let mut truncated: String = first.chars().take(limit.saturating_sub(1)).collect();
+    truncated.push('…');
+    truncated
+}
+
+fn column_width(lengths: impl Iterator<Item = usize>, minimum: usize) -> usize {
+    lengths.max().unwrap_or(minimum).max(minimum)
+}
+
+fn sql_id(value: u64, label: &str) -> CliResult<i64> {
+    i64::try_from(value)
+        .map_err(|_| CliError::command_failed(format!("{label} id is out of range: {value}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli::OperationSource;
+    use agentundo_storage::{
+        DataPaths, NewFileAction, NewRecoveryOperation, RecoveryFileActionKind,
+        RecoveryOperationKind,
+    };
+
+    struct Fixture {
+        _temp: tempfile::TempDir,
+        root: PathBuf,
+        storage: Storage,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let temp = tempfile::tempdir().expect("temp dir");
+            let root = temp.path().join("project");
+            fs::create_dir_all(root.join("src")).expect("project directory");
+            let paths = DataPaths::from_root(temp.path().join("data")).expect("data paths");
+            let storage = Storage::open(paths).expect("opens storage");
+            storage
+                .projects()
+                .register(&root, None)
+                .expect("registers project");
+            Self {
+                _temp: temp,
+                root,
+                storage,
+            }
+        }
+
+        fn project(&self) -> Project {
+            resolve_project(&self.storage, &self.root).expect("project resolves")
+        }
+
+        fn write(&self, relative: &str, content: &str) {
+            let path = self.root.join(relative);
+            fs::create_dir_all(path.parent().expect("parent")).expect("creates parent");
+            fs::write(path, content).expect("writes file");
+        }
+
+        fn read(&self, relative: &str) -> String {
+            fs::read_to_string(self.root.join(relative)).expect("reads file")
+        }
+
+        fn exists(&self, relative: &str) -> bool {
+            self.root.join(relative).exists()
+        }
+
+        fn journal_len(&self) -> usize {
+            self.storage
+                .recovery_journal()
+                .list_recent_operations(self.project().id, 100)
+                .expect("lists operations")
+                .len()
+        }
+
+        fn change_sets(&self) -> usize {
+            self.storage
+                .changes()
+                .change_sets_for_project(self.project().id, 100)
+                .expect("lists change sets")
+                .len()
+        }
+    }
+
+    fn record_args(agent: &str, files: &[&str]) -> RecordArgs {
+        RecordArgs {
+            agent: agent.to_string(),
+            session: None,
+            file: files.iter().map(PathBuf::from).collect(),
+            all_changed: false,
+            source: OperationSource::Agent,
+            instruction: None,
+        }
+    }
+
+    fn all_changed_args(agent: &str) -> RecordArgs {
+        RecordArgs {
+            all_changed: true,
+            ..record_args(agent, &[])
+        }
+    }
+
+    fn recovery_args(scope: PlanScopeArgs) -> RecoveryArgs {
+        RecoveryArgs {
+            scope,
+            dry_run: false,
+            allow_restore_anyway: false,
+            yes: true,
+        }
+    }
+
+    fn no_scope() -> PlanScopeArgs {
+        PlanScopeArgs {
+            agent: None,
+            session: None,
+            file: None,
+            operation: None,
+        }
+    }
+
+    /// Extracts the recorded operation id from a `record` output.
+    fn operation_id(output: &str) -> u64 {
+        let line = output
+            .lines()
+            .find(|line| line.trim_start().starts_with("operation:"))
+            .expect("output lists the operation id");
+        line.split(':')
+            .nth(1)
+            .expect("id follows the label")
+            .trim()
+            .parse()
+            .expect("operation id is numeric")
+    }
+
+    #[test]
+    fn record_then_undo_then_redo_restores_exact_bytes() {
+        let fixture = Fixture::new();
+        fixture.write("src/a.rs", "alpha\n");
+        let error = record(
+            &fixture.storage,
+            &fixture.root,
+            &record_args("codex", &["src/a.rs", "src/b.rs"]),
+        )
+        .expect_err("src/b.rs does not exist yet");
+        assert!(error.to_string().contains("does not exist"), "{error}");
+
+        fixture.write("src/b.rs", "beta\n");
+        let output = record(
+            &fixture.storage,
+            &fixture.root,
+            &record_args("codex", &["src/a.rs", "src/b.rs"]),
+        )
+        .expect("records both files");
+        assert!(output.contains("Recorded change set 1."));
+        assert!(output.contains("2 created"), "{output}");
+        assert_eq!(fixture.change_sets(), 1);
+
+        // A dry run must not change files or journal rows.
+        let mut dry = recovery_args(no_scope());
+        dry.dry_run = true;
+        let plan = undo(&fixture.storage, &fixture.root, &dry).expect("plans");
+        assert!(plan.contains("Dry run"));
+        assert!(plan.contains("delete"));
+        assert_eq!(fixture.read("src/a.rs"), "alpha\n");
+        assert_eq!(fixture.journal_len(), 0);
+
+        // Without --yes nothing is applied.
+        let mut unconfirmed = recovery_args(no_scope());
+        unconfirmed.yes = false;
+        let output = undo(&fixture.storage, &fixture.root, &unconfirmed).expect("plans only");
+        assert!(output.contains("Re-run with --yes"));
+        assert_eq!(fixture.read("src/a.rs"), "alpha\n");
+        assert_eq!(fixture.journal_len(), 0);
+
+        let output = undo(&fixture.storage, &fixture.root, &recovery_args(no_scope()))
+            .expect("applies undo");
+        assert!(output.contains("result: applied"), "{output}");
+        assert!(!fixture.exists("src/a.rs"));
+        assert!(!fixture.exists("src/b.rs"));
+        assert_eq!(fixture.journal_len(), 1);
+
+        let output = redo(&fixture.storage, &fixture.root, &recovery_args(no_scope()))
+            .expect("applies redo");
+        assert!(output.contains("result: applied"), "{output}");
+        assert_eq!(fixture.read("src/a.rs"), "alpha\n");
+        assert_eq!(fixture.read("src/b.rs"), "beta\n");
+        assert_eq!(fixture.journal_len(), 2);
+    }
+
+    #[test]
+    fn undo_restores_the_previous_revision_only() {
+        let fixture = Fixture::new();
+        fixture.write("src/a.rs", "v1\n");
+        let created = record(
+            &fixture.storage,
+            &fixture.root,
+            &record_args("codex", &["src/a.rs"]),
+        )
+        .expect("records creation");
+        fixture.write("src/a.rs", "v2\n");
+        let modified = record(
+            &fixture.storage,
+            &fixture.root,
+            &record_args("codex", &["src/a.rs"]),
+        )
+        .expect("records modification");
+        assert!(modified.contains("1 modified"), "{modified}");
+
+        // Undoing only the modification restores the previous revision.
+        let scope = PlanScopeArgs {
+            operation: Some(operation_id(&modified)),
+            ..no_scope()
+        };
+        undo(&fixture.storage, &fixture.root, &recovery_args(scope))
+            .expect("undoes the modification");
+        assert_eq!(fixture.read("src/a.rs"), "v1\n");
+
+        // Undoing the creation removes the file.
+        let scope = PlanScopeArgs {
+            operation: Some(operation_id(&created)),
+            ..no_scope()
+        };
+        undo(&fixture.storage, &fixture.root, &recovery_args(scope)).expect("undoes the creation");
+        assert!(!fixture.exists("src/a.rs"));
+    }
+
+    #[test]
+    fn record_detects_a_deleted_file_and_undo_restores_it() {
+        let fixture = Fixture::new();
+        fixture.write("src/a.rs", "alpha\n");
+        record(
+            &fixture.storage,
+            &fixture.root,
+            &record_args("codex", &["src/a.rs"]),
+        )
+        .expect("records creation");
+
+        fs::remove_file(fixture.root.join("src/a.rs")).expect("deletes file");
+        let output = record(
+            &fixture.storage,
+            &fixture.root,
+            &record_args("codex", &["src/a.rs"]),
+        )
+        .expect("records deletion");
+        assert!(output.contains("1 deleted"), "{output}");
+
+        undo(&fixture.storage, &fixture.root, &recovery_args(no_scope()))
+            .expect("undoes the deletion");
+        assert_eq!(fixture.read("src/a.rs"), "alpha\n");
+    }
+
+    #[test]
+    fn record_refuses_when_nothing_changed() {
+        let fixture = Fixture::new();
+        fixture.write("src/a.rs", "alpha\n");
+        record(
+            &fixture.storage,
+            &fixture.root,
+            &record_args("codex", &["src/a.rs"]),
+        )
+        .expect("first record");
+
+        let error = record(
+            &fixture.storage,
+            &fixture.root,
+            &record_args("codex", &["src/a.rs"]),
+        )
+        .expect_err("nothing changed");
+        assert!(error.to_string().contains("nothing to record"), "{error}");
+        assert_eq!(fixture.change_sets(), 1);
+    }
+
+    #[test]
+    fn record_all_changed_only_considers_recorded_paths() {
+        let fixture = Fixture::new();
+        fixture.write("src/a.rs", "alpha\n");
+        record(
+            &fixture.storage,
+            &fixture.root,
+            &record_args("codex", &["src/a.rs"]),
+        )
+        .expect("records a.rs");
+
+        fixture.write("src/a.rs", "alpha v2\n");
+        fixture.write("src/untracked.rs", "new file\n");
+        let output = record(&fixture.storage, &fixture.root, &all_changed_args("codex"))
+            .expect("records the changed subset");
+        assert!(output.contains("1 modified"), "{output}");
+        assert!(!output.contains("untracked.rs"), "{output}");
+        assert_eq!(fixture.change_sets(), 2);
+    }
+
+    #[test]
+    fn undo_reports_a_conflict_and_leaves_the_file_untouched() {
+        let fixture = Fixture::new();
+        fixture.write("src/a.rs", "recorded\n");
+        record(
+            &fixture.storage,
+            &fixture.root,
+            &record_args("codex", &["src/a.rs"]),
+        )
+        .expect("records creation");
+
+        fixture.write("src/a.rs", "edited outside agentundo\n");
+        let error = undo(&fixture.storage, &fixture.root, &recovery_args(no_scope()))
+            .expect_err("conflict must fail");
+        let message = error.to_string();
+        assert!(message.contains("conflict"), "{message}");
+        assert_eq!(fixture.read("src/a.rs"), "edited outside agentundo\n");
+        assert_eq!(fixture.journal_len(), 0);
+
+        // The explicit override restores despite the conflict.
+        let mut override_args = recovery_args(no_scope());
+        override_args.allow_restore_anyway = true;
+        let output =
+            undo(&fixture.storage, &fixture.root, &override_args).expect("restores anyway");
+        assert!(output.contains("safety snapshots"), "{output}");
+        assert!(!fixture.exists("src/a.rs"));
+    }
+
+    #[test]
+    fn undo_uses_the_selected_scope() {
+        let fixture = Fixture::new();
+        fixture.write("src/a.rs", "alpha\n");
+        record(
+            &fixture.storage,
+            &fixture.root,
+            &record_args("codex", &["src/a.rs"]),
+        )
+        .expect("records a.rs");
+        fixture.write("src/b.rs", "beta\n");
+        record(
+            &fixture.storage,
+            &fixture.root,
+            &record_args("claude", &["src/b.rs"]),
+        )
+        .expect("records b.rs");
+
+        let scope = PlanScopeArgs {
+            agent: Some("codex".to_string()),
+            ..no_scope()
+        };
+        undo(&fixture.storage, &fixture.root, &recovery_args(scope))
+            .expect("undoes the agent scope");
+        assert!(!fixture.exists("src/a.rs"));
+        assert!(fixture.exists("src/b.rs"));
+
+        let scope = PlanScopeArgs {
+            file: Some(PathBuf::from("src/b.rs")),
+            ..no_scope()
+        };
+        undo(&fixture.storage, &fixture.root, &recovery_args(scope))
+            .expect("undoes the file scope");
+        assert!(!fixture.exists("src/b.rs"));
+    }
+
+    #[test]
+    fn history_lists_operations_newest_first() {
+        let fixture = Fixture::new();
+        fixture.write("src/a.rs", "alpha\n");
+        record(
+            &fixture.storage,
+            &fixture.root,
+            &record_args("codex", &["src/a.rs"]),
+        )
+        .expect("records");
+        undo(&fixture.storage, &fixture.root, &recovery_args(no_scope())).expect("undoes");
+        redo(&fixture.storage, &fixture.root, &recovery_args(no_scope())).expect("redoes");
+
+        let output = history(
+            &fixture.storage,
+            &fixture.root,
+            &HistoryArgs {
+                agent: None,
+                limit: 20,
+            },
+        )
+        .expect("lists history");
+        let lines: Vec<&str> = output.lines().collect();
+        assert!(lines[0].contains("ID"), "{output}");
+        assert!(lines[1].contains("redo"), "{output}");
+        assert!(lines[2].contains("undo"), "{output}");
+
+        let limited = history(
+            &fixture.storage,
+            &fixture.root,
+            &HistoryArgs {
+                agent: None,
+                limit: 1,
+            },
+        )
+        .expect("limits");
+        assert_eq!(limited.lines().count(), 2, "{limited}");
+    }
+
+    #[test]
+    fn status_counts_operations_and_reports_the_lock() {
+        let fixture = Fixture::new();
+        let output = status(
+            &fixture.storage,
+            &fixture.root,
+            &StatusArgs { recover: false },
+        )
+        .expect("status");
+        assert!(output.contains("0 total"), "{output}");
+        assert!(output.contains("not held"), "{output}");
+
+        fixture.write("src/a.rs", "alpha\n");
+        record(
+            &fixture.storage,
+            &fixture.root,
+            &record_args("codex", &["src/a.rs"]),
+        )
+        .expect("records");
+        undo(&fixture.storage, &fixture.root, &recovery_args(no_scope())).expect("undoes");
+
+        let output = status(
+            &fixture.storage,
+            &fixture.root,
+            &StatusArgs { recover: false },
+        )
+        .expect("status");
+        assert!(output.contains("1 total"), "{output}");
+        assert!(output.contains("applied      1"), "{output}");
+        assert!(output.contains("latest: #1 undo applied"), "{output}");
+
+        let held = agentundo_storage::ProjectLock::acquire(&fixture.root).expect("locks");
+        let output = status(
+            &fixture.storage,
+            &fixture.root,
+            &StatusArgs { recover: false },
+        )
+        .expect("status");
+        assert!(output.contains("project lock: held"), "{output}");
+        drop(held);
+    }
+
+    #[test]
+    fn status_recover_reconciles_interrupted_operations() {
+        let fixture = Fixture::new();
+        let project = fixture.project();
+        fixture.write("src/a.rs", "alpha\n");
+
+        let snapshot = fixture
+            .storage
+            .snapshots()
+            .expect("snapshots")
+            .store_bytes(b"alpha\n")
+            .expect("stores");
+
+        let journal = fixture.storage.recovery_journal();
+        let operation_id = journal
+            .create_operation_with_actions(
+                NewRecoveryOperation {
+                    project_id: project.id,
+                    kind: RecoveryOperationKind::Undo,
+                    scope_json: "{\"kind\":\"change_set\",\"id\":1}".to_string(),
+                    fingerprint: "test".to_string(),
+                    target_change_set_id: None,
+                    redo_of: None,
+                },
+                &[NewFileAction {
+                    path: "src/a.rs".to_string(),
+                    action: RecoveryFileActionKind::Restore,
+                    expected_current_hash: None,
+                    target_hash: Some(snapshot.hash),
+                }],
+            )
+            .expect("creates operation");
+        journal
+            .mark_status(
+                operation_id,
+                agentundo_storage::RecoveryOperationStatus::Applying,
+                None,
+            )
+            .expect("marks applying");
+
+        let output = status(
+            &fixture.storage,
+            &fixture.root,
+            &StatusArgs { recover: true },
+        )
+        .expect("recovers");
+        assert!(
+            output.contains("reconciled 1 interrupted operation"),
+            "{output}"
+        );
+        assert!(output.contains("applied"), "{output}");
+    }
+
+    #[test]
+    fn commands_require_a_registered_project() {
+        let fixture = Fixture::new();
+        let other = fixture._temp.path().join("unregistered");
+        fs::create_dir_all(&other).expect("creates directory");
+
+        let error = record(&fixture.storage, &other, &record_args("codex", &["a.rs"]))
+            .expect_err("unregistered project");
+        assert!(error.to_string().contains("agentundo init"), "{error}");
+
+        let error = status(&fixture.storage, &other, &StatusArgs { recover: false })
+            .expect_err("unregistered project");
+        assert!(error.to_string().contains("agentundo init"), "{error}");
+    }
+
+    #[test]
+    fn record_reuses_a_given_session() {
+        let fixture = Fixture::new();
+        fixture.write("src/a.rs", "alpha\n");
+        let session = fixture
+            .storage
+            .changes()
+            .record_session(fixture.project().id, Some("codex"), None, Timestamp::now())
+            .expect("records session");
+
+        let mut args = record_args("codex", &["src/a.rs"]);
+        args.session = Some(u64::try_from(session.get()).expect("positive"));
+        let output = record(&fixture.storage, &fixture.root, &args).expect("records");
+        assert!(
+            output.contains(&format!("session: {}", session.get())),
+            "{output}"
+        );
+    }
+
+    #[test]
+    fn excerpts_are_truncated_to_one_line() {
+        assert_eq!(excerpt("first line\nsecond line", 60), "first line");
+        assert!(excerpt("abcdefghij", 5).ends_with('…'));
+        assert_eq!(excerpt("", 5), "");
+    }
+}

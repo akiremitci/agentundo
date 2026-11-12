@@ -13,6 +13,7 @@ name = "agentundo-app"
 version = "0.1.0-alpha"
 dependencies = [
  "agentundo-core",
+ "agentundo-recovery",
  "agentundo-storage",
  "serde",
  "serde_json",
@@ -25,8 +26,10 @@ name = "agentundo-cli"
 version = "0.1.0-alpha"
 dependencies = [
  "agentundo-core",
+ "agentundo-recovery",
  "agentundo-storage",
  "clap",
+ "serde_json",
  "tempfile",
 ]
 

@@ -14,6 +14,7 @@
 
 #![forbid(unsafe_code)]
 
+mod changes;
 pub mod cli;
 pub mod error;
 
@@ -24,15 +25,29 @@ use std::path::{Path, PathBuf};
 use agentundo_core::{ProjectName, ProjectRepository};
 use agentundo_storage::{DataPaths, Storage};
 
-pub use cli::{Cli, CliCommand, InitArgs};
+pub use cli::{
+    ChangesArgs, ChangesCommand, Cli, CliCommand, HistoryArgs, InitArgs, OperationSource,
+    PlanScopeArgs, RecordArgs, RecoveryArgs, StatusArgs,
+};
 pub use error::{CliError, CliResult};
 
 /// Executes a parsed command and returns the text to print.
+///
+/// File-system commands resolve the project from the current directory, so
+/// [`execute_in`] additionally accepts an explicit starting directory for tests
+/// and for callers that already know the working directory.
 pub fn execute(cli: &Cli) -> CliResult<String> {
+    let start_dir = current_directory()?;
+    execute_in(cli, &start_dir)
+}
+
+/// Executes a parsed command as if it ran inside `start_dir`.
+pub fn execute_in(cli: &Cli, start_dir: &Path) -> CliResult<String> {
     match &cli.command {
         CliCommand::Version => Ok(version_text()),
         CliCommand::Init(args) => init(cli.data_dir.as_deref(), args),
         CliCommand::Projects => projects(cli.data_dir.as_deref()),
+        CliCommand::Changes(args) => changes(cli.data_dir.as_deref(), start_dir, args),
     }
 }
 
@@ -50,6 +65,17 @@ fn open_storage(override_dir: Option<&Path>) -> CliResult<Storage> {
 
 fn current_directory() -> CliResult<PathBuf> {
     env::current_dir().map_err(|source| CliError::io("read current directory", source))
+}
+
+fn changes(override_dir: Option<&Path>, start_dir: &Path, args: &ChangesArgs) -> CliResult<String> {
+    let storage = open_storage(override_dir)?;
+    match &args.command {
+        ChangesCommand::Record(record) => changes::record(&storage, start_dir, record),
+        ChangesCommand::Undo(undo) => changes::undo(&storage, start_dir, undo),
+        ChangesCommand::Redo(redo) => changes::redo(&storage, start_dir, redo),
+        ChangesCommand::History(history) => changes::history(&storage, start_dir, history),
+        ChangesCommand::Status(status) => changes::status(&storage, start_dir, status),
+    }
 }
 
 fn init(override_dir: Option<&Path>, args: &InitArgs) -> CliResult<String> {
