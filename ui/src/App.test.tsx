@@ -1,0 +1,92 @@
+/**
+ * Copyright (c) 2026 Ahmet Kiremitci.
+ * Licensed under the Apache License, Version 2.0.
+ *
+ * File: App.test.tsx
+ * Author: Ahmet Kiremitci
+ * Description: Navigation, language and theme tests for the application shell
+ */
+
+import { render, screen, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { describe, expect, it } from 'vitest';
+
+import { App } from './App';
+
+/** Section labels in sidebar order. */
+const SECTION_LABELS = [
+    'Dashboard',
+    'Projects',
+    'Activity History',
+    'Recovery',
+    'AI Review',
+    'Code Improvement',
+    'Standards Compliance',
+    'AI Providers',
+    'Settings',
+];
+
+describe('application shell', () => {
+    it('renders the nine section links and the dashboard placeholder', () => {
+        render(<App />);
+
+        const nav = screen.getByRole('navigation', { name: 'Main navigation' });
+        const links = within(nav).getAllByRole('link');
+
+        expect(links).toHaveLength(9);
+        expect(links.map((link) => link.textContent)).toEqual(
+            SECTION_LABELS.map((label, index) => `${String(index + 1).padStart(2, '0')}${label}`),
+        );
+        expect(screen.getByRole('heading', { level: 1, name: 'Dashboard' })).toBeInTheDocument();
+        expect(screen.getByText('Coming in a later phase')).toBeInTheDocument();
+    });
+
+    it('navigates to every section through the sidebar', async () => {
+        const user = userEvent.setup();
+        render(<App />);
+
+        for (const label of SECTION_LABELS) {
+            await user.click(screen.getByRole('link', { name: label }));
+            expect(screen.getByRole('heading', { level: 1, name: label })).toBeInTheDocument();
+            expect(screen.getByText('Coming in a later phase')).toBeInTheDocument();
+        }
+
+        expect(window.location.hash).toBe('#/settings');
+    });
+
+    it('redirects unknown routes to the dashboard', () => {
+        window.location.hash = '#/unknown-section';
+
+        render(<App />);
+
+        expect(screen.getByRole('heading', { level: 1, name: 'Dashboard' })).toBeInTheDocument();
+        expect(window.location.hash).toBe('#/');
+    });
+
+    it('switches the interface language from the header', async () => {
+        const user = userEvent.setup();
+        render(<App />);
+
+        await user.selectOptions(screen.getByRole('combobox'), 'tr');
+
+        expect(screen.getByRole('link', { name: 'Kontrol Paneli' })).toBeInTheDocument();
+        expect(
+            screen.getByRole('heading', { level: 1, name: 'Kontrol Paneli' }),
+        ).toBeInTheDocument();
+    });
+
+    it('toggles the dark theme through the data-theme attribute', async () => {
+        const user = userEvent.setup();
+        render(<App />);
+
+        const toggle = screen.getByRole('button', { name: /theme/i });
+        expect(document.documentElement.dataset.theme).toBe('light');
+        expect(toggle).toHaveAttribute('aria-pressed', 'false');
+
+        await user.click(toggle);
+
+        expect(document.documentElement.dataset.theme).toBe('dark');
+        expect(toggle).toHaveAttribute('aria-pressed', 'true');
+        expect(toggle).toHaveTextContent('Theme: Dark');
+    });
+});

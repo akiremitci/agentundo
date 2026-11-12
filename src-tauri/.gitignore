@@ -1,0 +1,10 @@
+# Copyright (c) 2026 Ahmet Kiremitci.
+# Licensed under the Apache License, Version 2.0.
+#
+# File: .gitignore
+# Author: Ahmet Kiremitci
+# Description: Build artifacts of the desktop shell crate
+#
+# This crate is a root workspace member; `Cargo.lock` is managed at the
+# repository root.
+/target/
