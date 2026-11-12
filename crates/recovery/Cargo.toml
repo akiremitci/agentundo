@@ -1,0 +1,21 @@
+# Copyright (c) 2026 Ahmet Kiremitci.
+# Licensed under the Apache License, Version 2.0.
+#
+# File: Cargo.toml
+# Author: Ahmet Kiremitci
+# Description: Recovery Engine for AgentUndo — selective undo/redo, journal, crash recovery
+
+[package]
+name = "agentundo-recovery"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+authors = ["Ahmet Kiremitci"]
+description = "Recovery Engine for AgentUndo — selective undo/redo, journal, crash recovery"
+
+[dependencies]
+agentundo-core = { path = "../core", version = "0.1.0-alpha" }
+agentundo-storage = { path = "../storage", version = "0.1.0-alpha" }
+diff = { path = "../diff", package = "agentundo-diff" }
+thiserror = { workspace = true }
+serde = { version = "1", features = ["derive"], workspace = true }

@@ -1,0 +1,14 @@
+# Copyright (c) 2026 Ahmet Kiremitci.
+# Licensed under the Apache License, Version 2.0.
+
+# File: Cargo.toml
+# Author: Ahmet Kiremitci
+# Description: Pure diff/patch crate for AgentUndo (exact-match only, fuzzy apply OFF)
+
+[package]
+name = "agentundo-diff"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+agentundo-core = { path = "../core", version = "0.1.0-alpha" }
