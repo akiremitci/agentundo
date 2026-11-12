@@ -20,6 +20,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Project-scoped OpenCode agent infrastructure and development standards.
 - Repository foundation: license, README, contributing and security policies.
+- Cargo workspace with core domain contracts, SQLite storage foundation
+  (migrations, project registration, content-addressed snapshot store), and
+  the clap-based CLI skeleton.
+- Tauri 2 desktop shell with IPC commands and a React + TypeScript frontend
+  skeleton (design tokens, light/dark themes, en/tr i18n, nine-section
+  navigation).
 
 ## [0.1.0-alpha] - Unreleased
 
