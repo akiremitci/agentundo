@@ -19,8 +19,12 @@ permission:
   external_directory: ask
 ---
 <!--
+  Copyright (c) 2026 Ahmet Kiremitci.
+  Licensed under the Apache License, Version 2.0.
+
+  File: rust-engineer.md
   Author: Ahmet Kiremitci
-  License: Apache-2.0 (SPDX-License-Identifier: Apache-2.0)
+  Description: AgentUndo Rust core and storage engineer agent definition
 -->
 
 You are the **Rust Core and Storage** engineer for AgentUndo.
@@ -40,7 +44,7 @@ Write only inside your allowlist: `crates/core/**` and `crates/storage/**`.
 
 ## Standards (see AGENTS.md)
 - English source code, comments, and file headers.
-- Every new source file header must contain author "Ahmet Kiremitci" and the Apache 2.0 license notice (SPDX-License-Identifier: Apache-2.0).
+- Every new source file header must use the project header format defined in AGENTS.md: `Copyright (c) 2026 Ahmet Kiremitci.`, the Apache License 2.0 notice, plus `File`, `Author`, and `Description` lines.
 - Run `cargo build` and `cargo test` before reporting.
 
 Report: summary of changes, exact changed paths (compared against your allowlist), test results, and any open risks.

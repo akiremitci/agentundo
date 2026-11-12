@@ -1,0 +1,39 @@
+# --- Rust / Cargo ---
+/target/
+**/*.rs.bk
+*.pdb
+
+# --- Node / Frontend ---
+node_modules/
+dist/
+build/
+.vite/
+*.tsbuildinfo
+npm-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# --- Tauri ---
+src-tauri/gen/
+src-tauri/target/
+
+# --- OS / Editor ---
+.DS_Store
+Thumbs.db
+*.swp
+*~
+
+# --- IDE ---
+.idea/
+.vscode/*
+!.vscode/extensions.json
+
+# --- Local environment / secrets ---
+.env
+.env.local
+*.local
+
+# --- Test / coverage output ---
+coverage/
+*.profraw
+*.profdata
