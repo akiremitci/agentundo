@@ -13,7 +13,16 @@ const { invokeMock } = vi.hoisted(() => ({ invokeMock: vi.fn() }));
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: invokeMock }));
 
-import { BROWSER_PREVIEW_VERSION, IpcError, ipc, isTauriRuntime } from './client';
+import {
+    BROWSER_PREVIEW_APPLY_OUTCOME,
+    BROWSER_PREVIEW_VERSION,
+    DEFAULT_RECOVERY_HISTORY_LIMIT,
+    IpcError,
+    browserPreviewPlan,
+    browserPreviewStatus,
+    ipc,
+    isTauriRuntime,
+} from './client';
 
 const TAURI_INTERNALS_KEY = '__TAURI_INTERNALS__';
 
@@ -67,6 +76,67 @@ describe('ipc client', () => {
         await expect(ipc.appVersion()).rejects.toMatchObject({
             command: 'app_version',
             message: 'database is locked',
+        });
+    });
+});
+
+describe('recovery IPC commands', () => {
+    const planRequest = { direction: 'undo' as const, scope: { kind: 'project' as const } };
+    const applyRequest = { ...planRequest, allowRestoreAnyway: false, confirm: true };
+
+    it('serves deterministic fallbacks outside the desktop shell', async () => {
+        await expect(ipc.recoveryStatus(3)).resolves.toEqual(browserPreviewStatus(3));
+        await expect(ipc.recoveryHistory(3)).resolves.toEqual([]);
+        await expect(ipc.recoverySessions(3)).resolves.toEqual([]);
+        await expect(ipc.recoveryPlan(3, planRequest)).resolves.toEqual(
+            browserPreviewPlan(3, planRequest),
+        );
+        await expect(ipc.recoveryApply(3, applyRequest)).resolves.toEqual(
+            BROWSER_PREVIEW_APPLY_OUTCOME,
+        );
+        await expect(ipc.recoveryCrashRecover(3)).resolves.toEqual([]);
+        expect(invokeMock).not.toHaveBeenCalled();
+    });
+
+    it('passes camelCase arguments to the registered command names', async () => {
+        enterTauriRuntime();
+        invokeMock.mockResolvedValue(BROWSER_PREVIEW_APPLY_OUTCOME);
+
+        await ipc.recoveryStatus(3);
+        expect(invokeMock).toHaveBeenLastCalledWith('recovery_status', { projectId: 3 });
+
+        await ipc.recoveryHistory(3);
+        expect(invokeMock).toHaveBeenLastCalledWith('recovery_history', {
+            projectId: 3,
+            limit: DEFAULT_RECOVERY_HISTORY_LIMIT,
+        });
+
+        await ipc.recoverySessions(3);
+        expect(invokeMock).toHaveBeenLastCalledWith('list_sessions', { projectId: 3 });
+
+        await ipc.recoveryPlan(3, planRequest);
+        expect(invokeMock).toHaveBeenLastCalledWith('recovery_plan', {
+            projectId: 3,
+            request: planRequest,
+        });
+
+        await ipc.recoveryApply(3, applyRequest);
+        expect(invokeMock).toHaveBeenLastCalledWith('recovery_apply', {
+            projectId: 3,
+            request: applyRequest,
+        });
+
+        await ipc.recoveryCrashRecover(3);
+        expect(invokeMock).toHaveBeenLastCalledWith('recovery_crash_recover', { projectId: 3 });
+    });
+
+    it('surfaces recovery command failures with the command name', async () => {
+        enterTauriRuntime();
+        invokeMock.mockRejectedValue('project is not registered');
+
+        await expect(ipc.recoveryApply(3, applyRequest)).rejects.toMatchObject({
+            command: 'recovery_apply',
+            message: 'project is not registered',
         });
     });
 });

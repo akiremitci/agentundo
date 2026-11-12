@@ -8,13 +8,22 @@
 //! Desktop shell of AgentUndo.
 //!
 //! This crate owns the window, the IPC surface and the glue that calls the
-//! public APIs of `agentundo-core` and `agentundo-storage`. It contains no
-//! business rules and no SQL: persistence stays in the storage crate.
+//! public APIs of `agentundo-core`, `agentundo-storage` and `agentundo-recovery`.
+//! It contains no business rules and no SQL: persistence stays in the storage
+//! crate and recovery planning stays in the recovery crate.
 
 mod commands;
+mod recovery;
 mod state;
 
 pub use commands::{app_version, list_projects, AppVersionInfo, ProjectSummary};
+pub use recovery::{
+    list_sessions, recovery_apply, recovery_crash_recover, recovery_history, recovery_plan,
+    recovery_status, RecoveryApplyOutcomeDto, RecoveryApplyRequestDto, RecoveryDirection,
+    RecoveryFileActionDto, RecoveryOperationDto, RecoveryPlanConflictDto, RecoveryPlanDto,
+    RecoveryPlanRequestDto, RecoveryPlannedFileDto, RecoveryScopeDto, RecoveryScopeRequestDto,
+    RecoveryScopeValueDto, RecoverySessionDto, RecoveryStatusDto,
+};
 pub use state::AppState;
 
 /// Starts the desktop application.
@@ -24,7 +33,13 @@ pub fn run() {
         .manage(AppState::new())
         .invoke_handler(tauri::generate_handler![
             commands::app_version,
-            commands::list_projects
+            commands::list_projects,
+            recovery::recovery_status,
+            recovery::recovery_history,
+            recovery::list_sessions,
+            recovery::recovery_plan,
+            recovery::recovery_apply,
+            recovery::recovery_crash_recover
         ])
         .run(tauri::generate_context!())
         .expect("failed to start the AgentUndo desktop shell");

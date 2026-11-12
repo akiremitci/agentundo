@@ -9,7 +9,21 @@
 
 import { invoke } from '@tauri-apps/api/core';
 
-import { IPC_COMMANDS, type AppVersionInfo, type IpcCommand, type ProjectSummary } from './types';
+import {
+    IPC_COMMANDS,
+    type AppVersionInfo,
+    type IpcCommand,
+    type ProjectSummary,
+    type RecoveryApplyOutcomeDto,
+    type RecoveryApplyRequestDto,
+    type RecoveryOperationDto,
+    type RecoveryPlanDto,
+    type RecoveryPlanRequestDto,
+    type RecoveryScopeDto,
+    type RecoveryScopeRequestDto,
+    type RecoverySessionDto,
+    type RecoveryStatusDto,
+} from './types';
 
 /** Thrown when an IPC command fails inside the desktop shell. */
 export class IpcError extends Error {
@@ -55,13 +69,77 @@ export const BROWSER_PREVIEW_VERSION = {
     tauriVersion: null,
 } as unknown as AppVersionInfo;
 
-async function invokeCommand<T>(command: IpcCommand, fallback: () => T): Promise<T> {
+/** Number of recovery history rows requested by the browser preview. */
+export const DEFAULT_RECOVERY_HISTORY_LIMIT = 50;
+
+/** Deterministic status served outside the desktop shell. */
+export function browserPreviewStatus(projectId: number): RecoveryStatusDto {
+    return {
+        projectId,
+        planned: 0,
+        applying: 0,
+        applied: 0,
+        failed: 0,
+        rolledBack: 0,
+        total: 0,
+        latest: null,
+        lockHeld: false,
+        latestChangeSetId: null,
+    };
+}
+
+function previewScope(scope: RecoveryScopeRequestDto): RecoveryScopeDto {
+    return {
+        kind: scope.kind,
+        value: scope.value === undefined ? null : String(scope.value),
+    };
+}
+
+/** Deterministic, empty plan served outside the desktop shell. */
+export function browserPreviewPlan(
+    projectId: number,
+    request: RecoveryPlanRequestDto,
+): RecoveryPlanDto {
+    return {
+        direction: request.direction,
+        isRedo: request.direction === 'redo',
+        projectId,
+        requestedScope: previewScope(request.scope),
+        resolvedScope: previewScope(request.scope),
+        changeSetIds: [],
+        summary: '',
+        fingerprint: 'sha256:browser-preview',
+        files: [],
+        conflicts: [],
+        actionableCount: 0,
+        idempotentCount: 0,
+    };
+}
+
+/** Deterministic outcome served outside the desktop shell. */
+export const BROWSER_PREVIEW_APPLY_OUTCOME: RecoveryApplyOutcomeDto = {
+    result: 'conflict',
+    operationId: null,
+    message: '',
+    fileResults: {},
+    conflicts: [],
+    safetySnapshots: {},
+    safetySnapshotCount: 0,
+};
+
+type CommandArgs = Record<string, unknown> | undefined;
+
+async function invokeCommand<T>(
+    command: IpcCommand,
+    fallback: () => T,
+    args?: CommandArgs,
+): Promise<T> {
     if (!isTauriRuntime()) {
         return fallback();
     }
 
     try {
-        return await invoke<T>(command);
+        return args ? await invoke<T>(command, args) : await invoke<T>(command);
     } catch (cause) {
         throw new IpcError(command, cause);
     }
@@ -82,5 +160,68 @@ export const ipc = {
      */
     listProjects(): Promise<readonly ProjectSummary[]> {
         return invokeCommand<readonly ProjectSummary[]>(IPC_COMMANDS.listProjects, () => []);
+    },
+
+    /** Reads the recovery journal summary of a project. */
+    recoveryStatus(projectId: number): Promise<RecoveryStatusDto> {
+        return invokeCommand(
+            IPC_COMMANDS.recoveryStatus,
+            () => browserPreviewStatus(projectId),
+            { projectId },
+        );
+    },
+
+    /** Reads the newest recovery operations of a project, newest first. */
+    recoveryHistory(
+        projectId: number,
+        limit: number = DEFAULT_RECOVERY_HISTORY_LIMIT,
+    ): Promise<readonly RecoveryOperationDto[]> {
+        return invokeCommand<readonly RecoveryOperationDto[]>(
+            IPC_COMMANDS.recoveryHistory,
+            () => [],
+            { projectId, limit },
+        );
+    },
+
+    /** Lists the sessions that recorded changes in a project. */
+    recoverySessions(projectId: number): Promise<readonly RecoverySessionDto[]> {
+        return invokeCommand<readonly RecoverySessionDto[]>(
+            IPC_COMMANDS.listSessions,
+            () => [],
+            { projectId },
+        );
+    },
+
+    /** Plans an undo or redo operation without writing anything. */
+    recoveryPlan(
+        projectId: number,
+        request: RecoveryPlanRequestDto,
+    ): Promise<RecoveryPlanDto> {
+        return invokeCommand(
+            IPC_COMMANDS.recoveryPlan,
+            () => browserPreviewPlan(projectId, request),
+            { projectId, request },
+        );
+    },
+
+    /** Applies an undo or redo operation after explicit confirmation. */
+    recoveryApply(
+        projectId: number,
+        request: RecoveryApplyRequestDto,
+    ): Promise<RecoveryApplyOutcomeDto> {
+        return invokeCommand(
+            IPC_COMMANDS.recoveryApply,
+            () => BROWSER_PREVIEW_APPLY_OUTCOME,
+            { projectId, request },
+        );
+    },
+
+    /** Reconciles journal operations interrupted by a crash. */
+    recoveryCrashRecover(projectId: number): Promise<readonly RecoveryOperationDto[]> {
+        return invokeCommand<readonly RecoveryOperationDto[]>(
+            IPC_COMMANDS.recoveryCrashRecover,
+            () => [],
+            { projectId },
+        );
     },
 };

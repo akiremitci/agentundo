@@ -23,6 +23,7 @@ tauri-build.workspace = true
 
 [dependencies]
 agentundo-core.workspace = true
+agentundo-recovery.workspace = true
 agentundo-storage.workspace = true
 serde.workspace = true
 tauri.workspace = true

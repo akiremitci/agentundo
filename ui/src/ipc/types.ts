@@ -15,6 +15,12 @@
 export const IPC_COMMANDS = {
     appVersion: 'app_version',
     listProjects: 'list_projects',
+    recoveryStatus: 'recovery_status',
+    recoveryHistory: 'recovery_history',
+    listSessions: 'list_sessions',
+    recoveryPlan: 'recovery_plan',
+    recoveryApply: 'recovery_apply',
+    recoveryCrashRecover: 'recovery_crash_recover',
 } as const;
 
 /** Union of every exposed IPC command name. */
@@ -42,4 +48,251 @@ export interface ProjectSummary {
     createdAt: string;
     /** Last metadata change as an RFC 3339 UTC string. */
     updatedAt: string;
+}
+
+/** Direction of a recovery request. */
+export type RecoveryDirection = 'undo' | 'redo';
+
+/** Scope kinds accepted by the recovery commands. */
+export type RecoveryScopeKind = 'project' | 'agent' | 'session' | 'file' | 'operation';
+
+/** Scope value sent over the IPC boundary: a name, path or identifier. */
+export type RecoveryScopeValue = string | number;
+
+/** Scope sent with a plan or apply request. */
+export interface RecoveryScopeRequestDto {
+    /** Scope kind. */
+    kind: RecoveryScopeKind;
+    /** Scope value; omitted for project scope. */
+    value?: RecoveryScopeValue;
+}
+
+/** Scope echoed back by the backend. */
+export interface RecoveryScopeDto {
+    /** Requested or resolved scope kind. */
+    kind: string;
+    /** Text form of the scope value, or `null` when the scope has none. */
+    value: string | null;
+}
+
+/** What the apply step does with one file. */
+export type RecoveryFileAction = 'restore' | 'delete' | 'keep_current' | 'restore_anyway';
+
+/** Resolution options offered for a conflict. */
+export type RecoveryConflictOption = 'keep_current' | 'restore_anyway' | 'abort';
+
+/** One planned file action. */
+export interface RecoveryPlannedFileDto {
+    /** Project-relative path. */
+    path: string;
+    /** Planned action. */
+    action: RecoveryFileAction;
+    /** Whether the file already matches the target state. */
+    isIdempotent: boolean;
+    /** Whether the file conflicts with the recorded state. */
+    hasConflict: boolean;
+    /** Explanation of the conflict, when one was detected. */
+    conflictReason: string | null;
+    /** Resolution options offered for this file. */
+    conflictOptions: RecoveryConflictOption[];
+    /** Unified-style preview of the content change. */
+    diffPreview: string;
+    /** Content hash observed on disk while planning. */
+    currentHash: string | null;
+    /** Content hash the action restores. */
+    targetHash: string | null;
+    /** Content hash recorded for the state the operation starts from. */
+    expectedHash: string | null;
+    /** Executable bit the restored file must have. */
+    targetExecutable: boolean;
+}
+
+/** One conflict raised by a plan. */
+export interface RecoveryPlanConflictDto {
+    /** Project-relative path. */
+    path: string;
+    /** Why the conflict occurred. */
+    reason: string;
+    /** Resolution options offered for this path. */
+    options: RecoveryConflictOption[];
+}
+
+/** Dry-run plan returned by `recovery_plan`. */
+export interface RecoveryPlanDto {
+    /** Undo or redo. */
+    direction: RecoveryDirection;
+    /** Whether the plan is a redo plan. */
+    isRedo: boolean;
+    /** Project the plan belongs to. */
+    projectId: number;
+    /** Scope the caller requested. */
+    requestedScope: RecoveryScopeDto;
+    /** Scope the engine actually planned for. */
+    resolvedScope: RecoveryScopeDto;
+    /** Change sets included in the plan. */
+    changeSetIds: number[];
+    /** Human readable plan summary. */
+    summary: string;
+    /** Stable plan fingerprint. */
+    fingerprint: string;
+    /** Per-file actions, ordered by path. */
+    files: RecoveryPlannedFileDto[];
+    /** Conflicts detected while planning. */
+    conflicts: RecoveryPlanConflictDto[];
+    /** Number of files that would be written or removed. */
+    actionableCount: number;
+    /** Number of files already in their target state. */
+    idempotentCount: number;
+}
+
+/** Journaled file action kind. */
+export type RecoveryFileActionKind = 'restore' | 'delete' | 'rename';
+
+/** Journaled file action status. */
+export type RecoveryFileActionStatus =
+    | 'pending'
+    | 'applied'
+    | 'skipped'
+    | 'conflict'
+    | 'failed';
+
+/** One journaled file action. */
+export interface RecoveryFileActionDto {
+    /** Project-relative path. */
+    path: string;
+    /** Action kind. */
+    action: RecoveryFileActionKind;
+    /** Current per-file outcome. */
+    status: RecoveryFileActionStatus;
+    /** Hash expected before the action ran. */
+    expectedCurrentHash: string | null;
+    /** Hash the action restored. */
+    targetHash: string | null;
+    /** Explanation recorded for a conflict. */
+    conflictReason: string | null;
+    /** When the action was applied. */
+    appliedAt: string | null;
+}
+
+/** Journaled operation kind. */
+export type RecoveryOperationKind = 'undo' | 'redo';
+
+/** Journaled operation status. */
+export type RecoveryOperationStatus =
+    | 'planned'
+    | 'applying'
+    | 'applied'
+    | 'failed'
+    | 'rolled_back';
+
+/** One journaled recovery operation. */
+export interface RecoveryOperationDto {
+    /** Journal row identifier. */
+    id: number;
+    /** Project the operation belongs to. */
+    projectId: number;
+    /** Undo or redo. */
+    kind: RecoveryOperationKind;
+    /** Lifecycle status. */
+    status: RecoveryOperationStatus;
+    /** JSON description of the selected scope. */
+    scopeJson: string;
+    /** Plan fingerprint recorded with the operation. */
+    fingerprint: string;
+    /** Change set the operation targets, when any. */
+    targetChangeSetId: number | null;
+    /** Journaled operation this redo reverts, when any. */
+    redoOf: number | null;
+    /** When the operation was planned. */
+    createdAt: string;
+    /** When the operation started writing to disk. */
+    startedAt: string | null;
+    /** When the operation reached a terminal state. */
+    finishedAt: string | null;
+    /** Failure or rollback explanation. */
+    errorMessage: string | null;
+    /** Number of file actions in the operation. */
+    fileCount: number;
+    /** Per-file outcomes. */
+    fileActions: RecoveryFileActionDto[];
+}
+
+/** Per-status counts returned by `recovery_status`. */
+export interface RecoveryStatusDto {
+    /** Project the summary describes. */
+    projectId: number;
+    /** Number of planned operations. */
+    planned: number;
+    /** Number of operations currently applying. */
+    applying: number;
+    /** Number of successfully applied operations. */
+    applied: number;
+    /** Number of failed operations. */
+    failed: number;
+    /** Number of rolled-back operations. */
+    rolledBack: number;
+    /** Total number of journaled operations. */
+    total: number;
+    /** Newest operation, when any. */
+    latest: RecoveryOperationDto | null;
+    /** Whether the cross-process project lock file currently exists. */
+    lockHeld: boolean;
+    /** Newest recorded change set of the project, when any. */
+    latestChangeSetId: number | null;
+}
+
+/** A session that recorded changes in a project. */
+export interface RecoverySessionDto {
+    /** Session identifier. */
+    id: number;
+    /** Agent recorded on the session, when known. */
+    agent: string | null;
+    /** Number of change sets recorded for the session. */
+    changeSetCount: number;
+    /** Creation time of the newest change set of the session. */
+    latestChangeAt: string;
+}
+
+/** High-level result of an apply attempt. */
+export type RecoveryApplyResult = 'applied' | 'conflict' | 'rolled_back' | 'failed';
+
+/** Per-file result of an apply attempt. */
+export type RecoveryFileApplyResult = 'applied' | 'skipped' | 'conflict' | 'failed';
+
+/** Outcome of `recovery_apply`. */
+export interface RecoveryApplyOutcomeDto {
+    /** High-level result. */
+    result: RecoveryApplyResult;
+    /** Journal operation created for this attempt, when one was created. */
+    operationId: number | null;
+    /** Human readable explanation of the result. */
+    message: string;
+    /** Per-file outcomes keyed by project-relative path. */
+    fileResults: Record<string, RecoveryFileApplyResult>;
+    /** Conflicts that blocked the attempt, or that were explicitly overridden. */
+    conflicts: RecoveryPlanConflictDto[];
+    /** Safety snapshots taken before a restore-anyway overwrite. */
+    safetySnapshots: Record<string, string>;
+    /** Number of safety snapshots taken. */
+    safetySnapshotCount: number;
+}
+
+/** Request payload of `recovery_plan`. */
+export interface RecoveryPlanRequestDto {
+    /** Undo or redo. */
+    direction: RecoveryDirection;
+    /** Scope to plan for. */
+    scope: RecoveryScopeRequestDto;
+}
+
+/** Request payload of `recovery_apply`. */
+export interface RecoveryApplyRequestDto {
+    /** Undo or redo. */
+    direction: RecoveryDirection;
+    /** Scope to apply. */
+    scope: RecoveryScopeRequestDto;
+    /** Permission to overwrite content that changed outside AgentUndo. */
+    allowRestoreAnyway: boolean;
+    /** Explicit user confirmation; the backend refuses to apply without it. */
+    confirm: boolean;
 }

@@ -56,6 +56,17 @@
     --au-on-accent: var(--au-white);
     --au-focus-ring: rgb(246 139 44 / 45%);
 
+    /* Semantic feedback and diff colours. Kept low-saturation so the recovery
+       screen stays calm next to the user's source code. */
+    --au-success-bg: #eaf7ee;
+    --au-success-text: #1f6b3a;
+    --au-danger-bg: #fdecea;
+    --au-danger-text: #9b2c2c;
+    --au-diff-add-bg: var(--au-success-bg);
+    --au-diff-add-text: var(--au-success-text);
+    --au-diff-remove-bg: var(--au-danger-bg);
+    --au-diff-remove-text: var(--au-danger-text);
+
     /* Typography */
     --au-font-sans:
         'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial,
@@ -112,6 +123,11 @@
     --au-accent-soft-border: rgb(246 139 44 / 30%);
     --au-on-accent: #241505;
     --au-focus-ring: rgb(255 166 92 / 55%);
+
+    --au-success-bg: #16281c;
+    --au-success-text: #8fd6a5;
+    --au-danger-bg: #2e1a1a;
+    --au-danger-text: #f0a3a3;
 
     --au-shadow-sm: 0 1px 2px rgb(0 0 0 / 40%);
     --au-shadow-md: 0 6px 18px rgb(0 0 0 / 45%);

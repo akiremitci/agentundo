@@ -48,7 +48,13 @@ describe('application shell', () => {
         for (const label of SECTION_LABELS) {
             await user.click(screen.getByRole('link', { name: label }));
             expect(screen.getByRole('heading', { level: 1, name: label })).toBeInTheDocument();
-            expect(screen.getByText('Coming in a later phase')).toBeInTheDocument();
+            if (label === 'Recovery') {
+                expect(
+                    await screen.findByText(/No projects are registered yet/),
+                ).toBeInTheDocument();
+            } else {
+                expect(screen.getByText('Coming in a later phase')).toBeInTheDocument();
+            }
         }
 
         expect(window.location.hash).toBe('#/settings');
