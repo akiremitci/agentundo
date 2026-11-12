@@ -1,7 +1,7 @@
 ---
 description: Read-only code review of AgentUndo changes — allowlist compliance, standards, quality gates; never modifies files
 mode: subagent
-model: opencode/deepseek-v4.1-flash-free
+model: evren/mimo-v2.6-pro
 permission:
   read: allow
   glob: allow

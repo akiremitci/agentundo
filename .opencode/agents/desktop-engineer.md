@@ -1,7 +1,7 @@
 ---
 description: Builds the AgentUndo desktop interface — Tauri 2 shell, IPC commands/events, React and TypeScript UI; no SQL or persistence logic
 mode: subagent
-model: opencode/deepseek-v4.1-flash-free
+model: evren/mimo-v2.6-pro
 permission:
   read: allow
   glob: allow

@@ -1,7 +1,7 @@
 ---
 description: Implements the AgentUndo recovery module — snapshot capture, restore, dry-run, and verification on top of core/storage APIs
 mode: subagent
-model: opencode/deepseek-v4.1-flash-free
+model: evren/mimo-v2.6-pro
 permission:
   read: allow
   glob: allow

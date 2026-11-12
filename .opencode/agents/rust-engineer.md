@@ -1,7 +1,7 @@
 ---
 description: Implements AgentUndo's Rust core domain logic and the SQLite storage layer (schema, migrations, queries) with tests
 mode: subagent
-model: opencode/deepseek-v4.1-flash-free
+model: evren/mimo-v2.6-pro
 permission:
   read: allow
   glob: allow

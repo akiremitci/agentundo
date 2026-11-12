@@ -1,7 +1,7 @@
 ---
 description: Implements AgentUndo's AI Review, Code Improvement, and Standards Compliance modules (AI providers are integrated only in their planned phase)
 mode: subagent
-model: opencode/deepseek-v4.1-flash-free
+model: evren/mimo-v2.6-pro
 permission:
   read: allow
   glob: allow
