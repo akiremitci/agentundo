@@ -8,4 +8,3 @@
 # This crate is a root workspace member; `Cargo.lock` is managed at the
 # repository root.
 /target/
-/Cargo.lock

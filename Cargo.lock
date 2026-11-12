@@ -22,7 +22,7 @@ dependencies = [
 
 [[package]]
 name = "agentundo-cli"
-version = "0.1.0"
+version = "0.1.0-alpha"
 dependencies = [
  "agentundo-core",
  "agentundo-storage",
@@ -32,7 +32,7 @@ dependencies = [
 
 [[package]]
 name = "agentundo-core"
-version = "0.1.0"
+version = "0.1.0-alpha"
 dependencies = [
  "sha2",
  "tempfile",
@@ -40,7 +40,7 @@ dependencies = [
 
 [[package]]
 name = "agentundo-storage"
-version = "0.1.0"
+version = "0.1.0-alpha"
 dependencies = [
  "agentundo-core",
  "rusqlite",

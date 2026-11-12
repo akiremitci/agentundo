@@ -7,7 +7,7 @@
 
 [package]
 name = "agentundo-cli"
-version = "0.1.0"
+version.workspace = true
 edition = "2021"
 license = "Apache-2.0"
 authors = ["Ahmet Kiremitci"]
@@ -18,9 +18,9 @@ name = "agentundo"
 path = "src/main.rs"
 
 [dependencies]
-agentundo-core = { path = "../core", version = "0.1.0" }
-agentundo-storage = { path = "../storage", version = "0.1.0" }
-clap = { version = "4.6", features = ["derive"] }
+agentundo-core.workspace = true
+agentundo-storage.workspace = true
+clap.workspace = true
 
 [dev-dependencies]
-tempfile = "3.27"
+tempfile.workspace = true

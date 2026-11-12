@@ -1,7 +1,7 @@
 {
   "name": "agentundo-ui",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.1.0-alpha",
   "description": "AgentUndo desktop user interface",
   "type": "module",
   "scripts": {
