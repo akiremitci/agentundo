@@ -1,0 +1,97 @@
+// Copyright (c) 2026 Ahmet Kiremitci.
+// Licensed under the Apache License, Version 2.0.
+//
+// File: storage.rs
+// Author: Ahmet Kiremitci
+// Description: Facade wiring the data directory, database and blob store together
+
+use crate::data_dir::DataPaths;
+use crate::database::Database;
+use crate::error::StorageResult;
+use crate::project_repository::SqliteProjectRepository;
+use crate::snapshot_store::{FileSnapshotStore, SqliteSnapshotStore};
+
+/// Entry point to all persistent AgentUndo state.
+///
+/// Opening the storage creates the data directory, opens (or creates) the
+/// SQLite database and applies pending migrations. The facade hands out
+/// repositories and stores that implement the core contracts; callers never
+/// touch SQL directly.
+#[derive(Clone)]
+pub struct Storage {
+    paths: DataPaths,
+    database: Database,
+}
+
+impl Storage {
+    /// Opens storage rooted at `paths`.
+    pub fn open(paths: DataPaths) -> StorageResult<Self> {
+        paths.ensure_created()?;
+        let database = Database::open(paths.database_path())?;
+        Ok(Self { paths, database })
+    }
+
+    /// Returns the resolved data locations.
+    pub fn paths(&self) -> &DataPaths {
+        &self.paths
+    }
+
+    /// Returns the database handle for repositories that need it.
+    pub fn database(&self) -> &Database {
+        &self.database
+    }
+
+    /// Returns the applied schema version.
+    pub fn schema_version(&self) -> StorageResult<u32> {
+        self.database.schema_version()
+    }
+
+    /// Returns the project registry.
+    pub fn projects(&self) -> SqliteProjectRepository {
+        SqliteProjectRepository::new(self.database.clone())
+    }
+
+    /// Returns the content-addressed snapshot store.
+    pub fn snapshots(&self) -> StorageResult<SqliteSnapshotStore> {
+        let blobs = FileSnapshotStore::open(self.paths.blobs_dir())?;
+        Ok(SqliteSnapshotStore::new(self.database.clone(), blobs))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agentundo_core::ProjectRepository;
+
+    #[test]
+    fn open_creates_the_data_directory_and_schema() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let paths = DataPaths::from_root(temp.path().join("data")).expect("valid paths");
+
+        let storage = Storage::open(paths.clone()).expect("opens");
+        assert!(paths.database_path().is_file());
+        assert!(paths.blobs_dir().is_dir());
+        assert_eq!(
+            storage.schema_version().expect("version"),
+            crate::migrations::latest_version()
+        );
+    }
+
+    #[test]
+    fn cloned_storage_handles_share_one_database() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let paths = DataPaths::from_root(temp.path().join("data")).expect("valid paths");
+        let root = temp.path().join("project");
+        std::fs::create_dir(&root).expect("project dir");
+
+        let storage = Storage::open(paths).expect("opens");
+        let clone = storage.clone();
+
+        clone.projects().register(&root, None).expect("registers");
+        assert_eq!(storage.projects().list().expect("lists").len(), 1);
+        assert_eq!(
+            clone.schema_version().expect("version"),
+            storage.schema_version().expect("version")
+        );
+    }
+}
