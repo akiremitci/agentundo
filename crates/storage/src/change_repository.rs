@@ -44,15 +44,15 @@ const CHANGE_SET_COLUMNS: &str =
 const FILE_CHANGE_COLUMNS: &str = "SELECT path, change_kind, before_hash, after_hash, \
      before_size, after_size, before_executable, after_executable FROM file_changes";
 
-/// Documented operation kinds.
+/// Documented operation vocabulary shared by `operations.kind` and
+/// `operations.source`.
 ///
-/// The Phase 1 schema stores `operations.kind` as free text, so the repository
-/// enforces the same vocabulary that `operations.source` uses. Recovery scopes
-/// and history views rely on these values being stable.
-const OPERATION_KINDS: &[&str] = &["agent", "user", "cli"];
-
-/// Documented operation sources, matching the `cli` column default.
-const OPERATION_SOURCES: &[&str] = &["agent", "user", "cli"];
+/// The Phase 1 schema stores both columns as free text, so the repository
+/// enforces this vocabulary here. Recovery scopes and history views rely on
+/// these values being stable, and the two columns are intentionally identical:
+/// an operation's kind and its source both describe who acted (an agent, the
+/// user or the CLI).
+const OPERATION_VOCABULARY: &[&str] = &["agent", "user", "cli"];
 
 /// SQLite-backed repository for sessions, operations and change sets.
 ///
@@ -127,8 +127,8 @@ impl SqliteChangeRepository {
         instruction: Option<&str>,
         created_at: Timestamp,
     ) -> StorageResult<OperationId> {
-        validate_choice(kind, OPERATION_KINDS, "operation kind")?;
-        validate_choice(source, OPERATION_SOURCES, "operation source")?;
+        validate_choice(kind, OPERATION_VOCABULARY, "operation kind")?;
+        validate_choice(source, OPERATION_VOCABULARY, "operation source")?;
         if let Some(instruction) = instruction {
             validate_non_empty(instruction, "operation instruction")?;
         }

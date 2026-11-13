@@ -13,9 +13,22 @@
 //!
 //! The implementation is dependency-free and uses an atomic `create_new` lock
 //! file that records the owner pid, a creation timestamp and a random-ish owner
-//! token. A lock left behind by a crashed process is taken over once it is
-//! older than the configured timeout *and* its pid is no longer alive; a live
-//! owner is never preempted.
+//! token.
+//!
+//! # Stale lock recovery
+//!
+//! A lock is taken over in exactly two cases:
+//!
+//! 1. Its owning pid is *provably dead*, regardless of the lock age. This is
+//!    the common crash case and must not cost a user ten minutes of waiting.
+//! 2. Its age exceeds the configured stale timeout and its owner liveness is
+//!    *unknown* (non-Unix platforms, a failed `kill` probe, or an inconclusive
+//!    probe result). This is the conservative fallback.
+//!
+//! A live owner, and an owner whose liveness cannot be established, is never
+//! preempted early. A malformed lock file cannot be attributed to any process,
+//! so it is only discarded once it is older than the stale timeout; that age
+//! gate protects against a concurrent writer whose file is still being written.
 //!
 //! # Example
 //!
@@ -103,12 +116,16 @@ impl ProjectLock {
                     return Err(active_lock_error(&path, &holder));
                 }
                 LockState::Held(holder) => {
-                    // The owner is gone and the lock is old: take it over. The
-                    // token is re-checked so a lock refreshed by a new owner in
-                    // the meantime is never removed.
+                    // The owner is provably dead, or the lock is old enough and
+                    // its owner cannot be probed: take it over. The token is
+                    // re-checked so a lock refreshed by a new owner in the
+                    // meantime is never removed.
                     remove_if_token_matches(&path, &holder.token)?;
                 }
                 LockState::Malformed => {
+                    // Content that cannot be attributed to a process is never
+                    // stolen while it is fresh: it may be a file that a
+                    // concurrent owner is still writing.
                     let age = file_age(&path)?;
                     if age < stale_after {
                         return Err(StorageError::Conflict {
@@ -161,13 +178,82 @@ struct LockHolder {
 impl LockHolder {
     /// Returns whether the lock may be taken over.
     ///
-    /// Both conditions must hold: the lock file is older than the timeout, and
-    /// its owning process is no longer alive. When liveness cannot be checked
-    /// the lock is treated as live, because stealing a live lock is worse than
-    /// reporting a conflict.
+    /// A provably dead owner makes the lock stale immediately: waiting for the
+    /// age timeout after a crash would block the next recovery for up to
+    /// [`DEFAULT_STALE_AFTER`] without protecting anything. The age rule is
+    /// kept only as the fallback for owners whose liveness cannot be
+    /// determined, because stealing a live lock is worse than reporting a
+    /// conflict.
     fn is_stale(&self, stale_after: Duration) -> bool {
-        let age = now_ms().saturating_sub(self.created_at_ms);
-        age >= duration_millis(stale_after) && !process_is_alive(self.pid)
+        match process_liveness(self.pid) {
+            Liveness::Dead => true,
+            Liveness::Alive => false,
+            Liveness::Unknown => self.age() >= stale_after,
+        }
+    }
+
+    /// Age of the lock according to its `created_at_ms` stamp.
+    fn age(&self) -> Duration {
+        Duration::from_millis(now_ms().saturating_sub(self.created_at_ms))
+    }
+}
+
+/// Result of probing whether a pid is still running.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Liveness {
+    /// The process exists and the probe proved it.
+    Alive,
+    /// The process provably does not exist.
+    Dead,
+    /// The probe could not decide; callers must treat this as alive.
+    Unknown,
+}
+
+/// Describes the process that currently holds a project lock.
+///
+/// Produced by [`inspect`] for diagnostics such as `agentundo changes status`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LockHolderInfo {
+    /// Pid recorded by the lock owner.
+    pub pid: u32,
+    /// Owner-provided creation timestamp in Unix milliseconds.
+    pub created_at_ms: u64,
+    /// Age derived from `created_at_ms`.
+    pub age: Duration,
+    /// Whether the recorded pid is this very process.
+    ///
+    /// Pid equality is a heuristic: after a pivot or a pid wrap-around an
+    /// unrelated process could share the pid. It is only used for reporting,
+    /// never to grant or deny ownership.
+    pub owns_lock_by_this_process: bool,
+}
+
+/// Inspects the project lock without acquiring or modifying it.
+///
+/// Returns `None` when no lock file exists, the parsed holder when one exists,
+/// and [`StorageError::Corrupted`] when the file content is not a valid lock
+/// record: an unparseable lock cannot be attributed to any process and is
+/// therefore reported instead of being guessed at. I/O failures while reading
+/// the file are reported as [`StorageError::Io`].
+///
+/// The project root does not have to exist; a missing lock file is simply
+/// absent.
+pub fn inspect(project_root: &Path) -> StorageResult<Option<LockHolderInfo>> {
+    let path = project_root.join(LOCK_DIR_NAME).join(LOCK_FILE_NAME);
+    match read_lock_state(&path)? {
+        LockState::Missing => Ok(None),
+        LockState::Malformed => Err(StorageError::Corrupted {
+            message: format!(
+                "project lock {} exists but its content is not a valid lock record",
+                path.display()
+            ),
+        }),
+        LockState::Held(holder) => Ok(Some(LockHolderInfo {
+            pid: holder.pid,
+            created_at_ms: holder.created_at_ms,
+            age: holder.age(),
+            owns_lock_by_this_process: holder.pid == std::process::id(),
+        })),
     }
 }
 
@@ -308,10 +394,6 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-fn duration_millis(duration: Duration) -> u64 {
-    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
-}
-
 /// A token unique to this acquisition within this process.
 fn new_token() -> String {
     let counter = TOKEN_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -322,31 +404,58 @@ fn new_token() -> String {
     format!("{}-{nanos}-{counter}", std::process::id())
 }
 
-/// Returns whether `pid` is a live process.
+/// Probes whether `pid` is running.
 ///
-/// `kill -0` performs the permission and existence check without sending a
-/// signal, so this stays dependency-free. Any uncertainty (spawn failure, or a
-/// platform without a pid probe) is reported as alive so a live lock is never
-/// stolen.
+/// `kill -0` neither creates nor sends a signal; it only performs the existence
+/// and permission check, which keeps the probe dependency-free. The observed
+/// exit-code semantics (macOS `/bin/kill`, Linux `procps kill`, verified by
+/// experiment) are:
+///
+/// | exit | stderr                        | meaning                          |
+/// |------|-------------------------------|----------------------------------|
+/// | 0    | -                             | process exists, may be signalled |
+/// | 1    | `... No such process`         | ESRCH: process does not exist    |
+/// | 1    | `... Operation not permitted` | EPERM: process exists, foreign   |
+/// | 2    | usage message                 | handler misuse                   |
+/// | other| -                             | unexpected                       |
+///
+/// Only an explicit "no such process" counts as dead. Every other outcome -
+/// EPERM first of all - means the process may well be alive, so a foreign lock
+/// is never stolen on an uncertain probe. `LC_ALL=C` is forced so the message
+/// stays parseable whatever the user's locale is; if the message is still not
+/// understood the result is [`Liveness::Unknown`], which is treated as alive.
 #[cfg(unix)]
-fn process_is_alive(pid: u32) -> bool {
+fn process_liveness(pid: u32) -> Liveness {
     if pid == std::process::id() {
-        return true;
+        return Liveness::Alive;
     }
     match std::process::Command::new("kill")
+        .env("LC_ALL", "C")
         .arg("-0")
         .arg(pid.to_string())
         .output()
     {
-        Ok(output) => output.status.success(),
-        // If the probe itself fails we cannot prove the owner is dead.
-        Err(_) => true,
+        Ok(output) => classify_kill_output(output.status.code(), &output.stderr),
+        // If the probe itself cannot run we have not proven anything.
+        Err(_) => Liveness::Unknown,
     }
 }
 
 #[cfg(not(unix))]
-fn process_is_alive(_pid: u32) -> bool {
-    true
+fn process_liveness(_pid: u32) -> Liveness {
+    Liveness::Unknown
+}
+
+/// Maps the exit code and stderr of `kill -0` onto [`Liveness`].
+#[cfg_attr(not(unix), allow(dead_code))]
+fn classify_kill_output(exit_code: Option<i32>, stderr: &[u8]) -> Liveness {
+    let stderr = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+    match exit_code {
+        Some(0) => Liveness::Alive,
+        // EPERM also exits 1, so the exit code alone is not enough.
+        Some(1) if stderr.contains("no such process") => Liveness::Dead,
+        _ => Liveness::Unknown,
+    }
 }
 
 #[cfg(test)]
@@ -420,16 +529,90 @@ mod tests {
     }
 
     #[test]
-    fn a_recent_lock_from_a_dead_process_is_not_taken_over() {
+    fn a_recent_lock_from_a_dead_process_is_taken_over_immediately() {
         let (_temp, root) = project_root();
-        write_lock_file(&root, 999_999, now_ms(), "fresh-owner");
+        // A crashed owner must not block the next recovery for the whole stale
+        // timeout; age 0 with a provably dead pid is taken over at once.
+        write_lock_file(&root, 999_999, now_ms(), "dead-owner");
 
-        let error = ProjectLock::acquire_with_stale_timeout(&root, Duration::from_secs(600))
-            .expect_err("fresh lock is respected");
-        assert!(matches!(error, StorageError::Conflict { .. }));
-        assert!(fs::read_to_string(lock_path(&root))
-            .expect("lock kept")
-            .contains("fresh-owner"));
+        let lock = ProjectLock::acquire_with_stale_timeout(&root, Duration::from_secs(600))
+            .expect("immediately takes over the lock of a dead process");
+        assert!(lock.path().is_file());
+        assert!(!fs::read_to_string(lock.path())
+            .expect("read lock")
+            .contains("dead-owner"));
+    }
+
+    #[test]
+    fn kill_output_is_classified_conservatively() {
+        // Verified semantics: 0 = alive, 1 + "No such process" = dead, EPERM
+        // (also exit 1) and anything unexpected = unknown, never "dead".
+        assert_eq!(classify_kill_output(Some(0), b""), Liveness::Alive);
+        assert_eq!(
+            classify_kill_output(Some(1), b"kill: 999999: No such process\n"),
+            Liveness::Dead
+        );
+        assert_eq!(
+            classify_kill_output(Some(1), b"kill: 1: Operation not permitted\n"),
+            Liveness::Unknown
+        );
+        assert_eq!(classify_kill_output(Some(1), b""), Liveness::Unknown);
+        assert_eq!(classify_kill_output(Some(2), b"usage\n"), Liveness::Unknown);
+        assert_eq!(classify_kill_output(None, b""), Liveness::Unknown);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_liveness_probe_reports_the_running_process_as_alive() {
+        assert_eq!(process_liveness(std::process::id()), Liveness::Alive);
+    }
+
+    #[test]
+    fn inspect_reports_nothing_without_a_lock_file() {
+        let (_temp, root) = project_root();
+        assert!(inspect(&root).expect("inspects").is_none());
+    }
+
+    #[test]
+    fn inspect_reports_the_lock_holder() {
+        let (_temp, root) = project_root();
+        let created_at_ms = now_ms().saturating_sub(5_000);
+        write_lock_file(&root, 999_999, created_at_ms, "some-owner");
+
+        let holder = inspect(&root)
+            .expect("inspects")
+            .expect("lock file is reported");
+        assert_eq!(holder.pid, 999_999);
+        assert_eq!(holder.created_at_ms, created_at_ms);
+        assert!(holder.age >= Duration::from_secs(5));
+        assert!(!holder.owns_lock_by_this_process);
+
+        // A lock owned by this process is reported as such.
+        let (_temp, root) = project_root();
+        write_lock_file(&root, std::process::id(), now_ms(), "own-owner");
+        let holder = inspect(&root)
+            .expect("inspects")
+            .expect("lock file is reported");
+        assert!(holder.owns_lock_by_this_process);
+
+        // The real acquire path is visible through inspect as well.
+        let lock = ProjectLock::acquire(&root).expect_err("this pid already holds it");
+        assert!(matches!(lock, StorageError::Conflict { .. }));
+    }
+
+    #[test]
+    fn inspect_reports_a_malformed_lock_instead_of_guessing() {
+        let (_temp, root) = project_root();
+        let path = lock_path(&root);
+        fs::create_dir_all(path.parent().expect("lock dir")).expect("create lock dir");
+        fs::write(&path, b"pid=999999\ncreated_at_ms=").expect("write");
+
+        let error = inspect(&root).expect_err("malformed content is reported");
+        assert!(matches!(error, StorageError::Corrupted { .. }), "{error:?}");
+        assert!(
+            error.to_string().contains("not a valid lock record"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -514,10 +697,15 @@ mod tests {
         fs::create_dir_all(path.parent().expect("lock dir")).expect("create lock dir");
         fs::write(&path, b"not a lock file").expect("write");
 
-        // A fresh malformed file cannot be attributed, so it is respected.
+        // A fresh malformed file cannot be attributed to a process, so the
+        // first attempt respects it; inspect reports it as corrupted.
         let error = ProjectLock::acquire_with_stale_timeout(&root, Duration::from_secs(600))
             .expect_err("fresh malformed lock is respected");
         assert!(matches!(error, StorageError::Conflict { .. }));
+        assert_eq!(
+            fs::read_to_string(&path).expect("lock kept"),
+            "not a lock file"
+        );
 
         // With a zero timeout the file is old enough to be discarded.
         let _replaced = ProjectLock::acquire_with_stale_timeout(&root, Duration::ZERO)

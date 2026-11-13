@@ -27,7 +27,7 @@ use agentundo_recovery::{
     ApplyOptions, ApplyOutcome, ApplyResult, RecoveryEngine, RecoveryStatusSummary, Selection,
     UndoPlan,
 };
-use agentundo_storage::project_lock::{LOCK_DIR_NAME, LOCK_FILE_NAME};
+use agentundo_storage::project_lock;
 use agentundo_storage::{RecoveryOperationRecord, Storage};
 
 use crate::cli::{HistoryArgs, PlanScopeArgs, RecordArgs, RecoveryArgs, StatusArgs};
@@ -333,31 +333,91 @@ fn previous_state(
 }
 
 /// Reads a working-tree file and its executable bit, when it exists.
+///
+/// Every component from the project root down to the leaf is inspected with
+/// `symlink_metadata`, mirroring the recovery engine's path inspection: a
+/// symlinked ancestor could otherwise make `record` read content from outside
+/// the project that a later apply would refuse to write.
 fn read_working_file(project_root: &Path, relative: &Path) -> CliResult<Option<(Vec<u8>, bool)>> {
-    let absolute = project_root.join(relative);
-    let metadata = match fs::symlink_metadata(&absolute) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(source) => return Err(CliError::io("inspect working-tree file", source)),
+    let Some((absolute, metadata)) = inspect_working_path(project_root, relative)? else {
+        return Ok(None);
     };
-
-    if metadata.file_type().is_symlink() {
-        return Err(CliError::command_failed(format!(
-            "cannot record {}: symlinks are not tracked",
-            to_portable_string(relative)
-        )));
-    }
-    if !metadata.is_file() {
-        return Err(CliError::command_failed(format!(
-            "cannot record {}: only regular files are tracked",
-            to_portable_string(relative)
-        )));
-    }
 
     let executable = is_executable(&metadata);
     let bytes =
         fs::read(&absolute).map_err(|source| CliError::io("read working-tree file", source))?;
     Ok(Some((bytes, executable)))
+}
+
+/// Validates the whole path chain and returns the resolved file and metadata.
+///
+/// Returns `Ok(None)` when the path does not exist. A symbolic link anywhere in
+/// the chain, from the project root to the leaf, is rejected: the caller must
+/// never follow a link out of the project. The final path is canonicalized and
+/// must stay inside the project root, which catches links created between the
+/// component walk and the read.
+fn inspect_working_path(
+    project_root: &Path,
+    relative: &Path,
+) -> CliResult<Option<(PathBuf, fs::Metadata)>> {
+    let root = fs::canonicalize(project_root)
+        .map_err(|source| CliError::io("resolve project root", source))?;
+
+    let components: Vec<&std::ffi::OsStr> = relative.iter().collect();
+    if components.is_empty() {
+        return Err(CliError::command_failed(
+            "cannot record an empty path".to_string(),
+        ));
+    }
+
+    let mut current = root.clone();
+    for (index, component) in components.iter().enumerate() {
+        current.push(component);
+        let is_last = index + 1 == components.len();
+
+        let metadata = match fs::symlink_metadata(&current) {
+            Ok(metadata) => metadata,
+            // A missing trailing component means a not-yet-created file.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            // A non-directory ancestor makes the path impossible to exist.
+            Err(error) if error.kind() == std::io::ErrorKind::NotADirectory => return Ok(None),
+            Err(source) => return Err(CliError::io("inspect working-tree path", source)),
+        };
+
+        if metadata.file_type().is_symlink() {
+            return Err(symlink_error(relative));
+        }
+        if !is_last && !metadata.is_dir() {
+            return Ok(None);
+        }
+        if is_last && !metadata.is_file() {
+            return Err(CliError::command_failed(format!(
+                "cannot record {}: only regular files are tracked",
+                to_portable_string(relative)
+            )));
+        }
+    }
+
+    let resolved = fs::canonicalize(&current)
+        .map_err(|source| CliError::io("resolve working-tree path", source))?;
+    if !resolved.starts_with(&root) {
+        return Err(CliError::command_failed(format!(
+            "cannot record {}: the path resolves outside the project root",
+            to_portable_string(relative)
+        )));
+    }
+
+    let metadata = fs::symlink_metadata(&resolved)
+        .map_err(|source| CliError::io("inspect working-tree file", source))?;
+    Ok(Some((resolved, metadata)))
+}
+
+/// Error reported whenever a symbolic link is found in a recorded path.
+fn symlink_error(relative: &Path) -> CliError {
+    CliError::command_failed(format!(
+        "cannot record {}: the path contains a symbolic link and is not recorded",
+        to_portable_string(relative)
+    ))
 }
 
 #[cfg(unix)]
@@ -636,14 +696,35 @@ fn render_status(project: &Project, summary: &RecoveryStatusSummary) -> String {
         None => output.push_str("  latest: none\n"),
     }
 
-    let lock_path = project.root.join(LOCK_DIR_NAME).join(LOCK_FILE_NAME);
-    if lock_path.exists() {
-        let _ = writeln!(output, "  project lock: held ({})", lock_path.display());
-    } else {
-        output.push_str("  project lock: not held");
-    }
+    write_project_lock(&mut output, &project.root);
 
     output
+}
+
+/// Appends the project lock state line.
+///
+/// A malformed or unreadable lock file is reported as an unknown state instead
+/// of failing the whole status command; the lock file is diagnostic here, not
+/// something this command owns.
+fn write_project_lock(output: &mut String, project_root: &Path) {
+    match project_lock::inspect(project_root) {
+        Ok(None) => output.push_str("  project lock: not held"),
+        Ok(Some(holder)) if holder.owns_lock_by_this_process => {
+            output.push_str("  project lock: held by this process");
+        }
+        Ok(Some(holder)) => {
+            let _ = write!(
+                output,
+                "  project lock: held by pid {} for {}s",
+                holder.pid,
+                holder.age.as_secs()
+            );
+        }
+        Err(error) => {
+            let _ = write!(output, "  project lock: state unknown ({error})");
+        }
+    }
+    output.push('\n');
 }
 
 fn describe_selection(selection: &Selection) -> String {
@@ -1091,7 +1172,7 @@ mod tests {
         )
         .expect("status");
         assert!(output.contains("0 total"), "{output}");
-        assert!(output.contains("not held"), "{output}");
+        assert!(output.contains("project lock: not held"), "{output}");
 
         fixture.write("src/a.rs", "alpha\n");
         record(
@@ -1119,8 +1200,70 @@ mod tests {
             &StatusArgs { recover: false },
         )
         .expect("status");
-        assert!(output.contains("project lock: held"), "{output}");
+        assert!(
+            output.contains("project lock: held by this process"),
+            "{output}"
+        );
         drop(held);
+
+        let output = status(
+            &fixture.storage,
+            &fixture.root,
+            &StatusArgs { recover: false },
+        )
+        .expect("status");
+        assert!(output.contains("project lock: not held"), "{output}");
+    }
+
+    #[test]
+    fn status_reports_a_foreign_lock_owner() {
+        let fixture = Fixture::new();
+        let lock_path = fixture
+            .root
+            .join(agentundo_storage::project_lock::LOCK_DIR_NAME)
+            .join(agentundo_storage::project_lock::LOCK_FILE_NAME);
+        fs::create_dir_all(lock_path.parent().expect("lock dir")).expect("creates lock dir");
+        let created_at_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock is after the epoch")
+            .as_millis()
+            .saturating_sub(42_000);
+        let created_at_ms = u64::try_from(created_at_ms).expect("milliseconds fit");
+        fs::write(
+            &lock_path,
+            format!("pid=999999\ncreated_at_ms={created_at_ms}\ntoken=foreign\n"),
+        )
+        .expect("writes lock");
+
+        let output = status(
+            &fixture.storage,
+            &fixture.root,
+            &StatusArgs { recover: false },
+        )
+        .expect("status");
+        assert!(
+            output.contains("project lock: held by pid 999999 for "),
+            "{output}"
+        );
+    }
+
+    #[test]
+    fn status_reports_an_unreadable_lock_without_failing() {
+        let fixture = Fixture::new();
+        let lock_path = fixture
+            .root
+            .join(agentundo_storage::project_lock::LOCK_DIR_NAME)
+            .join(agentundo_storage::project_lock::LOCK_FILE_NAME);
+        fs::create_dir_all(lock_path.parent().expect("lock dir")).expect("creates lock dir");
+        fs::write(&lock_path, "not a lock file").expect("writes lock");
+
+        let output = status(
+            &fixture.storage,
+            &fixture.root,
+            &StatusArgs { recover: false },
+        )
+        .expect("status still succeeds");
+        assert!(output.contains("project lock: state unknown"), "{output}");
     }
 
     #[test]
@@ -1215,5 +1358,87 @@ mod tests {
         assert_eq!(excerpt("first line\nsecond line", 60), "first line");
         assert!(excerpt("abcdefghij", 5).ends_with('…'));
         assert_eq!(excerpt("", 5), "");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn record_rejects_a_symlinked_ancestor_directory() {
+        use std::os::unix::fs::symlink;
+
+        let fixture = Fixture::new();
+        let outside = fixture._temp.path().join("outside");
+        fs::create_dir_all(&outside).expect("creates outside directory");
+        fs::write(outside.join("secret.rs"), "outside content\n").expect("writes outside file");
+        symlink(&outside, fixture.root.join("src/linked")).expect("creates symlink");
+
+        let error = record(
+            &fixture.storage,
+            &fixture.root,
+            &record_args("codex", &["src/linked/secret.rs"]),
+        )
+        .expect_err("symlinked ancestor must be rejected");
+        let message = error.to_string();
+        assert!(
+            message.contains("contains a symbolic link and is not recorded"),
+            "{message}"
+        );
+        assert_eq!(fixture.change_sets(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn record_rejects_a_symlinked_leaf() {
+        use std::os::unix::fs::symlink;
+
+        let fixture = Fixture::new();
+        let outside = fixture._temp.path().join("leaf.txt");
+        fs::write(&outside, "outside content\n").expect("writes outside file");
+        symlink(&outside, fixture.root.join("src/leaf.rs")).expect("creates symlink");
+
+        let error = record(
+            &fixture.storage,
+            &fixture.root,
+            &record_args("codex", &["src/leaf.rs"]),
+        )
+        .expect_err("symlinked leaf must be rejected");
+        assert!(
+            error
+                .to_string()
+                .contains("contains a symbolic link and is not recorded"),
+            "{error}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn all_changed_rejects_a_recorded_path_that_became_a_symlinked_directory() {
+        use std::os::unix::fs::symlink;
+
+        let fixture = Fixture::new();
+        fixture.write("src/a.rs", "alpha\n");
+        record(
+            &fixture.storage,
+            &fixture.root,
+            &record_args("codex", &["src/a.rs"]),
+        )
+        .expect("records the original file");
+
+        // Replace the tracked directory with a link to content outside the
+        // project: recording it would snapshot foreign bytes.
+        let outside = fixture._temp.path().join("outside");
+        fs::create_dir_all(&outside).expect("creates outside directory");
+        fs::write(outside.join("a.rs"), "foreign\n").expect("writes outside file");
+        fs::remove_dir_all(fixture.root.join("src")).expect("removes the recorded directory");
+        symlink(&outside, fixture.root.join("src")).expect("creates symlink");
+
+        let error = record(&fixture.storage, &fixture.root, &all_changed_args("codex"))
+            .expect_err("a symlinked ancestor is not recorded");
+        assert!(
+            error
+                .to_string()
+                .contains("contains a symbolic link and is not recorded"),
+            "{error}"
+        );
+        assert_eq!(fixture.change_sets(), 1, "nothing new may be recorded");
     }
 }
