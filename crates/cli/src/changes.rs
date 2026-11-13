@@ -13,7 +13,7 @@
 //! and applying delegate to the storage repositories and the recovery engine;
 //! this module only resolves the project and renders the results.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -24,8 +24,8 @@ use agentundo_core::{
     SnapshotStore, Timestamp,
 };
 use agentundo_recovery::{
-    ApplyOptions, ApplyOutcome, ApplyResult, RecoveryEngine, RecoveryStatusSummary, Selection,
-    UndoPlan,
+    ApplyOptions, ApplyOutcome, ApplyResult, ConflictOption, FileApplyResult, RecoveryEngine,
+    RecoveryStatusSummary, Selection, UndoPlan,
 };
 use agentundo_storage::project_lock;
 use agentundo_storage::{RecoveryOperationRecord, Storage};
@@ -205,6 +205,10 @@ pub(crate) fn status(storage: &Storage, start_dir: &Path, args: &StatusArgs) -> 
 }
 
 /// Plans a recovery operation and applies it when the caller confirmed it.
+///
+/// The confirmation is bound to the reviewed plan: the plan's fingerprint is
+/// handed to the engine, so a plan that changed between planning and applying is
+/// refused instead of silently applied.
 fn plan_and_apply(
     storage: &Storage,
     start_dir: &Path,
@@ -221,6 +225,11 @@ fn plan_and_apply(
         engine.plan_undo(&selection, &project.root)?
     };
 
+    // Reject an unusable per-file override before any file or journal row is
+    // touched: it can only name a conflict the user actually reviewed.
+    let overrides =
+        conflict_overrides(&plan, &project.root, start_dir, &args.restore_anyway_paths)?;
+
     let mut output = render_plan(&plan);
     if args.dry_run {
         output.push_str("\nDry run: no files and no journal rows were changed.");
@@ -233,6 +242,8 @@ fn plan_and_apply(
 
     let options = ApplyOptions {
         allow_restore_anyway: args.allow_restore_anyway,
+        overrides,
+        expected_fingerprint: Some(plan.fingerprint.as_string()),
     };
     let outcome = if is_redo {
         engine.apply_redo(&plan, &project.root, options)?
@@ -240,14 +251,115 @@ fn plan_and_apply(
         engine.apply_undo(&plan, &project.root, options)?
     };
 
-    let outcome_text = render_outcome(&outcome);
-    if outcome.result == ApplyResult::Applied {
-        Ok(format!("{output}\n\n{outcome_text}"))
-    } else {
-        Err(CliError::command_failed(format!(
-            "{output}\n\n{outcome_text}"
-        )))
+    let mut outcome_text = render_outcome(&outcome);
+    let kept = blocking_files(&outcome);
+    // `ApplyResult::Applied` only states that the batch was not rolled back: a
+    // file kept at its current content is not a success, so anything left as a
+    // conflict, failed, or skipped because of a conflict must fail the command.
+    if outcome.result == ApplyResult::Applied && kept.is_empty() {
+        return Ok(format!("{output}\n\n{outcome_text}"));
     }
+    if !kept.is_empty() {
+        outcome_text.push_str(&render_kept_guidance(&kept));
+    }
+
+    Err(CliError::command_failed(format!(
+        "{output}\n\n{outcome_text}"
+    )))
+}
+
+/// Maps the `--restore-anyway-path` values to per-file conflict resolutions.
+///
+/// Every requested path must be one of the conflicted paths of the reviewed
+/// plan; anything else is a mistake (a typo, a path of a clean file, or a plan
+/// without conflicts) that must never be widened into an overwrite.
+fn conflict_overrides(
+    plan: &UndoPlan,
+    project_root: &Path,
+    start_dir: &Path,
+    requested: &[PathBuf],
+) -> CliResult<BTreeMap<String, ConflictOption>> {
+    let mut overrides = BTreeMap::new();
+    for path in requested {
+        let relative = project_relative(project_root, start_dir, path)?;
+        let portable = to_portable_string(&relative);
+
+        if !plan.has_conflict_for(&portable) {
+            let conflicted = plan
+                .conflicts
+                .iter()
+                .map(|conflict| conflict.path.clone())
+                .collect::<Vec<_>>();
+            let listed = if conflicted.is_empty() {
+                "the plan has no conflicts".to_string()
+            } else {
+                format!("conflicted paths in this plan: {}", conflicted.join(", "))
+            };
+            return Err(CliError::command_failed(format!(
+                "--restore-anyway-path {portable}: not one of the plan's conflicted paths ({listed}). \
+                 Preview the plan to see which files conflict."
+            )));
+        }
+
+        overrides.insert(portable, ConflictOption::RestoreAnyway);
+    }
+    Ok(overrides)
+}
+
+/// Returns the files that were not brought to their recorded state.
+///
+/// A plain skip (the file already matched the target) is not a failure. A skip
+/// caused by a conflict is: the user asked for the recorded state and the file
+/// was kept instead. Each entry is the path plus the reason reported by the
+/// engine.
+fn blocking_files(outcome: &ApplyOutcome) -> Vec<(String, String)> {
+    let conflict_reason = |path: &str| {
+        outcome
+            .conflicts
+            .iter()
+            .find(|conflict| conflict.path == path)
+            .map_or_else(
+                || "the file does not match the recorded state".to_string(),
+                |conflict| conflict.reason.clone(),
+            )
+    };
+
+    outcome
+        .file_results
+        .iter()
+        .filter_map(|(path, result)| match result {
+            FileApplyResult::Conflict => Some((path.clone(), conflict_reason(path))),
+            FileApplyResult::Failed => {
+                Some((path.clone(), "the file operation failed".to_string()))
+            }
+            FileApplyResult::Skipped
+                if outcome
+                    .conflicts
+                    .iter()
+                    .any(|conflict| conflict.path == *path) =>
+            {
+                Some((path.clone(), conflict_reason(path)))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Explains which files were kept and how the user can override that decision.
+fn render_kept_guidance(kept: &[(String, String)]) -> String {
+    let mut output = String::from("\n  kept at their current content (not at the recorded state):");
+    for (path, reason) in kept {
+        let _ = write!(output, "\n    {path}: {reason}");
+    }
+    output.push_str(
+        "\n  override: --restore-anyway-path <PATH> restores one conflicted file, \
+         --allow-restore-anyway restores every conflicted file.",
+    );
+    output.push_str(
+        "\n  The current content of a restored file is stored as a safety snapshot first; \
+         a conflicted delete is never performed and must be resolved manually.",
+    );
+    output
 }
 
 /// Resolves the registered project that contains `start_dir`.
@@ -746,8 +858,7 @@ fn conflict_option_label(option: agentundo_recovery::ConflictOption) -> &'static
     }
 }
 
-fn file_result_label(result: agentundo_recovery::FileApplyResult) -> &'static str {
-    use agentundo_recovery::FileApplyResult;
+fn file_result_label(result: FileApplyResult) -> &'static str {
     match result {
         FileApplyResult::Applied => "applied",
         FileApplyResult::Skipped => "skipped",
@@ -874,6 +985,7 @@ mod tests {
             scope,
             dry_run: false,
             allow_restore_anyway: false,
+            restore_anyway_paths: Vec::new(),
             yes: true,
         }
     }
@@ -1062,6 +1174,110 @@ mod tests {
     #[test]
     fn undo_reports_a_conflict_and_leaves_the_file_untouched() {
         let fixture = Fixture::new();
+        fixture.write("src/a.rs", "v1\n");
+        record(
+            &fixture.storage,
+            &fixture.root,
+            &record_args("codex", &["src/a.rs"]),
+        )
+        .expect("records creation");
+        fixture.write("src/a.rs", "v2\n");
+        record(
+            &fixture.storage,
+            &fixture.root,
+            &record_args("codex", &["src/a.rs"]),
+        )
+        .expect("records modification");
+
+        // Undoing the modification restores `v1`; the file no longer matches the
+        // recorded `v2` state, so it is a conflict.
+        fixture.write("src/a.rs", "edited outside agentundo\n");
+        let error = undo(&fixture.storage, &fixture.root, &recovery_args(no_scope()))
+            .expect_err("a kept conflict must fail the command");
+        let message = error.to_string();
+        // The engine applies what it can and skips the conflicted file; the CLI
+        // must still report the conflict honestly and exit non-zero.
+        assert!(message.contains("result: applied"), "{message}");
+        assert!(message.contains("skipped"), "{message}");
+        assert!(message.contains("src/a.rs"), "{message}");
+        assert!(message.contains("--restore-anyway-path"), "{message}");
+        assert!(message.contains("--allow-restore-anyway"), "{message}");
+        assert_eq!(fixture.read("src/a.rs"), "edited outside agentundo\n");
+        // Nothing was actionable, so no journal operation was created.
+        assert_eq!(fixture.journal_len(), 0);
+
+        // The explicit global override restores despite the conflict.
+        let mut override_args = recovery_args(no_scope());
+        override_args.allow_restore_anyway = true;
+        let output =
+            undo(&fixture.storage, &fixture.root, &override_args).expect("restores anyway");
+        assert!(output.contains("safety snapshots"), "{output}");
+        assert_eq!(fixture.read("src/a.rs"), "v1\n");
+        assert_eq!(fixture.journal_len(), 1);
+    }
+
+    #[test]
+    fn undo_applies_clean_files_and_keeps_only_the_conflicted_file() {
+        let fixture = Fixture::new();
+        fixture.write("src/a.rs", "a1\n");
+        fixture.write("src/b.rs", "b1\n");
+        record(
+            &fixture.storage,
+            &fixture.root,
+            &record_args("codex", &["src/a.rs", "src/b.rs"]),
+        )
+        .expect("records creation");
+        fixture.write("src/a.rs", "a2\n");
+        fixture.write("src/b.rs", "b2\n");
+        record(
+            &fixture.storage,
+            &fixture.root,
+            &record_args("codex", &["src/a.rs", "src/b.rs"]),
+        )
+        .expect("records modification");
+
+        // Only b.rs was edited outside AgentUndo.
+        fixture.write("src/b.rs", "edited outside agentundo\n");
+        let error = undo(&fixture.storage, &fixture.root, &recovery_args(no_scope()))
+            .expect_err("the conflicted file must fail the command");
+        let message = error.to_string();
+        assert!(message.contains("result: applied"), "{message}");
+        assert!(message.contains("applied 1 file action(s)"), "{message}");
+        assert!(message.contains("1 skipped"), "{message}");
+        assert_eq!(fixture.read("src/a.rs"), "a1\n");
+        assert_eq!(fixture.read("src/b.rs"), "edited outside agentundo\n");
+        assert_eq!(fixture.journal_len(), 1);
+
+        // A path that is not conflicted is rejected before anything is applied.
+        let mut invalid = recovery_args(no_scope());
+        invalid.restore_anyway_paths = vec![PathBuf::from("src/a.rs")];
+        let error = undo(&fixture.storage, &fixture.root, &invalid)
+            .expect_err("a clean path cannot be overridden");
+        assert!(
+            error
+                .to_string()
+                .contains("not one of the plan's conflicted paths"),
+            "{error}"
+        );
+        assert_eq!(fixture.read("src/b.rs"), "edited outside agentundo\n");
+        assert_eq!(fixture.journal_len(), 1);
+
+        // The per-file override restores only the conflicted file. a.rs is
+        // already at its target state, so its skip stays a success.
+        let mut per_file = recovery_args(no_scope());
+        per_file.restore_anyway_paths = vec![PathBuf::from("src/b.rs")];
+        let output = undo(&fixture.storage, &fixture.root, &per_file).expect("restores b.rs");
+        assert!(output.contains("result: applied"), "{output}");
+        assert!(output.contains("safety snapshots"), "{output}");
+        assert!(output.contains("src/b.rs"), "{output}");
+        assert_eq!(fixture.read("src/a.rs"), "a1\n");
+        assert_eq!(fixture.read("src/b.rs"), "b1\n");
+        assert_eq!(fixture.journal_len(), 2);
+    }
+
+    #[test]
+    fn restore_anyway_never_deletes_an_edited_file() {
+        let fixture = Fixture::new();
         fixture.write("src/a.rs", "recorded\n");
         record(
             &fixture.storage,
@@ -1070,21 +1286,41 @@ mod tests {
         )
         .expect("records creation");
 
+        // Undoing the creation would delete the file, but its content was edited
+        // outside AgentUndo: deleting it is not recoverable, so it is kept.
         fixture.write("src/a.rs", "edited outside agentundo\n");
-        let error = undo(&fixture.storage, &fixture.root, &recovery_args(no_scope()))
-            .expect_err("conflict must fail");
-        let message = error.to_string();
-        assert!(message.contains("conflict"), "{message}");
-        assert_eq!(fixture.read("src/a.rs"), "edited outside agentundo\n");
-        assert_eq!(fixture.journal_len(), 0);
-
-        // The explicit override restores despite the conflict.
         let mut override_args = recovery_args(no_scope());
         override_args.allow_restore_anyway = true;
-        let output =
-            undo(&fixture.storage, &fixture.root, &override_args).expect("restores anyway");
-        assert!(output.contains("safety snapshots"), "{output}");
-        assert!(!fixture.exists("src/a.rs"));
+        let error = undo(&fixture.storage, &fixture.root, &override_args)
+            .expect_err("a conflict-caused skip must fail the command");
+        let message = error.to_string();
+        assert!(message.contains("not deleted"), "{message}");
+        assert!(message.contains("src/a.rs"), "{message}");
+
+        let mut per_file = recovery_args(no_scope());
+        per_file.restore_anyway_paths = vec![PathBuf::from("src/a.rs")];
+        let error = undo(&fixture.storage, &fixture.root, &per_file)
+            .expect_err("a conflicted delete is never carried out");
+        assert!(error.to_string().contains("not deleted"), "{error}");
+        assert_eq!(fixture.read("src/a.rs"), "edited outside agentundo\n");
+    }
+
+    #[test]
+    fn status_recover_reports_a_locked_project_as_an_error() {
+        let fixture = Fixture::new();
+        let held = agentundo_storage::ProjectLock::acquire(&fixture.root).expect("locks");
+
+        let error = status(
+            &fixture.storage,
+            &fixture.root,
+            &StatusArgs { recover: true },
+        )
+        .expect_err("crash recovery must refuse a locked project");
+        let message = error.to_string();
+        assert!(message.contains("project is locked"), "{message}");
+        assert!(message.contains("retry after it finishes"), "{message}");
+
+        drop(held);
     }
 
     #[test]

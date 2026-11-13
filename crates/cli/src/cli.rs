@@ -170,11 +170,25 @@ pub struct RecoveryArgs {
     #[arg(long)]
     pub dry_run: bool,
 
-    /// Overwrite files that no longer match the recorded state.
+    /// Overwrite every conflicted file that no longer matches the recorded state.
     ///
-    /// The current content is stored as a safety snapshot before it is replaced.
+    /// This is the legacy global switch: it applies to every conflict of the
+    /// plan. The current content of each overwritten file is stored as a safety
+    /// snapshot before it is replaced. A conflicted delete is never carried out
+    /// by this switch; such a file is kept and reported as skipped. Prefer the
+    /// per-file --restore-anyway-path to override one conflict at a time.
     #[arg(long)]
     pub allow_restore_anyway: bool,
+
+    /// Restore this conflicted file despite its conflict.
+    ///
+    /// May be repeated. The path must be one of the conflicted paths of the
+    /// reviewed plan (project-relative or current-directory-relative);
+    /// otherwise the command fails before anything is applied. The current
+    /// content is stored as a safety snapshot before it is overwritten. A file
+    /// whose planned action is a delete is never deleted through this flag.
+    #[arg(long = "restore-anyway-path", value_name = "PATH")]
+    pub restore_anyway_paths: Vec<PathBuf>,
 
     /// Apply the plan. Without this flag the plan is printed and nothing changes.
     #[arg(long)]
