@@ -197,6 +197,7 @@ fn plan_command(is_redo: bool, yes: bool) -> ChangesCommand {
         },
         dry_run: false,
         allow_restore_anyway: false,
+        restore_anyway_paths: Vec::new(),
         yes,
     };
     if is_redo {
@@ -247,6 +248,10 @@ fn parses_the_changes_command_family() {
         "7",
         "--dry-run",
         "--allow-restore-anyway",
+        "--restore-anyway-path",
+        "src/a.rs",
+        "--restore-anyway-path",
+        "src/b.rs",
     ])
     .expect("parses undo");
     match cli.command {
@@ -255,6 +260,10 @@ fn parses_the_changes_command_family() {
                 assert_eq!(undo.scope.operation, Some(7));
                 assert!(undo.dry_run);
                 assert!(undo.allow_restore_anyway);
+                assert_eq!(
+                    undo.restore_anyway_paths,
+                    vec![PathBuf::from("src/a.rs"), PathBuf::from("src/b.rs")]
+                );
                 assert!(!undo.yes);
             }
             other => panic!("unexpected command: {other:?}"),
