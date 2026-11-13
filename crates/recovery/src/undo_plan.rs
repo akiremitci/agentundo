@@ -182,9 +182,12 @@ pub enum ConflictOption {
 /// SHA-256 fingerprint of a plan.
 ///
 /// The fingerprint covers the serialized selection and, for every file sorted
-/// by path, `(path, current_hash, target_hash, action, is_redo)`. Re-planning
-/// against unchanged files therefore yields an identical fingerprint, while any
-/// content or scope change yields a different one.
+/// by path, `(path, current_hash, target_hash, action, is_redo)`. A file scope is
+/// normalized first, so `./src/a.rs` and `src/a.rs` produce the same scope hash.
+/// Re-planning against unchanged files therefore yields an identical
+/// fingerprint, while any content or scope change yields a different one. Apply
+/// binds its confirmation to this value through
+/// [`ApplyOptions::expected_fingerprint`](crate::ApplyOptions::expected_fingerprint).
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PlanFingerprint {
     /// SHA-256 of the serialized selection.

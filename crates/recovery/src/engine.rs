@@ -9,9 +9,14 @@
 //!
 //! Planning is read-only: it resolves the selection against the change
 //! repository, inspects the files on disk, reads the recorded snapshots and
-//! produces an [`UndoPlan`]. Applying journals the plan first, takes the
-//! cross-process project lock, re-verifies every file with an exact content
-//! hash compare-and-swap and only then touches the filesystem.
+//! produces an [`UndoPlan`] together with a stable [`PlanFingerprint`]. Applying
+//! journals the plan first, takes the cross-process project lock, re-verifies
+//! every file with an exact content hash compare-and-swap and only then touches
+//! the filesystem.
+//!
+//! Conflicts are resolved per file through [`ApplyOptions::overrides`]; a
+//! "keep current" choice skips only that file, while an explicit "abort" refuses
+//! the whole plan before anything is written.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -128,19 +133,41 @@ struct PlannedFile {
     target_bytes: Option<Vec<u8>>,
     current_bytes: Option<Vec<u8>>,
     journal_expected: Option<ContentHash>,
+    /// Set when the per-file conflict resolution keeps this file untouched.
+    skip_reason: Option<String>,
+    /// Whether the conflict was explicitly resolved with `RestoreAnyway`.
+    restore_anyway: bool,
 }
 
 /// A file change already made by an in-flight apply, kept for rollback.
+///
+/// Each variant records the content the change left on disk, so a rollback can
+/// verify that nothing else touched the file before it overwrites it again.
 enum AppliedChange {
     Wrote {
         path: PathBuf,
         previous: Option<(Vec<u8>, bool)>,
+        written: ContentHash,
     },
     Removed {
         path: PathBuf,
         previous: Vec<u8>,
         executable: bool,
     },
+}
+
+/// Result of a best-effort rollback of an interrupted batch.
+#[derive(Default)]
+struct RollbackReport {
+    errors: Vec<String>,
+    skipped: Vec<String>,
+}
+
+impl RollbackReport {
+    /// Returns whether every applied change was reverted successfully.
+    fn is_clean(&self) -> bool {
+        self.errors.is_empty() && self.skipped.is_empty()
+    }
 }
 
 impl RecoveryEngine {
@@ -198,7 +225,15 @@ impl RecoveryEngine {
     ///
     /// Every planned file is re-verified against its planned current hash before
     /// the journal is opened. A stale plan therefore returns
-    /// [`ApplyResult::Conflict`] without writing any file or journal row.
+    /// [`ApplyResult::Conflict`] without writing any file or journal row, and so
+    /// does a plan whose fingerprint no longer matches
+    /// [`ApplyOptions::expected_fingerprint`].
+    ///
+    /// Conflicted files are resolved independently: a `KeepCurrent` resolution
+    /// leaves that file untouched and skips it, `RestoreAnyway` overwrites it
+    /// only after storing a safety snapshot (and never deletes it), and `Abort`
+    /// refuses the whole plan before any write. A plan with nothing actionable
+    /// creates no journal operation.
     pub fn apply_undo(
         &self,
         plan: &UndoPlan,
@@ -237,6 +272,11 @@ impl RecoveryEngine {
     /// its on-disk hash: equal to the target means applied, equal to the
     /// expected current hash means still pending, anything else is a conflict.
     /// Returns the refreshed operation records it examined.
+    ///
+    /// The whole reconciliation holds the cross-process project lock, so it can
+    /// never rewrite the journal of an operation that is still being applied by
+    /// another process. When the lock is held the call fails with
+    /// [`RecoveryError::Failed`] and writes nothing.
     pub fn crash_recover(
         &self,
         project_root: &Path,
@@ -246,6 +286,16 @@ impl RecoveryEngine {
         }
 
         let root = fs_ops::canonical_project_root(project_root).map_err(inspect_error)?;
+
+        // Crash recovery rewrites journal rows of in-flight operations. Running
+        // it while a live apply holds the project lock would mark that
+        // operation as failed or conflicting, so the lock is mandatory here too.
+        let _lock = ProjectLock::acquire(&root).map_err(|error| RecoveryError::Failed {
+            message: format!(
+                "project is locked by a live operation; retry after it finishes: {error}"
+            ),
+        })?;
+
         let project_id = self.project_id_for(project_root)?;
         let operations = self
             .journal
@@ -382,9 +432,12 @@ impl RecoveryEngine {
     ) -> RecoveryResult<UndoPlan> {
         let root = fs_ops::canonical_project_root(project_root).map_err(inspect_error)?;
         let project_id = self.project_id_for(project_root)?;
-        let mut change_sets = self.resolve_change_sets(selection, project_id)?;
+        // A file scope is stored in normalized portable form so `./src/a.rs`
+        // and `src/a.rs` produce the same plan, scope and fingerprint.
+        let selection = canonical_selection(selection)?;
+        let mut change_sets = self.resolve_change_sets(&selection, project_id)?;
         if is_redo {
-            change_sets = self.redoable_change_sets(selection, &change_sets)?;
+            change_sets = self.redoable_change_sets(&selection, &change_sets)?;
         }
         sort_change_sets(&mut change_sets, is_redo);
 
@@ -403,14 +456,7 @@ impl RecoveryEngine {
             return Ok(plan);
         }
 
-        let only_path = match selection.file_path() {
-            Some(path) => Some(normalize_relative(Path::new(path)).map_err(|_| {
-                RecoveryError::PathEscape {
-                    path: path.to_string(),
-                }
-            })?),
-            None => None,
-        };
+        let only_path = selection.file_path().map(PathBuf::from);
 
         let specs = collect_targets(&change_sets, only_path.as_deref(), is_redo);
 
@@ -718,6 +764,24 @@ impl RecoveryEngine {
             });
         }
 
+        // The confirmation is bound to the reviewed plan: a fingerprint mismatch
+        // refuses the apply before the lock is taken, so nothing is written and
+        // no journal row is created.
+        if let Some(expected) = &options.expected_fingerprint {
+            let matches = *expected == plan.fingerprint.to_string()
+                || *expected == plan.fingerprint.as_string();
+            if !matches {
+                return Ok(ApplyOutcome {
+                    result: ApplyResult::Conflict,
+                    operation_id: None,
+                    message: "the plan changed since it was reviewed; preview it again".to_string(),
+                    file_results: BTreeMap::new(),
+                    conflicts: plan.conflicts.clone(),
+                    safety_snapshots: BTreeMap::new(),
+                });
+            }
+        }
+
         let _lock = ProjectLock::acquire(&root).map_err(|error| RecoveryError::JournalError {
             message: format!(
                 "cannot apply recovery plan because the project is locked by another operation: {error}"
@@ -835,6 +899,8 @@ impl RecoveryEngine {
                 target_bytes,
                 current_bytes: current.bytes().map(ToOwned::to_owned),
                 journal_expected: None,
+                skip_reason: None,
+                restore_anyway: false,
             });
         }
 
@@ -858,7 +924,7 @@ impl RecoveryEngine {
             });
         }
 
-        if fatal_conflict || (!conflicts.is_empty() && !options.allow_restore_anyway) {
+        if fatal_conflict {
             let mut file_results = BTreeMap::new();
             for conflict in &conflicts {
                 file_results.insert(conflict.path.clone(), FileApplyResult::Conflict);
@@ -866,11 +932,102 @@ impl RecoveryEngine {
             return Ok(ApplyOutcome {
                 result: ApplyResult::Conflict,
                 operation_id: None,
-                message: if options.allow_restore_anyway {
-                    "plan contains conflicts that cannot be restored safely".to_string()
+                message: "plan contains conflicts that cannot be restored safely".to_string(),
+                file_results,
+                conflicts,
+                safety_snapshots: BTreeMap::new(),
+            });
+        }
+
+        // An explicit `Abort` on any path aborts the whole plan before any
+        // write: an unresolved decision must never be guessed around.
+        if let Some(path) = files.iter().find_map(|file| {
+            matches!(
+                options.overrides.get(&file.path),
+                Some(ConflictOption::Abort)
+            )
+            .then(|| file.path.clone())
+        }) {
+            let mut file_results = BTreeMap::new();
+            for file in &files {
+                file_results.insert(file.path.clone(), FileApplyResult::Conflict);
+            }
+            return Ok(ApplyOutcome {
+                result: ApplyResult::Conflict,
+                operation_id: None,
+                message: format!(
+                    "{path} was marked Abort; the whole plan was aborted and no files were changed"
+                ),
+                file_results,
+                conflicts,
+                safety_snapshots: BTreeMap::new(),
+            });
+        }
+
+        // Resolve every conflicted file on its own. A `KeepCurrent` choice only
+        // skips that file; the remaining files of the plan still apply.
+        let mut notes = Vec::new();
+        for file in &mut files {
+            if file.is_idempotent || !file.has_conflict {
+                continue;
+            }
+            let resolution = options.overrides.get(&file.path).copied().unwrap_or(
+                if options.allow_restore_anyway {
+                    ConflictOption::RestoreAnyway
                 } else {
-                    "plan contains conflicts; pass allow_restore_anyway to override".to_string()
+                    ConflictOption::KeepCurrent
                 },
+            );
+
+            match (resolution, file.action) {
+                (ConflictOption::RestoreAnyway, FileActionType::Restore) => {
+                    file.restore_anyway = true;
+                }
+                (ConflictOption::RestoreAnyway, FileActionType::Delete) => {
+                    // Deleting content that was edited outside AgentUndo is not
+                    // a recoverable action: keep the file instead.
+                    file.skip_reason = Some(format!(
+                        "{}: content modified outside AgentUndo is not deleted; kept and skipped \
+                         (resolve manually or restore from the safety snapshot)",
+                        file.path
+                    ));
+                }
+                (ConflictOption::KeepCurrent, _) => {
+                    file.skip_reason =
+                        Some(format!("{}: current content kept; file skipped", file.path));
+                }
+                (ConflictOption::Abort, _) => {
+                    // Handled above: the plan never reaches the write phase.
+                }
+                (ConflictOption::RestoreAnyway, _) => {}
+            }
+        }
+
+        // Files that already are in their target state or were resolved to
+        // "keep current" need no journal row: report them and move on.
+        let mut file_results = BTreeMap::new();
+        for file in &files {
+            if file.is_idempotent || file.skip_reason.is_some() {
+                if let Some(reason) = &file.skip_reason {
+                    notes.push(reason.clone());
+                }
+                file_results.insert(file.path.clone(), FileApplyResult::Skipped);
+            }
+        }
+
+        let has_actionable = files
+            .iter()
+            .any(|file| !file.is_idempotent && file.skip_reason.is_none());
+
+        if !has_actionable {
+            let mut message = "nothing to apply".to_string();
+            for note in &notes {
+                message.push_str(&format!("; {note}"));
+            }
+            return Ok(ApplyOutcome {
+                result: ApplyResult::Applied,
+                operation_id: None,
+                message,
                 file_results,
                 conflicts,
                 safety_snapshots: BTreeMap::new(),
@@ -881,10 +1038,11 @@ impl RecoveryEngine {
         // store it before the journal references its hash.
         let mut safety_snapshots = BTreeMap::new();
         for file in &mut files {
-            if file.is_idempotent || !file.has_conflict {
+            if file.is_idempotent || file.skip_reason.is_some() || !file.restore_anyway {
                 continue;
             }
             let Some(bytes) = file.current_bytes.as_deref() else {
+                // An absent file loses nothing when it is recreated.
                 continue;
             };
             let stored = self.snapshots.store_bytes(bytes)?;
@@ -895,6 +1053,7 @@ impl RecoveryEngine {
         let journal_actions: Vec<NewFileAction> = files
             .iter()
             .filter(|file| !file.is_idempotent)
+            .filter(|file| file.skip_reason.is_none())
             .filter(|file| file.action != FileActionType::KeepCurrent)
             .map(|file| NewFileAction {
                 path: file.path.clone(),
@@ -942,12 +1101,10 @@ impl RecoveryEngine {
             .mark_status(operation_id, RecoveryOperationStatus::Applying, None)?;
 
         let mut applied: Vec<AppliedChange> = Vec::new();
-        let mut file_results = BTreeMap::new();
         let mut failure: Option<String> = None;
 
         for file in &files {
-            if file.is_idempotent {
-                file_results.insert(file.path.clone(), FileApplyResult::Skipped);
+            if file.is_idempotent || file.skip_reason.is_some() {
                 continue;
             }
             if file.action == FileActionType::KeepCurrent {
@@ -963,18 +1120,36 @@ impl RecoveryEngine {
                         FileApplyResult::Conflict => RecoveryFileActionStatus::Conflict,
                         FileApplyResult::Failed => RecoveryFileActionStatus::Failed,
                     };
-                    self.journal
-                        .mark_file_action_status(operation_id, &file.path, status, None)?;
+                    // The file is already changed at this point: a journal
+                    // failure must never escape before the rollback runs.
+                    if let Err(error) =
+                        self.journal
+                            .mark_file_action_status(operation_id, &file.path, status, None)
+                    {
+                        file_results.insert(file.path.clone(), result);
+                        failure = Some(format!(
+                            "journal update failed after applying {}: {error}",
+                            file.path
+                        ));
+                        break;
+                    }
                     file_results.insert(file.path.clone(), result);
                 }
                 Err(error) => {
                     let message = error.to_string();
-                    self.journal.mark_file_action_status(
+                    // Best effort only: the rollback below is mandatory whether
+                    // or not this journal write succeeds.
+                    if let Err(journal_error) = self.journal.mark_file_action_status(
                         operation_id,
                         &file.path,
                         RecoveryFileActionStatus::Failed,
                         Some(&message),
-                    )?;
+                    ) {
+                        failure =
+                            Some(format!("{message}; journal update failed: {journal_error}"));
+                        file_results.insert(file.path.clone(), FileApplyResult::Failed);
+                        break;
+                    }
                     file_results.insert(file.path.clone(), FileApplyResult::Failed);
                     failure = Some(message);
                     break;
@@ -983,53 +1158,101 @@ impl RecoveryEngine {
         }
 
         if let Some(message) = failure {
-            let rollback_errors = rollback(&applied, self.config.preserve_permissions);
-            if rollback_errors.is_empty() {
-                self.journal.mark_status(
-                    operation_id,
-                    RecoveryOperationStatus::RolledBack,
-                    Some(&message),
-                )?;
-                return Ok(ApplyOutcome {
-                    result: ApplyResult::RolledBack,
-                    operation_id: Some(operation_id),
-                    message: format!("apply failed and was rolled back: {message}"),
-                    file_results,
-                    conflicts,
-                    safety_snapshots,
-                });
+            let report = rollback(&applied, self.config.preserve_permissions);
+            let rolled_back = report.is_clean();
+            let mut outcome_message = if rolled_back {
+                format!("apply failed and was rolled back: {message}")
+            } else if report.errors.is_empty() {
+                format!(
+                    "apply failed and the rollback left files untouched: {message}; {}",
+                    report.skipped.join("; ")
+                )
+            } else {
+                format!(
+                    "{message}; rollback also failed: {}",
+                    report.errors.join("; ")
+                )
+            };
+
+            let status = if rolled_back {
+                RecoveryOperationStatus::RolledBack
+            } else {
+                RecoveryOperationStatus::Failed
+            };
+            let mut result = if rolled_back {
+                ApplyResult::RolledBack
+            } else {
+                ApplyResult::Failed
+            };
+
+            if let Err(error) =
+                self.journal
+                    .mark_status(operation_id, status, Some(&outcome_message))
+            {
+                // Files are already back in their previous state when the
+                // rollback was clean; the journal error must not mask that.
+                result = ApplyResult::Failed;
+                outcome_message = if rolled_back {
+                    format!(
+                        "files were rolled back, but the journal could not be updated: {error}; \
+                         the operation stays in the applying state and crash recovery can \
+                         reconcile it"
+                    )
+                } else {
+                    format!("{outcome_message}; the journal could not be updated: {error}")
+                };
             }
 
-            let combined = format!(
-                "{message}; rollback also failed: {}",
-                rollback_errors.join("; ")
-            );
-            self.journal.mark_status(
-                operation_id,
-                RecoveryOperationStatus::Failed,
-                Some(&combined),
-            )?;
             return Ok(ApplyOutcome {
-                result: ApplyResult::Failed,
+                result,
                 operation_id: Some(operation_id),
-                message: combined,
+                message: outcome_message,
                 file_results,
                 conflicts,
                 safety_snapshots,
             });
         }
 
-        self.journal
-            .mark_status(operation_id, RecoveryOperationStatus::Applied, None)?;
+        let mut message = format!(
+            "{} applied {} file action(s)",
+            if plan.is_redo { "redo" } else { "undo" },
+            file_results
+                .values()
+                .filter(|result| **result == FileApplyResult::Applied)
+                .count()
+        );
+        let skipped = file_results
+            .values()
+            .filter(|result| **result == FileApplyResult::Skipped)
+            .count();
+        if skipped > 0 {
+            message.push_str(&format!(", {skipped} skipped"));
+        }
+        let conflicted = file_results
+            .values()
+            .filter(|result| **result == FileApplyResult::Conflict)
+            .count();
+        if conflicted > 0 {
+            message.push_str(&format!(", {conflicted} conflict(s)"));
+        }
+        for note in &notes {
+            message.push_str(&format!("; {note}"));
+        }
+
+        if let Err(error) =
+            self.journal
+                .mark_status(operation_id, RecoveryOperationStatus::Applied, None)
+        {
+            message.push_str(&format!(
+                "; warning: the journal could not be updated after the files were applied ({error}); \
+                 crash recovery will reconcile the operation"
+            ));
+        }
 
         Ok(ApplyOutcome {
             result: ApplyResult::Applied,
             operation_id: Some(operation_id),
-            message: format!(
-                "{} applied {} file action(s)",
-                if plan.is_redo { "redo" } else { "undo" },
-                file_results.len()
-            ),
+            message,
             file_results,
             conflicts,
             safety_snapshots,
@@ -1113,6 +1336,7 @@ impl RecoveryEngine {
                 applied.push(AppliedChange::Wrote {
                     path: absolute.clone(),
                     previous,
+                    written: ContentHash::from_bytes(target_bytes),
                 });
 
                 if !fs_ops::verify_content_hash(&absolute, target_hash)? {
@@ -1365,6 +1589,22 @@ fn display_line(line: &[u8]) -> String {
         .to_string()
 }
 
+/// Returns the selection with a file scope in normalized portable form.
+fn canonical_selection(selection: &Selection) -> RecoveryResult<Selection> {
+    match selection.file_path() {
+        Some(path) => {
+            let normalized =
+                selection
+                    .normalized_file_path()
+                    .ok_or_else(|| RecoveryError::PathEscape {
+                        path: path.to_string(),
+                    })?;
+            Ok(Selection::File { path: normalized })
+        }
+        None => Ok(selection.clone()),
+    }
+}
+
 fn parse_hash(value: Option<&str>, path: &str) -> RecoveryResult<Option<ContentHash>> {
     value
         .map(|value| {
@@ -1375,60 +1615,114 @@ fn parse_hash(value: Option<&str>, path: &str) -> RecoveryResult<Option<ContentH
         .transpose()
 }
 
-fn rollback(applied: &[AppliedChange], preserve_permissions: bool) -> Vec<String> {
-    let mut errors = Vec::new();
+fn rollback(applied: &[AppliedChange], preserve_permissions: bool) -> RollbackReport {
+    let mut report = RollbackReport::default();
 
     for change in applied.iter().rev() {
         match change {
             AppliedChange::Wrote {
                 path,
                 previous: Some((bytes, executable)),
-            } => {
-                if let Err(error) =
-                    fs_ops::atomic_write(path, bytes, *executable, preserve_permissions)
-                {
-                    errors.push(format!("cannot restore {}: {error}", path.display()));
-                } else if let Err(error) =
-                    fs_ops::verify_content_hash(path, &ContentHash::from_bytes(bytes))
-                {
-                    errors.push(format!(
-                        "restored content of {} failed verification: {error}",
-                        path.display()
-                    ));
+                written,
+            } => match current_hash(path) {
+                Ok(Some(current)) if current == *written => {
+                    if let Err(error) =
+                        fs_ops::atomic_write(path, bytes, *executable, preserve_permissions)
+                    {
+                        report
+                            .errors
+                            .push(format!("cannot restore {}: {error}", path.display()));
+                    } else if let Err(error) =
+                        fs_ops::verify_content_hash(path, &ContentHash::from_bytes(bytes))
+                    {
+                        report.errors.push(format!(
+                            "restored content of {} failed verification: {error}",
+                            path.display()
+                        ));
+                    }
                 }
-            }
+                Ok(_) => report.skipped.push(format!(
+                    "{} changed again during the batch and was left untouched",
+                    path.display()
+                )),
+                Err(error) => report
+                    .errors
+                    .push(format!("cannot inspect {}: {error}", path.display())),
+            },
             AppliedChange::Wrote {
                 path,
                 previous: None,
-            } => {
-                if let Err(error) = fs_ops::remove_file(path) {
-                    if error.kind() != std::io::ErrorKind::NotFound {
-                        errors.push(format!("cannot remove {}: {error}", path.display()));
+                written,
+            } => match current_hash(path) {
+                Ok(None) => {}
+                Ok(Some(current)) if current == *written => {
+                    if let Err(error) = fs_ops::remove_file(path) {
+                        if error.kind() != std::io::ErrorKind::NotFound {
+                            report
+                                .errors
+                                .push(format!("cannot remove {}: {error}", path.display()));
+                        }
                     }
                 }
-            }
+                Ok(Some(_)) => report.skipped.push(format!(
+                    "{} changed again during the batch and was left untouched",
+                    path.display()
+                )),
+                Err(error) => report
+                    .errors
+                    .push(format!("cannot inspect {}: {error}", path.display())),
+            },
             AppliedChange::Removed {
                 path,
                 previous,
                 executable,
-            } => {
-                if let Err(error) =
-                    fs_ops::atomic_write(path, previous, *executable, preserve_permissions)
-                {
-                    errors.push(format!("cannot restore {}: {error}", path.display()));
-                } else if let Err(error) =
-                    fs_ops::verify_content_hash(path, &ContentHash::from_bytes(previous))
-                {
-                    errors.push(format!(
-                        "restored content of {} failed verification: {error}",
-                        path.display()
-                    ));
+            } => match exists(path) {
+                Ok(false) => {
+                    if let Err(error) =
+                        fs_ops::atomic_write(path, previous, *executable, preserve_permissions)
+                    {
+                        report
+                            .errors
+                            .push(format!("cannot restore {}: {error}", path.display()));
+                    } else if let Err(error) =
+                        fs_ops::verify_content_hash(path, &ContentHash::from_bytes(previous))
+                    {
+                        report.errors.push(format!(
+                            "restored content of {} failed verification: {error}",
+                            path.display()
+                        ));
+                    }
                 }
-            }
+                Ok(true) => report.skipped.push(format!(
+                    "{} was recreated during the batch and was left untouched",
+                    path.display()
+                )),
+                Err(error) => report
+                    .errors
+                    .push(format!("cannot inspect {}: {error}", path.display())),
+            },
         }
     }
 
-    errors
+    report
+}
+
+/// Returns the content hash currently stored at `path`, or `None` when absent.
+fn current_hash(path: &Path) -> std::io::Result<Option<ContentHash>> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(ContentHash::from_bytes(&bytes))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Returns whether `path` exists, without following a final symlink.
+fn exists(path: &Path) -> std::io::Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 fn inspect_error(error: InspectError) -> RecoveryError {
@@ -1445,4 +1739,41 @@ fn to_sql_id(value: u64, entity: &str) -> RecoveryResult<i64> {
     i64::try_from(value).map_err(|_| RecoveryError::Failed {
         message: format!("{entity} id is out of range: {value}"),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rollback_skips_a_file_changed_during_the_batch() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let path = temp.path().join("changed.txt");
+        std::fs::write(&path, b"after").expect("writes the batch result");
+
+        let applied = vec![AppliedChange::Wrote {
+            path: path.clone(),
+            previous: Some((b"before".to_vec(), false)),
+            written: ContentHash::from_bytes(b"after"),
+        }];
+
+        // A third party edits the file after the batch wrote it: the rollback
+        // must not overwrite that edit.
+        std::fs::write(&path, b"third-party edit").expect("writes the manual edit");
+        let report = rollback(&applied, false);
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(report.skipped.len(), 1);
+        assert!(report.skipped[0].contains("changed again"));
+        assert!(!report.is_clean());
+        assert_eq!(
+            std::fs::read(&path).expect("reads"),
+            b"third-party edit".to_vec()
+        );
+
+        // When nothing else touched the file, the previous bytes are restored.
+        std::fs::write(&path, b"after").expect("restores the batch result");
+        let report = rollback(&applied, false);
+        assert!(report.is_clean(), "{:?}", report.errors);
+        assert_eq!(std::fs::read(&path).expect("reads"), b"before".to_vec());
+    }
 }

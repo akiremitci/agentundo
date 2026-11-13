@@ -17,15 +17,18 @@
 //!   compare-and-swap on its current content hash, then write atomically and
 //!   roll the whole batch back if any file fails.
 //! - [`RecoveryEngine::crash_recover`] reconciles operations left in the
-//!   `applying` state after a crash. It never writes files and never guesses: a
-//!   file is only considered applied when its on-disk hash equals the journaled
-//!   target hash.
+//!   `applying` state after a crash. It holds the project lock for the whole
+//!   reconciliation, never writes files and never guesses: a file is only
+//!   considered applied when its on-disk hash equals the journaled target hash.
 //!
 //! Exact-match only: a plan carries the content hash recorded for the state it
 //! starts from. If the file on disk matches neither that hash nor the target,
-//! the plan marks a conflict and applying it requires an explicit
-//! [`ApplyOptions::allow_restore_anyway`], which stores a safety snapshot of the
-//! current content before it is overwritten.
+//! the plan marks a conflict. Conflicts are resolved per file with
+//! [`ApplyOptions::overrides`]: keeping the current content skips that file
+//! while the rest of the plan still applies, restoring anyway stores a safety
+//! snapshot of the current content before it is overwritten, and aborting
+//! refuses the whole plan. A delete conflict is never carried out, because
+//! deleting content edited outside AgentUndo cannot be recovered.
 
 #![forbid(unsafe_code)]
 

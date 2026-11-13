@@ -16,7 +16,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::undo_plan::ConflictInfo;
+use crate::undo_plan::{ConflictInfo, ConflictOption};
 
 /// High-level result of applying an undo or redo plan.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -44,15 +44,29 @@ impl std::fmt::Display for ApplyResult {
 }
 
 /// Options that modify how a plan is applied.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Per-file resolutions take precedence over the legacy global
+/// [`ApplyOptions::allow_restore_anyway`] override, so a caller that offers the
+/// user a "keep current" choice for one conflicted file never has that choice
+/// widened by another file's "restore anyway".
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApplyOptions {
-    /// Explicit user confirmation to overwrite content that no longer matches
-    /// the recorded state.
+    /// Legacy global override: conflicts without an explicit per-file entry are
+    /// treated as RestoreAnyway.
     ///
-    /// When enabled, a conflicted file is applied only if its current content is
+    /// A conflicted file is only overwritten when its current content is
     /// readable and can be stored as a safety snapshot first. The snapshot hash
-    /// is journaled before the file is replaced.
+    /// is journaled before the file is replaced. A conflicted `Delete` is never
+    /// carried out by this override: deleting content edited outside AgentUndo
+    /// is not a recoverable action, so the file is kept and reported skipped.
     pub allow_restore_anyway: bool,
+    /// Per-file resolutions keyed by the normalized project-relative path.
+    pub overrides: BTreeMap<String, ConflictOption>,
+    /// Fingerprint of the plan the user reviewed; a mismatch must refuse to
+    /// apply.
+    ///
+    /// `None` keeps the legacy behaviour of trusting the plan value handed in.
+    pub expected_fingerprint: Option<String>,
 }
 
 /// Per-file application result.
