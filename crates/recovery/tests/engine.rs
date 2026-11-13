@@ -11,6 +11,7 @@
 //! a real project root, so planning, compare-and-swap verification, atomic
 //! writes, rollback and crash recovery are exercised against the filesystem.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -19,8 +20,8 @@ use agentundo_core::{
     ProjectRepository, SessionId, SnapshotStore, Timestamp,
 };
 use agentundo_recovery::{
-    ApplyOptions, ApplyOutcome, ApplyResult, EngineConfig, FileAction, FileActionType,
-    FileApplyResult, RecoveryEngine, RecoveryError, Selection, UndoPlan,
+    ApplyOptions, ApplyOutcome, ApplyResult, ConflictOption, EngineConfig, FileAction,
+    FileActionType, FileApplyResult, RecoveryEngine, RecoveryError, Selection, UndoPlan,
 };
 use agentundo_storage::{
     DataPaths, NewFileAction, NewRecoveryOperation, ProjectLock, RecoveryFileActionKind,
@@ -287,13 +288,21 @@ fn manual_edit_after_ai_change_is_a_conflict() {
         Some(ContentHash::from_bytes(b"ai-after").to_string())
     );
 
-    let refused = harness.apply(&plan);
-    assert_eq!(refused.result, ApplyResult::Conflict);
-    assert_eq!(refused.operation_id, None);
+    // Without an explicit resolution the conflicted file is skipped, not
+    // applied: nothing is overwritten and no journal row is created.
+    let skipped = harness.apply(&plan);
+    assert_eq!(skipped.result, ApplyResult::Applied, "{}", skipped.message);
+    assert_eq!(skipped.operation_id, None);
+    assert!(skipped.message.starts_with("nothing to apply"));
+    assert!(skipped.message.contains("skipped"), "{}", skipped.message);
+    assert_eq!(
+        skipped.file_results.get("src/app.txt"),
+        Some(&FileApplyResult::Skipped)
+    );
     assert_eq!(harness.read("src/app.txt"), b"manual edit");
     assert!(
         harness.history().is_empty(),
-        "a refused CAS writes no journal"
+        "a skipped plan writes no journal"
     );
 
     let manual_hash = ContentHash::from_bytes(b"manual edit");
@@ -304,6 +313,7 @@ fn manual_edit_after_ai_change_is_a_conflict() {
             &harness.root,
             ApplyOptions {
                 allow_restore_anyway: true,
+                ..ApplyOptions::default()
             },
         )
         .expect("applies with explicit confirmation");
@@ -351,11 +361,16 @@ fn multi_agent_changes_are_detected_as_conflicts() {
     let second_id = harness.record_in(session_b, operation_b, vec![second], 200);
     harness.write("src/shared.txt", b"agent-b-after");
 
-    // Agent A's undo cannot be applied while agent B's change is still on disk.
+    // Agent A's undo cannot be applied while agent B's change is still on disk:
+    // the conflicted file is skipped and left exactly as it is.
     let conflicted = harness.plan_undo(&harness.selection(first_id));
     assert!(conflicted.has_conflict_for("src/shared.txt"));
-    let refused = harness.apply(&conflicted);
-    assert_eq!(refused.result, ApplyResult::Conflict);
+    let skipped = harness.apply(&conflicted);
+    assert_eq!(skipped.result, ApplyResult::Applied, "{}", skipped.message);
+    assert_eq!(
+        skipped.file_results.get("src/shared.txt"),
+        Some(&FileApplyResult::Skipped)
+    );
     assert_eq!(harness.read("src/shared.txt"), b"agent-b-after");
 
     // Undoing the newer change first is safe and exact.
@@ -413,15 +428,18 @@ fn idempotent_undo_is_a_noop() {
 
     let outcome = harness.apply(&repeated);
     assert_eq!(outcome.result, ApplyResult::Applied);
+    assert_eq!(outcome.operation_id, None);
+    assert_eq!(outcome.message, "nothing to apply");
     assert_eq!(
         outcome.file_results.get("src/app.txt"),
         Some(&FileApplyResult::Skipped)
     );
     assert_eq!(harness.read("src/app.txt"), b"before");
 
+    // A fully idempotent plan creates no journal row.
     let history = harness.history();
-    assert_eq!(history.len(), 2);
-    assert!(history[0].file_actions.is_empty());
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].file_actions.len(), 1);
 }
 
 #[test]
@@ -435,9 +453,13 @@ fn redo_without_a_recorded_undo_is_empty() {
     assert!(plan.file_actions.is_empty());
     assert!(plan.summary.contains("no change sets"));
 
+    // The redo plan is empty, so applying it must not create a journal row.
     let outcome = harness.apply_redo(&plan);
     assert_eq!(outcome.result, ApplyResult::Applied);
+    assert_eq!(outcome.operation_id, None);
+    assert_eq!(outcome.message, "nothing to apply");
     assert_eq!(harness.read("src/app.txt"), b"after");
+    assert!(harness.history().is_empty());
 }
 
 #[cfg(unix)]
@@ -710,9 +732,13 @@ fn path_escape_is_rejected() {
 #[test]
 fn fingerprint_is_stable_and_tracks_state_changes() {
     let harness = Harness::new();
-    let change = harness.modified("src/app.txt", b"before", b"after", false);
-    let id = harness.record(vec![change], 100);
+    let changes = vec![
+        harness.modified("src/app.txt", b"before", b"after", false),
+        harness.modified("src/other.txt", b"other-before", b"other-after", false),
+    ];
+    let id = harness.record(changes, 100);
     harness.write("src/app.txt", b"after");
+    harness.write("src/other.txt", b"other-after");
     let selection = harness.selection(id);
 
     let first = harness.plan_undo(&selection);
@@ -724,9 +750,23 @@ fn fingerprint_is_stable_and_tracks_state_changes() {
     );
     assert!(!first.fingerprint.scope_hash.is_empty());
 
+    // Re-applying the same plan value yields the identical fingerprint.
+    let reused = first.clone();
+    assert_eq!(first.fingerprint, reused.fingerprint);
+    assert_eq!(
+        first.fingerprint.as_string(),
+        reused.fingerprint.as_string()
+    );
+
     harness.write("src/app.txt", b"manually changed");
     let third = harness.plan_undo(&selection);
     assert_ne!(first.fingerprint, third.fingerprint);
+
+    // A change to any other file of the plan changes the fingerprint too.
+    harness.write("src/other.txt", b"other manually changed");
+    let fourth = harness.plan_undo(&selection);
+    assert_ne!(first.fingerprint, fourth.fingerprint);
+    assert_ne!(third.fingerprint, fourth.fingerprint);
 
     let redo = harness.plan_redo(&selection);
     assert_ne!(first.fingerprint, redo.fingerprint);
@@ -856,3 +896,376 @@ fn empty_selection_plan_has_a_summary_and_no_actions() {
 
 // Compile-time helper kept close to the tests so a changed `FileAction` shape
 // cannot silently break crafted plans.
+
+/// A plan with one conflicted file and one clean file, plus the conflicted path.
+fn conflicted_and_clean_plan(harness: &Harness) -> (UndoPlan, String) {
+    let changes = vec![
+        harness.modified(
+            "src/conflicted.txt",
+            b"conflicted-before",
+            b"conflicted-after",
+            false,
+        ),
+        harness.modified("src/clean.txt", b"clean-before", b"clean-after", false),
+    ];
+    let id = harness.record(changes, 100);
+    harness.write("src/conflicted.txt", b"manual edit");
+    harness.write("src/clean.txt", b"clean-after");
+
+    let plan = harness.plan_undo(&harness.selection(id));
+    assert!(plan.has_conflict_for("src/conflicted.txt"));
+    assert!(!plan.has_conflict_for("src/clean.txt"));
+    (plan, "src/conflicted.txt".to_string())
+}
+
+#[test]
+fn per_file_keep_current_skips_only_that_file() {
+    let harness = Harness::new();
+    let (plan, conflicted) = conflicted_and_clean_plan(&harness);
+
+    let outcome = harness
+        .engine
+        .apply_undo(
+            &plan,
+            &harness.root,
+            ApplyOptions {
+                overrides: BTreeMap::from([(conflicted.clone(), ConflictOption::KeepCurrent)]),
+                ..ApplyOptions::default()
+            },
+        )
+        .expect("applies the plan");
+
+    assert_eq!(outcome.result, ApplyResult::Applied, "{}", outcome.message);
+    assert_eq!(
+        outcome.file_results.get(&conflicted),
+        Some(&FileApplyResult::Skipped)
+    );
+    assert_eq!(
+        outcome.file_results.get("src/clean.txt"),
+        Some(&FileApplyResult::Applied)
+    );
+    // The kept file is untouched, the clean file was restored.
+    assert_eq!(harness.read(&conflicted), b"manual edit");
+    assert_eq!(harness.read("src/clean.txt"), b"clean-before");
+
+    // Only the applied file is journaled.
+    let history = harness.history();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].file_actions.len(), 1);
+    assert_eq!(history[0].file_actions[0].path, "src/clean.txt");
+}
+
+#[test]
+fn a_conflicted_file_without_an_override_is_skipped_and_others_apply() {
+    let harness = Harness::new();
+    let (plan, conflicted) = conflicted_and_clean_plan(&harness);
+
+    let outcome = harness.apply(&plan);
+
+    assert_eq!(outcome.result, ApplyResult::Applied, "{}", outcome.message);
+    assert_eq!(
+        outcome.file_results.get(&conflicted),
+        Some(&FileApplyResult::Skipped)
+    );
+    assert_eq!(harness.read(&conflicted), b"manual edit");
+    assert_eq!(harness.read("src/clean.txt"), b"clean-before");
+    assert!(outcome.message.contains("skipped"), "{}", outcome.message);
+}
+
+#[test]
+fn restore_anyway_never_deletes_a_conflicted_file() {
+    let harness = Harness::new();
+    let change = harness.created("src/created.txt", b"created by agent", false);
+    let id = harness.record(vec![change], 100);
+    harness.write("src/created.txt", b"edited after the agent");
+
+    let plan = harness.plan_undo(&harness.selection(id));
+    let action = plan.get_action("src/created.txt").expect("action");
+    assert_eq!(action.action, FileActionType::Delete);
+    assert!(action.has_conflict);
+
+    let explicit = ApplyOptions {
+        overrides: BTreeMap::from([("src/created.txt".to_string(), ConflictOption::RestoreAnyway)]),
+        ..ApplyOptions::default()
+    };
+    let global = ApplyOptions {
+        allow_restore_anyway: true,
+        ..ApplyOptions::default()
+    };
+
+    for options in [explicit, global] {
+        let outcome = harness
+            .engine
+            .apply_undo(&plan, &harness.root, options)
+            .expect("applies the plan");
+
+        assert_eq!(outcome.result, ApplyResult::Applied, "{}", outcome.message);
+        assert_eq!(
+            outcome.file_results.get("src/created.txt"),
+            Some(&FileApplyResult::Skipped)
+        );
+        assert!(
+            outcome.message.contains("not deleted"),
+            "{}",
+            outcome.message
+        );
+        // A kept file needs no safety snapshot, and the plan journals nothing.
+        assert!(outcome.safety_snapshots.is_empty());
+        assert_eq!(outcome.operation_id, None);
+        assert_eq!(harness.read("src/created.txt"), b"edited after the agent");
+    }
+
+    assert!(harness.history().is_empty());
+}
+
+#[test]
+fn explicit_abort_aborts_the_whole_plan() {
+    let harness = Harness::new();
+    let (plan, conflicted) = conflicted_and_clean_plan(&harness);
+
+    let outcome = harness
+        .engine
+        .apply_undo(
+            &plan,
+            &harness.root,
+            ApplyOptions {
+                overrides: BTreeMap::from([(conflicted.clone(), ConflictOption::Abort)]),
+                ..ApplyOptions::default()
+            },
+        )
+        .expect("refuses the plan");
+
+    assert_eq!(outcome.result, ApplyResult::Conflict);
+    assert_eq!(outcome.operation_id, None);
+    assert!(outcome.message.contains(&conflicted), "{}", outcome.message);
+    // Nothing was written, including the file that had no conflict.
+    assert_eq!(harness.read(&conflicted), b"manual edit");
+    assert_eq!(harness.read("src/clean.txt"), b"clean-after");
+    assert!(harness.history().is_empty());
+}
+
+#[test]
+fn fingerprint_mismatch_refuses_the_apply() {
+    let harness = Harness::new();
+    let change = harness.modified("src/app.txt", b"before", b"after", false);
+    let id = harness.record(vec![change], 100);
+    harness.write("src/app.txt", b"after");
+
+    let plan = harness.plan_undo(&harness.selection(id));
+
+    let stale = harness
+        .engine
+        .apply_undo(
+            &plan,
+            &harness.root,
+            ApplyOptions {
+                expected_fingerprint: Some("sha256:reviewed-a-different-plan".to_string()),
+                ..ApplyOptions::default()
+            },
+        )
+        .expect("refuses the apply");
+
+    assert_eq!(stale.result, ApplyResult::Conflict);
+    assert_eq!(stale.operation_id, None);
+    assert!(
+        stale.message.contains("preview it again"),
+        "{}",
+        stale.message
+    );
+    assert!(stale.file_results.is_empty());
+    assert_eq!(harness.read("src/app.txt"), b"after");
+    assert!(harness.history().is_empty());
+    assert!(
+        !harness.root.join(".agentundo").exists(),
+        "a refused fingerprint mismatch must not take the project lock"
+    );
+
+    let accepted = harness
+        .engine
+        .apply_undo(
+            &plan,
+            &harness.root,
+            ApplyOptions {
+                expected_fingerprint: Some(plan.fingerprint.to_string()),
+                ..ApplyOptions::default()
+            },
+        )
+        .expect("applies the reviewed plan");
+    assert_eq!(
+        accepted.result,
+        ApplyResult::Applied,
+        "{}",
+        accepted.message
+    );
+    assert_eq!(harness.read("src/app.txt"), b"before");
+}
+
+#[test]
+fn crash_recovery_refuses_while_the_project_is_locked() {
+    let harness = Harness::new();
+    harness.write("src/pending.txt", b"pending-after");
+    let before_hash = harness.snapshot_state(b"pending-before", false).hash;
+    let after_hash = harness.snapshot_state(b"pending-after", false).hash;
+
+    let journal = harness.storage.recovery_journal();
+    let operation = NewRecoveryOperation {
+        project_id: harness.project_id,
+        kind: agentundo_storage::RecoveryOperationKind::Undo,
+        scope_json: "{\"kind\":\"change_set\",\"id\":1}".to_string(),
+        fingerprint: "crash-lock-test".to_string(),
+        target_change_set_id: None,
+        redo_of: None,
+    };
+    let action = NewFileAction {
+        path: "src/pending.txt".to_string(),
+        action: RecoveryFileActionKind::Restore,
+        expected_current_hash: Some(after_hash.clone()),
+        target_hash: Some(before_hash.clone()),
+    };
+    let id = journal
+        .create_operation_with_actions(operation, &[action])
+        .expect("creates journal operation");
+    journal
+        .mark_status(id, RecoveryOperationStatus::Applying, None)
+        .expect("marks applying");
+
+    let lock = ProjectLock::acquire(&harness.root).expect("acquires the project lock");
+    let error = harness
+        .engine
+        .crash_recover(&harness.root)
+        .expect_err("crash recovery must not run beside a live operation");
+    assert!(matches!(error, RecoveryError::Failed { .. }), "{error:?}");
+    assert!(error.to_string().contains("locked"), "{error}");
+
+    let untouched = journal.get_operation(id).expect("reads").expect("present");
+    assert_eq!(untouched.status, RecoveryOperationStatus::Applying);
+    assert_eq!(
+        untouched.file_actions[0].status,
+        RecoveryFileActionStatus::Pending
+    );
+
+    drop(lock);
+    let recovered = harness
+        .engine
+        .crash_recover(&harness.root)
+        .expect("runs crash recovery after the lock is released");
+    assert_eq!(recovered.len(), 1);
+    assert_eq!(recovered[0].id, id);
+    assert_eq!(recovered[0].status, RecoveryOperationStatus::Applying);
+}
+
+#[test]
+fn a_journal_write_failure_rolls_the_batch_back() {
+    let harness = Harness::new();
+    let changes = vec![
+        harness.modified("a/first.txt", b"first-before", b"first-after", false),
+        harness.modified("b/second.txt", b"second-before", b"second-after", false),
+    ];
+    let id = harness.record(changes, 100);
+    harness.write("a/first.txt", b"first-after");
+    harness.write("b/second.txt", b"second-after");
+
+    // Fault injection through the public database handle: a trigger makes the
+    // per-file journal update of the second file fail while the first one is
+    // already written to disk.
+    harness
+        .storage
+        .database()
+        .with_connection(|connection| {
+            connection.execute_batch(
+                "CREATE TRIGGER injected_journal_failure
+                 BEFORE UPDATE ON recovery_file_actions
+                 WHEN NEW.path = 'b/second.txt'
+                 BEGIN
+                     SELECT RAISE(ABORT, 'injected journal failure');
+                 END;",
+            )?;
+            Ok(())
+        })
+        .expect("installs the fault injection trigger");
+
+    let plan = harness.plan_undo(&harness.selection(id));
+    let outcome = harness.apply(&plan);
+
+    assert!(
+        matches!(
+            outcome.result,
+            ApplyResult::RolledBack | ApplyResult::Failed
+        ),
+        "{}",
+        outcome.message
+    );
+    assert!(outcome.message.contains("journal"), "{}", outcome.message);
+    // Both files hold their original bytes again.
+    assert_eq!(harness.read("a/first.txt"), b"first-after");
+    assert_eq!(harness.read("b/second.txt"), b"second-after");
+
+    let operation = &harness.history()[0];
+    assert_eq!(operation.status, RecoveryOperationStatus::RolledBack);
+}
+
+#[test]
+fn empty_plan_creates_no_journal_row() {
+    let harness = Harness::new();
+    let plan = harness.plan_undo(&Selection::Agent {
+        name: "unknown-agent".to_string(),
+    });
+    assert!(plan.file_actions.is_empty());
+
+    let outcome = harness.apply(&plan);
+    assert_eq!(outcome.result, ApplyResult::Applied);
+    assert_eq!(outcome.operation_id, None);
+    assert_eq!(outcome.message, "nothing to apply");
+    assert!(outcome.file_results.is_empty());
+    assert!(harness.history().is_empty());
+    assert_eq!(
+        harness
+            .engine
+            .status(harness.project_id)
+            .expect("status")
+            .total(),
+        0
+    );
+}
+
+#[test]
+fn file_selection_normalizes_the_scope() {
+    let harness = Harness::new();
+    let change = harness.modified("src/a.txt", b"a-before", b"a-after", false);
+    harness.record(vec![change], 100);
+    harness.write("src/a.txt", b"a-after");
+
+    let plain = harness.plan_undo(&Selection::File {
+        path: "src/a.txt".to_string(),
+    });
+    let dotted = harness.plan_undo(&Selection::File {
+        path: "./src/./a.txt".to_string(),
+    });
+
+    assert_eq!(plain.file_actions, dotted.file_actions);
+    assert_eq!(plain.fingerprint, dotted.fingerprint);
+    assert_eq!(
+        plain.fingerprint.as_string(),
+        dotted.fingerprint.as_string()
+    );
+    // The planned scope itself is normalized as well.
+    assert_eq!(plain.selection, dotted.selection);
+    assert_eq!(
+        plain.selection,
+        Selection::File {
+            path: "src/a.txt".to_string()
+        }
+    );
+
+    // The public constructor normalizes, and still rejects escaping paths.
+    assert_eq!(
+        Selection::file_scope("./src/a.txt").expect("normalizes"),
+        Selection::File {
+            path: "src/a.txt".to_string()
+        }
+    );
+    assert!(matches!(
+        Selection::file_scope("../outside.txt"),
+        Err(RecoveryError::PathEscape { .. })
+    ));
+}

@@ -12,7 +12,12 @@
 //! into the recovery journal (`scope_json`) so history reports can explain
 //! exactly what an operation targeted.
 
+use std::path::Path;
+
+use agentundo_core::path::{normalize_relative, to_portable_string};
 use serde::{Deserialize, Serialize};
+
+use crate::errors::{RecoveryError, RecoveryResult};
 
 /// Scope of a recovery operation.
 ///
@@ -90,8 +95,40 @@ impl Selection {
         }
     }
 
+    /// Builds a file-scoped selection from a path in normalized portable form.
+    ///
+    /// `./src/a.rs` and `src/a.rs` therefore describe the same scope, which
+    /// yields the same `scope_json` and the same plan fingerprint. Paths that
+    /// escape the project root are rejected with [`RecoveryError::PathEscape`].
+    pub fn file_scope(path: impl AsRef<Path>) -> RecoveryResult<Self> {
+        let normalized =
+            normalize_relative(path.as_ref()).map_err(|_| RecoveryError::PathEscape {
+                path: path.as_ref().to_string_lossy().into_owned(),
+            })?;
+        Ok(Self::File {
+            path: to_portable_string(&normalized),
+        })
+    }
+
+    /// Returns the file scope path in normalized portable form.
+    ///
+    /// Returns `None` when the selection is not file-scoped or when the path
+    /// cannot be normalized (an absolute or escaping path).
+    pub(crate) fn normalized_file_path(&self) -> Option<String> {
+        self.file_path()
+            .and_then(|path| normalize_relative(Path::new(path)).ok())
+            .map(|path| to_portable_string(&path))
+    }
+
     /// Serializes the selection into the canonical `scope_json` form.
+    ///
+    /// A file scope is normalized first so the same file always produces the
+    /// same scope string, regardless of how the caller spelled the path.
     pub(crate) fn to_scope_json(&self) -> String {
-        serde_json::to_string(self).unwrap_or_else(|_| "{}".to_string())
+        let canonical = match self.normalized_file_path() {
+            Some(path) => Self::File { path },
+            None => self.clone(),
+        };
+        serde_json::to_string(&canonical).unwrap_or_else(|_| "{}".to_string())
     }
 }
