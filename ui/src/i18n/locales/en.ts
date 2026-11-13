@@ -87,9 +87,11 @@ export const en = {
         scopeAgent: 'Agent',
         scopeSession: 'Session',
         scopeFile: 'File',
+        scopeOperation: 'Operation',
         agentPlaceholder: 'Select an agent',
         sessionPlaceholder: 'Select a session',
         filePlaceholder: 'src/path/to/file.rs',
+        operationPlaceholder: 'Operation id, e.g. 42',
         directionLabel: 'Direction',
         directionUndo: 'Undo',
         directionRedo: 'Redo',
@@ -116,6 +118,9 @@ export const en = {
         statusTotal: 'Total',
         lockHeld: 'Project locked',
         lockFree: 'Project unlocked',
+        lockHolder: 'Lock holder',
+        lockHeldFor: 'held for',
+        lockHolderUnknown: 'The project lock is present but its holder cannot be identified.',
         planTitle: 'Plan preview',
         planSummary: 'Summary',
         planFingerprint: 'Fingerprint',
@@ -140,7 +145,8 @@ export const en = {
         conflictsTitle: 'Conflict resolution',
         conflictsHint:
             'Keeping the current content skips the conflicted file. Restore anyway overwrites it after a safety snapshot is stored.',
-        conflictsGlobalHint: 'Restore anyway applies to every conflicted file in this plan.',
+        conflictsGlobalHint:
+            'Each conflicted file is resolved on its own; a safety snapshot is taken only for the files you choose to restore anyway.',
         conflictKeepCurrent: 'Keep current content (skip)',
         conflictRestoreAnyway: 'Restore the recorded content anyway',
         conflictAbort: 'Abort the operation',
@@ -148,11 +154,19 @@ export const en = {
             'I understand a safety snapshot of the current content will be taken before it is overwritten.',
         confirmApply: 'I reviewed this plan and want to apply it.',
         applyDisabledHint: 'Preview a plan and confirm it before applying.',
+        abortSelectedHint:
+            'A conflict is set to abort. Choose keep current or restore anyway, then preview again.',
+        stalePlanTitle: 'The reviewed plan is stale',
+        stalePlanMessage:
+            'The plan changed since it was reviewed, so nothing was applied. Preview the plan again and review the new result before applying.',
         outcomeTitle: 'Apply outcome',
         outcomeResult: 'Result',
         outcomeOperation: 'Operation',
         outcomeMessage: 'Message',
         outcomeNoOperation: 'No journal operation was created.',
+        outcomeNoFiles: 'No file was changed or skipped.',
+        outcomeSkippedHint:
+            'The file was already at its target state or your resolution skipped it.',
         outcomeApplied: 'Applied',
         outcomeSkipped: 'Skipped',
         outcomeConflict: 'Conflict',
@@ -183,7 +197,8 @@ export const en = {
             'The desktop backend is not attached; the screen is running with preview data.',
     },
     common: {
-        placeholderTitle: 'Coming in a later phase',        placeholderNote:
+        placeholderTitle: 'Coming in a later phase',
+        placeholderNote:
             'This screen is part of the Phase 1 navigation skeleton. Its functionality arrives in a later phase.',
         routeLabel: 'Route',
         statusLabel: 'Status',

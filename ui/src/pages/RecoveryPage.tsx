@@ -32,10 +32,14 @@ import {
     collectAgentNames,
     defaultResolutions,
     errorExcerpt,
+    formatLockAge,
     formatTimestamp,
+    hasAbort,
     hasRestoreAnyway,
     isScopeReady,
+    isStalePlanOutcome,
     parseDiffPreview,
+    RECOVERY_SCOPE_KINDS,
     truncateFingerprint,
     type ConflictResolution,
     type RecoveryScopeSelection,
@@ -87,7 +91,7 @@ const SCOPE_LABEL: Readonly<Record<RecoveryScopeKind, TranslationKey>> = {
     agent: 'recovery.scopeAgent',
     session: 'recovery.scopeSession',
     file: 'recovery.scopeFile',
-    operation: 'recovery.scopeFile',
+    operation: 'recovery.scopeOperation',
 };
 
 function messageOf(cause: unknown): string {
@@ -133,6 +137,8 @@ export function RecoveryPage() {
     const [crashResult, setCrashResult] = useState<readonly RecoveryOperationDto[] | null>(null);
     const [notice, setNotice] = useState<string | null>(null);
     const [error, setError] = useState<string | null>(null);
+    /** Set when the backend refused the apply because the plan went stale. */
+    const [stalePlan, setStalePlan] = useState(false);
 
     const scope: RecoveryScopeSelection = useMemo(
         () => ({ kind: scopeKind, value: scopeValue }),
@@ -140,6 +146,7 @@ export function RecoveryPage() {
     );
     const agents = useMemo(() => collectAgentNames(sessions), [sessions]);
     const restoreAnyway = hasRestoreAnyway(resolutions);
+    const abortSelected = hasAbort(resolutions);
 
     const resetPlan = useCallback(() => {
         setPlan(null);
@@ -150,6 +157,7 @@ export function RecoveryPage() {
         setSelectedPath(null);
         setCrashResult(null);
         setNotice(null);
+        setStalePlan(false);
     }, []);
 
     const loadProjects = useCallback(async () => {
@@ -234,6 +242,7 @@ export function RecoveryPage() {
         setPlanning(true);
         setError(null);
         setNotice(null);
+        setStalePlan(false);
         setOutcome(null);
         try {
             const nextPlan = await ipc.recoveryPlan(projectId, buildPlanRequest(direction, scope));
@@ -256,21 +265,35 @@ export function RecoveryPage() {
             confirmChecked,
             hasRestoreAnyway: restoreAnyway,
             safetyAckChecked: safetyAck,
+            abortSelected,
             pending: applying || planning,
         };
-        if (projectId === null || !canApply(gate)) {
+        if (projectId === null || plan === null || !canApply(gate)) {
             return;
         }
 
         setApplying(true);
         setError(null);
         setNotice(null);
+        setStalePlan(false);
         try {
-            const result = await ipc.recoveryApply(
-                projectId,
-                buildApplyRequest(direction, scope, resolutions, true),
-            );
+            // The request is bound to the previewed plan: the backend refuses it
+            // when the plan changed after review instead of trusting stale data.
+            const request = buildApplyRequest(direction, scope, plan, resolutions, true);
+            const result = await ipc.recoveryApply(projectId, request);
             setOutcome(result);
+
+            if (isStalePlanOutcome(result)) {
+                // The reviewed plan is gone; clearing it forces a fresh preview
+                // instead of letting the user retry the same stale request.
+                setPlan(null);
+                setResolutions({});
+                setSafetyAck(false);
+                setConfirmChecked(false);
+                setSelectedPath(null);
+                setStalePlan(true);
+            }
+
             const [nextStatus, nextHistory] = await Promise.all([
                 ipc.recoveryStatus(projectId),
                 ipc.recoveryHistory(projectId, DEFAULT_RECOVERY_HISTORY_LIMIT),
@@ -278,11 +301,13 @@ export function RecoveryPage() {
             setStatus(nextStatus);
             setHistory(nextHistory);
             setConfirmChecked(false);
-            setNotice(
-                result.message === ''
-                    ? t(APPLY_RESULT_LABEL[result.result])
-                    : `${t(APPLY_RESULT_LABEL[result.result])}: ${result.message}`,
-            );
+            if (!isStalePlanOutcome(result)) {
+                setNotice(
+                    result.message === ''
+                        ? t(APPLY_RESULT_LABEL[result.result])
+                        : `${t(APPLY_RESULT_LABEL[result.result])}: ${result.message}`,
+                );
+            }
         } catch (cause) {
             setError(messageOf(cause));
         } finally {
@@ -328,6 +353,7 @@ export function RecoveryPage() {
         confirmChecked,
         hasRestoreAnyway: restoreAnyway,
         safetyAckChecked: safetyAck,
+        abortSelected,
         pending: applying || planning,
     });
 
@@ -359,6 +385,22 @@ export function RecoveryPage() {
                             setProjectsError(null);
                             setProjectError(null);
                         }}
+                    >
+                        {t('recovery.dismissError')}
+                    </button>
+                </div>
+            )}
+
+            {stalePlan && (
+                <div className="recovery-alert" role="alert">
+                    <div>
+                        <strong>{t('recovery.stalePlanTitle')}</strong>
+                        <p>{t('recovery.stalePlanMessage')}</p>
+                    </div>
+                    <button
+                        type="button"
+                        className="recovery-button recovery-button--ghost"
+                        onClick={() => setStalePlan(false)}
                     >
                         {t('recovery.dismissError')}
                     </button>
@@ -424,13 +466,11 @@ export function RecoveryPage() {
                                         handleScopeKindChange(event.target.value as RecoveryScopeKind)
                                     }
                                 >
-                                    {(Object.keys(SCOPE_LABEL) as RecoveryScopeKind[])
-                                        .filter((kind) => kind !== 'operation')
-                                        .map((kind) => (
-                                            <option key={kind} value={kind}>
-                                                {t(SCOPE_LABEL[kind])}
-                                            </option>
-                                        ))}
+                                    {RECOVERY_SCOPE_KINDS.map((kind) => (
+                                        <option key={kind} value={kind}>
+                                            {t(SCOPE_LABEL[kind])}
+                                        </option>
+                                    ))}
                                 </select>
                             </label>
 
@@ -479,6 +519,21 @@ export function RecoveryPage() {
                                         type="text"
                                         value={scopeValue}
                                         placeholder={t('recovery.filePlaceholder')}
+                                        onChange={(event) =>
+                                            handleScopeValueChange(event.target.value)
+                                        }
+                                    />
+                                </label>
+                            )}
+
+                            {scopeKind === 'operation' && (
+                                <label className="recovery-field">
+                                    <span>{t('recovery.scopeOperation')}</span>
+                                    <input
+                                        type="text"
+                                        inputMode="numeric"
+                                        value={scopeValue}
+                                        placeholder={t('recovery.operationPlaceholder')}
                                         onChange={(event) =>
                                             handleScopeValueChange(event.target.value)
                                         }
@@ -570,6 +625,18 @@ export function RecoveryPage() {
                                     {status.lockHeld ? t('recovery.lockHeld') : t('recovery.lockFree')}
                                 </span>
                             </div>
+                            {status.lockHeld && status.lockHolderPid !== null && (
+                                <p className="recovery-panel__hint">
+                                    {`${t('recovery.lockHolder')}: pid ${status.lockHolderPid} · ${t(
+                                        'recovery.lockHeldFor',
+                                    )} ${formatLockAge(status.lockHolderAgeMs)}`}
+                                </p>
+                            )}
+                            {status.lockHeld && status.lockHolderPid === null && (
+                                <p className="recovery-panel__hint">
+                                    {t('recovery.lockHolderUnknown')}
+                                </p>
+                            )}
                             <dl className="recovery-status">
                                 {(
                                     [
@@ -819,7 +886,9 @@ export function RecoveryPage() {
                                     </button>
                                     {applyDisabled && (
                                         <span className="recovery-panel__hint">
-                                            {t('recovery.applyDisabledHint')}
+                                            {abortSelected
+                                                ? t('recovery.abortSelectedHint')
+                                                : t('recovery.applyDisabledHint')}
                                         </span>
                                     )}
                                 </div>
@@ -860,20 +929,42 @@ export function RecoveryPage() {
                                 )}
                             </dl>
                             <h3 className="recovery-subtitle">{t('recovery.filesTitle')}</h3>
-                            <ul className="recovery-result-list">
-                                {Object.entries(outcome.fileResults).map(([path, result]) => (
-                                    <li key={path}>
-                                        <span className="recovery-mono">{path}</span>
-                                        <span
-                                            className={`recovery-badge recovery-badge--${statusClass(
-                                                result,
-                                            )}`}
-                                        >
-                                            {t(FILE_RESULT_LABEL[result])}
-                                        </span>
-                                    </li>
-                                ))}
-                            </ul>
+                            {Object.keys(outcome.fileResults).length === 0 ? (
+                                <p className="recovery-panel__hint">
+                                    {t('recovery.outcomeNoFiles')}
+                                </p>
+                            ) : (
+                                <ul className="recovery-result-list">
+                                    {Object.entries(outcome.fileResults).map(([path, result]) => {
+                                        const recorded =
+                                            outcome.conflicts.find(
+                                                (conflict) => conflict.path === path,
+                                            )?.reason ?? null;
+                                        const reason =
+                                            recorded ??
+                                            (result === 'skipped'
+                                                ? t('recovery.outcomeSkippedHint')
+                                                : null);
+                                        return (
+                                            <li key={path}>
+                                                <span className="recovery-mono">{path}</span>
+                                                <span
+                                                    className={`recovery-badge recovery-badge--${statusClass(
+                                                        result,
+                                                    )}`}
+                                                >
+                                                    {t(FILE_RESULT_LABEL[result])}
+                                                </span>
+                                                {reason !== null && (
+                                                    <span className="recovery-file__reason">
+                                                        {reason}
+                                                    </span>
+                                                )}
+                                            </li>
+                                        );
+                                    })}
+                                </ul>
+                            )}
                             <h3 className="recovery-subtitle">
                                 {t('recovery.safetySnapshotsTitle')}
                             </h3>
@@ -1027,6 +1118,7 @@ function ConflictField({ conflict, index, resolution, onChange }: ConflictFieldP
     const { t } = useI18n();
     const groupName = `recovery-conflict-${index}`;
     const allowsRestoreAnyway = conflict.options.includes('restore_anyway');
+    const allowsAbort = conflict.options.includes('abort');
 
     return (
         <fieldset className="recovery-conflict">
@@ -1052,6 +1144,18 @@ function ConflictField({ conflict, index, resolution, onChange }: ConflictFieldP
                         onChange={() => onChange('restore_anyway')}
                     />
                     <span>{t('recovery.conflictRestoreAnyway')}</span>
+                </label>
+            )}
+            {allowsAbort && (
+                <label className="recovery-check">
+                    <input
+                        type="radio"
+                        name={groupName}
+                        value="abort"
+                        checked={resolution === 'abort'}
+                        onChange={() => onChange('abort')}
+                    />
+                    <span>{t('recovery.conflictAbort')}</span>
                 </label>
             )}
         </fieldset>
