@@ -20,12 +20,13 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
+use agentundo_core::path::{normalize_relative, to_portable_string};
 use agentundo_core::{Project, ProjectId, ProjectRepository, SessionId, Timestamp};
 use agentundo_recovery::{
     ApplyOptions, ApplyOutcome, ApplyResult, ConflictInfo, ConflictOption, RecoveryEngine,
     Selection, UndoPlan,
 };
-use agentundo_storage::project_lock::{LOCK_DIR_NAME, LOCK_FILE_NAME};
+use agentundo_storage::project_lock::{inspect as inspect_project_lock, LockHolderInfo};
 use agentundo_storage::{
     RecoveryFileActionKind, RecoveryFileActionRecord, RecoveryFileActionStatus,
     RecoveryOperationKind, RecoveryOperationRecord, RecoveryOperationStatus, Storage,
@@ -108,6 +109,38 @@ pub struct RecoveryPlanRequestDto {
     pub scope: RecoveryScopeRequestDto,
 }
 
+/// Resolution the user picked for one conflicted file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecoveryConflictResolutionKind {
+    /// Keep the content that is currently on disk and skip this file.
+    KeepCurrent,
+    /// Overwrite the file after storing a safety snapshot.
+    RestoreAnyway,
+    /// Refuse the whole plan; nothing is written.
+    Abort,
+}
+
+impl From<RecoveryConflictResolutionKind> for ConflictOption {
+    fn from(kind: RecoveryConflictResolutionKind) -> Self {
+        match kind {
+            RecoveryConflictResolutionKind::KeepCurrent => Self::KeepCurrent,
+            RecoveryConflictResolutionKind::RestoreAnyway => Self::RestoreAnyway,
+            RecoveryConflictResolutionKind::Abort => Self::Abort,
+        }
+    }
+}
+
+/// Per-file conflict resolution carried by an apply request.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecoveryConflictResolutionDto {
+    /// Project-relative path this resolution applies to.
+    pub path: String,
+    /// Resolution chosen for the path.
+    pub resolution: RecoveryConflictResolutionKind,
+}
+
 /// Request of the `recovery_apply` command.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -117,8 +150,21 @@ pub struct RecoveryApplyRequestDto {
     /// Scope to apply.
     pub scope: RecoveryScopeRequestDto,
     /// Explicit permission to overwrite content that changed outside AgentUndo.
+    ///
+    /// Kept for backward compatibility with callers that predate per-file
+    /// resolutions; an explicit entry in `resolutions` always wins.
     #[serde(default)]
     pub allow_restore_anyway: bool,
+    /// Fingerprint of the plan the user previewed.
+    ///
+    /// A mismatch makes the engine refuse the apply with
+    /// [`ApplyResult::Conflict`] before anything is written. The desktop UI
+    /// always sends the fingerprint of the plan it is showing.
+    #[serde(default)]
+    pub fingerprint: Option<String>,
+    /// Per-file conflict resolutions keyed by project-relative path.
+    #[serde(default)]
+    pub resolutions: Vec<RecoveryConflictResolutionDto>,
     /// Explicit user confirmation; applying is refused while this is `false`.
     #[serde(default)]
     pub confirm: bool,
@@ -278,8 +324,18 @@ pub struct RecoveryStatusDto {
     pub total: usize,
     /// Newest operation, when any.
     pub latest: Option<RecoveryOperationDto>,
-    /// Whether the cross-process project lock file currently exists.
+    /// Whether a cross-process project lock is currently present.
+    ///
+    /// A lock file whose content cannot be parsed counts as held: an
+    /// unattributable lock is still a lock, and hiding it would invite a second
+    /// writer.
     pub lock_held: bool,
+    /// Pid recorded by the lock holder, when the lock is attributable.
+    pub lock_holder_pid: Option<u32>,
+    /// Age of the lock in milliseconds, when the lock is attributable.
+    pub lock_holder_age_ms: Option<u64>,
+    /// Whether the recorded pid is this very process, when attributable.
+    pub lock_holder_owns_process: Option<bool>,
     /// Newest recorded change set of the project, when any.
     pub latest_change_set_id: Option<i64>,
 }
@@ -402,6 +458,7 @@ fn status_for(storage: &Storage, project_id: i64) -> Result<RecoveryStatusDto, S
         .latest_change_set_id(project.id)
         .map_err(|error| format!("cannot read the latest change set: {error}"))?
         .map(|id| id.get());
+    let lock = lock_snapshot(&project.root);
 
     Ok(RecoveryStatusDto {
         project_id: project.id.get(),
@@ -412,7 +469,16 @@ fn status_for(storage: &Storage, project_id: i64) -> Result<RecoveryStatusDto, S
         rolled_back: summary.rolled_back,
         total: summary.total(),
         latest: summary.latest.as_ref().map(RecoveryOperationDto::from),
-        lock_held: lock_held(&project.root),
+        lock_held: lock.is_held(),
+        lock_holder_pid: lock.holder.as_ref().map(|holder| holder.pid),
+        lock_holder_age_ms: lock
+            .holder
+            .as_ref()
+            .map(|holder| u64::try_from(holder.age.as_millis()).unwrap_or(u64::MAX)),
+        lock_holder_owns_process: lock
+            .holder
+            .as_ref()
+            .map(|holder| holder.owns_lock_by_this_process),
         latest_change_set_id,
     })
 }
@@ -497,6 +563,7 @@ fn apply_for(
     request: &RecoveryApplyRequestDto,
 ) -> Result<RecoveryApplyOutcomeDto, String> {
     ensure_confirmed(request.confirm)?;
+    let overrides = conflict_overrides(&request.resolutions)?;
 
     let project = load_project(storage, project_id)?;
     let requested_scope = requested_scope(&request.scope)?;
@@ -505,6 +572,8 @@ fn apply_for(
     let plan = build_plan(&engine, request.direction, &selection, &project.root)?;
     let options = ApplyOptions {
         allow_restore_anyway: request.allow_restore_anyway,
+        overrides,
+        expected_fingerprint: request.fingerprint.clone(),
     };
 
     let outcome = match request.direction {
@@ -539,6 +608,47 @@ fn ensure_confirmed(confirm: bool) -> Result<(), String> {
                 .to_string(),
         )
     }
+}
+
+/// Converts the per-file resolutions of a request into engine overrides.
+///
+/// Paths are normalized exactly like the engine normalizes them, so a resolution
+/// for `src/./lib.rs` lands on the same key as the plan entry `src/lib.rs`. A
+/// path that is not a safe project-relative path, or that appears twice, is
+/// rejected instead of silently resolved: two conflicting instructions for one
+/// file mean the request is ambiguous.
+fn conflict_overrides(
+    resolutions: &[RecoveryConflictResolutionDto],
+) -> Result<BTreeMap<String, ConflictOption>, String> {
+    let mut overrides: BTreeMap<String, ConflictOption> = BTreeMap::new();
+
+    for resolution in resolutions {
+        // A leading or trailing space is almost certainly an input slip and
+        // would otherwise become part of the key, so it is trimmed before
+        // normalizing just like the scope values are.
+        let requested = resolution.path.trim();
+        let normalized = normalize_relative(Path::new(requested)).map_err(|error| {
+            format!(
+                "conflict resolution path {:?} is not a safe project-relative path: {error}",
+                resolution.path
+            )
+        })?;
+        let key = to_portable_string(&normalized);
+        if key.is_empty() {
+            return Err("conflict resolution path must not be empty".to_string());
+        }
+        if overrides
+            .insert(key.clone(), ConflictOption::from(resolution.resolution))
+            .is_some()
+        {
+            return Err(format!(
+                "conflict resolution path {key:?} was provided more than once; send exactly one \
+                 resolution per file"
+            ));
+        }
+    }
+
+    Ok(overrides)
 }
 
 fn engine(storage: &Storage) -> Result<RecoveryEngine, String> {
@@ -647,11 +757,39 @@ fn required_identifier(scope: &RecoveryScopeRequestDto, field: &str) -> Result<u
     u64::try_from(id).map_err(|_| format!("recovery scope {field} is out of range: {id}"))
 }
 
-fn lock_held(project_root: &Path) -> bool {
-    project_root
-        .join(LOCK_DIR_NAME)
-        .join(LOCK_FILE_NAME)
-        .is_file()
+/// Snapshot of the project lock used by the status report.
+struct LockSnapshot {
+    /// Whether a lock is present, including an unattributable one.
+    held: bool,
+    /// Parsed holder, when the lock file could be attributed to a process.
+    holder: Option<LockHolderInfo>,
+}
+
+impl LockSnapshot {
+    fn is_held(&self) -> bool {
+        self.held
+    }
+}
+
+/// Inspects the project lock without acquiring it.
+///
+/// A malformed or unreadable lock file is reported as held with no holder: the
+/// lock cannot be attributed, but it still must not be treated as free.
+fn lock_snapshot(project_root: &Path) -> LockSnapshot {
+    match inspect_project_lock(project_root) {
+        Ok(Some(holder)) => LockSnapshot {
+            held: true,
+            holder: Some(holder),
+        },
+        Ok(None) => LockSnapshot {
+            held: false,
+            holder: None,
+        },
+        Err(_) => LockSnapshot {
+            held: true,
+            holder: None,
+        },
+    }
 }
 
 fn plan_dto(
@@ -983,7 +1121,10 @@ mod tests {
             rolled_back: 0,
             total: 3,
             latest: None,
-            lock_held: false,
+            lock_held: true,
+            lock_holder_pid: Some(4242),
+            lock_holder_age_ms: Some(1_500),
+            lock_holder_owns_process: Some(false),
             latest_change_set_id: Some(5),
         };
 
@@ -992,9 +1133,151 @@ mod tests {
         assert_eq!(json["projectId"], 7);
         assert_eq!(json["rolledBack"], 0);
         assert_eq!(json["latestChangeSetId"], 5);
-        assert_eq!(json["lockHeld"], false);
+        assert_eq!(json["lockHeld"], true);
+        assert_eq!(json["lockHolderPid"], 4242);
+        assert_eq!(json["lockHolderAgeMs"], 1_500);
+        assert_eq!(json["lockHolderOwnsProcess"], false);
         assert!(json.get("project_id").is_none());
         assert!(json.get("latest_change_set_id").is_none());
+        assert!(json.get("lock_holder_pid").is_none());
+    }
+
+    #[test]
+    fn status_dto_omits_the_lock_holder_when_no_lock_is_attributable() {
+        let status = RecoveryStatusDto {
+            project_id: 7,
+            planned: 0,
+            applying: 0,
+            applied: 0,
+            failed: 0,
+            rolled_back: 0,
+            total: 0,
+            latest: None,
+            lock_held: false,
+            lock_holder_pid: None,
+            lock_holder_age_ms: None,
+            lock_holder_owns_process: None,
+            latest_change_set_id: None,
+        };
+
+        let json = serde_json::to_value(&status).expect("serialises");
+
+        assert_eq!(json["lockHeld"], false);
+        assert_eq!(json["lockHolderPid"], serde_json::Value::Null);
+        assert_eq!(json["lockHolderAgeMs"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn apply_request_accepts_fingerprint_and_per_file_resolutions() {
+        let request: RecoveryApplyRequestDto = serde_json::from_str(
+            r#"{
+                "direction": "undo",
+                "scope": {"kind": "project"},
+                "confirm": true,
+                "allowRestoreAnyway": false,
+                "fingerprint": "sha256:abc",
+                "resolutions": [
+                    {"path": "src/lib.rs", "resolution": "keep_current"},
+                    {"path": "docs/readme.md", "resolution": "restore_anyway"},
+                    {"path": "notes.txt", "resolution": "abort"}
+                ]
+            }"#,
+        )
+        .expect("request deserialises");
+
+        assert_eq!(request.fingerprint.as_deref(), Some("sha256:abc"));
+        assert_eq!(request.resolutions.len(), 3);
+        assert_eq!(
+            request.resolutions[1].resolution,
+            RecoveryConflictResolutionKind::RestoreAnyway
+        );
+        assert_eq!(
+            request.resolutions[2].resolution,
+            RecoveryConflictResolutionKind::Abort
+        );
+    }
+
+    #[test]
+    fn apply_request_defaults_the_new_fields() {
+        // Legacy callers that predate the fingerprint and resolutions contract
+        // must still deserialize; the engine then falls back to its old
+        // behaviour instead of failing at the IPC boundary.
+        let request: RecoveryApplyRequestDto = serde_json::from_str(
+            r#"{"direction":"undo","scope":{"kind":"file","value":"src/lib.rs"},"confirm":true}"#,
+        )
+        .expect("legacy request deserialises");
+
+        assert_eq!(request.fingerprint, None);
+        assert!(request.resolutions.is_empty());
+        assert!(!request.allow_restore_anyway);
+    }
+
+    #[test]
+    fn conflict_resolutions_become_normalized_engine_overrides() {
+        let overrides = conflict_overrides(&[
+            RecoveryConflictResolutionDto {
+                path: " src/./lib.rs ".to_string(),
+                resolution: RecoveryConflictResolutionKind::KeepCurrent,
+            },
+            RecoveryConflictResolutionDto {
+                path: "docs/readme.md".to_string(),
+                resolution: RecoveryConflictResolutionKind::RestoreAnyway,
+            },
+            RecoveryConflictResolutionDto {
+                path: "notes.txt".to_string(),
+                resolution: RecoveryConflictResolutionKind::Abort,
+            },
+        ])
+        .expect("resolutions convert");
+
+        assert_eq!(
+            overrides.get("src/lib.rs"),
+            Some(&ConflictOption::KeepCurrent)
+        );
+        assert_eq!(
+            overrides.get("docs/readme.md"),
+            Some(&ConflictOption::RestoreAnyway)
+        );
+        assert_eq!(overrides.get("notes.txt"), Some(&ConflictOption::Abort));
+        assert_eq!(overrides.len(), 3);
+    }
+
+    #[test]
+    fn duplicate_conflict_resolution_paths_are_rejected() {
+        let error = conflict_overrides(&[
+            RecoveryConflictResolutionDto {
+                path: "src/lib.rs".to_string(),
+                resolution: RecoveryConflictResolutionKind::KeepCurrent,
+            },
+            // Same file after normalization: the request is ambiguous.
+            RecoveryConflictResolutionDto {
+                path: "./src/lib.rs".to_string(),
+                resolution: RecoveryConflictResolutionKind::RestoreAnyway,
+            },
+        ])
+        .expect_err("duplicate paths are rejected");
+
+        assert!(error.contains("src/lib.rs"), "unexpected error: {error}");
+        assert!(
+            error.contains("more than once"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn unsafe_conflict_resolution_paths_are_rejected() {
+        for path in ["", "   ", "../escape.txt", "/absolute.txt"] {
+            assert!(
+                conflict_overrides(&[RecoveryConflictResolutionDto {
+                    path: path.to_string(),
+                    resolution: RecoveryConflictResolutionKind::KeepCurrent,
+                }])
+                .is_err(),
+                "path {path:?} should be rejected"
+            );
+        }
+
+        assert!(conflict_overrides(&[]).expect("no resolutions").is_empty());
     }
 
     #[test]
@@ -1169,6 +1452,20 @@ mod tests {
         .expect("request deserialises");
         assert_eq!(request.direction, RecoveryDirection::Undo);
         assert_eq!(request.scope.kind, "session");
+    }
+
+    #[test]
+    fn lock_snapshot_treats_a_missing_lock_as_free() {
+        // The project root does not have to exist: `ProjectLock::inspect`
+        // reports an absent lock file as "not held" instead of failing.
+        let root = std::env::temp_dir().join(format!(
+            "agentundo-desktop-lock-absent-{}",
+            std::process::id()
+        ));
+        let snapshot = lock_snapshot(&root);
+
+        assert!(!snapshot.is_held());
+        assert!(snapshot.holder.is_none());
     }
 
     #[test]

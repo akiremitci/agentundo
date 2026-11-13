@@ -84,6 +84,9 @@ export function browserPreviewStatus(projectId: number): RecoveryStatusDto {
         total: 0,
         latest: null,
         lockHeld: false,
+        lockHolderPid: null,
+        lockHolderAgeMs: null,
+        lockHolderOwnsProcess: null,
         latestChangeSetId: null,
     };
 }

@@ -82,7 +82,16 @@ describe('ipc client', () => {
 
 describe('recovery IPC commands', () => {
     const planRequest = { direction: 'undo' as const, scope: { kind: 'project' as const } };
-    const applyRequest = { ...planRequest, allowRestoreAnyway: false, confirm: true };
+    const applyRequest = {
+        ...planRequest,
+        allowRestoreAnyway: false,
+        fingerprint: 'sha256:abc',
+        resolutions: [
+            { path: 'src/lib.rs', resolution: 'keep_current' as const },
+            { path: 'docs/readme.md', resolution: 'restore_anyway' as const },
+        ],
+        confirm: true,
+    };
 
     it('serves deterministic fallbacks outside the desktop shell', async () => {
         await expect(ipc.recoveryStatus(3)).resolves.toEqual(browserPreviewStatus(3));
@@ -124,6 +133,15 @@ describe('recovery IPC commands', () => {
         expect(invokeMock).toHaveBeenLastCalledWith('recovery_apply', {
             projectId: 3,
             request: applyRequest,
+        });
+        // The resolve enum is snake_case on both sides; the field names stay camelCase.
+        const forwarded = invokeMock.mock.calls.at(-1)?.[1] as {
+            request: { fingerprint: string; resolutions: { path: string; resolution: string }[] };
+        };
+        expect(forwarded.request.fingerprint).toBe('sha256:abc');
+        expect(forwarded.request.resolutions[0]).toEqual({
+            path: 'src/lib.rs',
+            resolution: 'keep_current',
         });
 
         await ipc.recoveryCrashRecover(3);

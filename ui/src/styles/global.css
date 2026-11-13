@@ -882,6 +882,12 @@ select {
     font-size: var(--au-text-sm);
 }
 
+/* A per-file reason belongs below its path, not beside it. */
+.recovery-result-list li .recovery-file__reason {
+    flex-basis: 100%;
+    padding: 0;
+}
+
 .recovery-table-wrap {
     overflow-x: auto;
     border: 1px solid var(--au-border);

@@ -1,0 +1,230 @@
+/**
+ * Copyright (c) 2026 Ahmet Kiremitci.
+ * Licensed under the Apache License, Version 2.0.
+ *
+ * File: RecoveryPage.test.tsx
+ * Author: Ahmet Kiremitci
+ * Description: Component tests for the recovery screen against a mocked IPC layer
+ */
+
+import { render, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+
+import { I18nProvider } from '../i18n';
+import type {
+    ProjectSummary,
+    RecoveryApplyOutcomeDto,
+    RecoveryPlanDto,
+    RecoveryStatusDto,
+} from '../ipc/types';
+import { RecoveryPage } from './RecoveryPage';
+
+const { ipcMock } = vi.hoisted(() => ({
+    ipcMock: {
+        listProjects: vi.fn(),
+        recoveryStatus: vi.fn(),
+        recoveryHistory: vi.fn(),
+        recoverySessions: vi.fn(),
+        recoveryPlan: vi.fn(),
+        recoveryApply: vi.fn(),
+        recoveryCrashRecover: vi.fn(),
+    },
+}));
+
+vi.mock('../ipc/client', () => ({
+    ipc: ipcMock,
+    isTauriRuntime: () => false,
+    DEFAULT_RECOVERY_HISTORY_LIMIT: 50,
+}));
+
+const PROJECT: ProjectSummary = {
+    id: 1,
+    name: 'demo',
+    root: '/work/demo',
+    createdAt: '2026-01-01T00:00:00.000Z',
+    updatedAt: '2026-01-01T00:00:00.000Z',
+};
+
+const FINGERPRINT = 'sha256:0123456789abcdef';
+
+const HASH_A = 'a'.repeat(64);
+const HASH_B = 'b'.repeat(64);
+const HASH_C = 'c'.repeat(64);
+
+function status(): RecoveryStatusDto {
+    return {
+        projectId: 1,
+        planned: 1,
+        applying: 0,
+        applied: 0,
+        failed: 0,
+        rolledBack: 0,
+        total: 1,
+        latest: null,
+        lockHeld: true,
+        lockHolderPid: 4242,
+        lockHolderAgeMs: 1500,
+        lockHolderOwnsProcess: false,
+        latestChangeSetId: 5,
+    };
+}
+
+function plan(): RecoveryPlanDto {
+    return {
+        direction: 'undo',
+        isRedo: false,
+        projectId: 1,
+        requestedScope: { kind: 'project', value: null },
+        resolvedScope: { kind: 'changeSet', value: '5' },
+        changeSetIds: [5],
+        summary: 'undo plan: 1 change set(s)',
+        fingerprint: FINGERPRINT,
+        files: [
+            {
+                path: 'src/lib.rs',
+                action: 'restore',
+                isIdempotent: false,
+                hasConflict: true,
+                conflictReason: 'content modified outside AgentUndo',
+                conflictOptions: ['keep_current', 'restore_anyway', 'abort'],
+                diffPreview: '@@ -1,1 +1,1 @@\n-old\n+new\n',
+                currentHash: HASH_A,
+                targetHash: HASH_B,
+                expectedHash: HASH_C,
+                targetExecutable: false,
+            },
+        ],
+        conflicts: [
+            {
+                path: 'src/lib.rs',
+                reason: 'content modified outside AgentUndo',
+                options: ['keep_current', 'restore_anyway', 'abort'],
+            },
+        ],
+        actionableCount: 1,
+        idempotentCount: 0,
+    };
+}
+
+function outcome(overrides: Partial<RecoveryApplyOutcomeDto> = {}): RecoveryApplyOutcomeDto {
+    return {
+        result: 'applied',
+        operationId: 42,
+        message: 'undo applied 1 file action(s)',
+        fileResults: { 'src/lib.rs': 'applied' },
+        conflicts: [],
+        safetySnapshots: {},
+        safetySnapshotCount: 0,
+        ...overrides,
+    };
+}
+
+function renderPage() {
+    return render(
+        <I18nProvider initialLocale="en">
+            <RecoveryPage />
+        </I18nProvider>,
+    );
+}
+
+beforeEach(() => {
+    ipcMock.listProjects.mockResolvedValue([PROJECT]);
+    ipcMock.recoveryStatus.mockResolvedValue(status());
+    ipcMock.recoveryHistory.mockResolvedValue([]);
+    ipcMock.recoverySessions.mockResolvedValue([]);
+    ipcMock.recoveryPlan.mockResolvedValue(plan());
+    ipcMock.recoveryApply.mockResolvedValue(outcome());
+    ipcMock.recoveryCrashRecover.mockResolvedValue([]);
+});
+
+/** Previews the default project scope and waits for the plan panel. */
+async function previewPlan(): Promise<void> {
+    const user = userEvent.setup();
+    const preview = await screen.findByRole('button', { name: 'Preview' });
+    await user.click(preview);
+    await screen.findByRole('heading', { name: 'Plan preview' });
+}
+
+describe('RecoveryPage', () => {
+    it('renders an empty state without crashing when no project is registered', async () => {
+        ipcMock.listProjects.mockResolvedValue([]);
+
+        renderPage();
+
+        expect(
+            await screen.findByText(/No projects are registered yet/),
+        ).toBeInTheDocument();
+        expect(screen.queryByRole('button', { name: 'Preview' })).not.toBeInTheDocument();
+    });
+
+    it('keeps Apply disabled until the plan is confirmed and defaults to keep-current', async () => {
+        const user = userEvent.setup();
+        renderPage();
+        await previewPlan();
+
+        // Keeping the current content is the safe default for every conflict.
+        expect(
+            screen.getByRole('radio', { name: 'Keep current content (skip)' }),
+        ).toBeChecked();
+
+        const apply = screen.getByRole('button', { name: 'Apply plan' });
+        expect(apply).toBeDisabled();
+
+        await user.click(
+            screen.getByRole('checkbox', {
+                name: 'I reviewed this plan and want to apply it.',
+            }),
+        );
+        expect(apply).toBeEnabled();
+
+        await user.click(apply);
+
+        // The apply is bound to the previewed fingerprint and carries one
+        // resolution per conflicted path instead of a single global flag.
+        await waitFor(() => {
+            expect(ipcMock.recoveryApply).toHaveBeenCalledWith(1, {
+                direction: 'undo',
+                scope: { kind: 'project' },
+                allowRestoreAnyway: false,
+                fingerprint: FINGERPRINT,
+                resolutions: [{ path: 'src/lib.rs', resolution: 'keep_current' }],
+                confirm: true,
+            });
+        });
+    });
+
+    it('clears a stale plan and asks for a new preview', async () => {
+        const user = userEvent.setup();
+        ipcMock.recoveryApply.mockResolvedValue(
+            outcome({
+                result: 'conflict',
+                operationId: null,
+                message: 'the plan changed since it was reviewed; preview it again',
+                fileResults: {},
+            }),
+        );
+
+        renderPage();
+        await previewPlan();
+
+        await user.click(
+            screen.getByRole('checkbox', {
+                name: 'I reviewed this plan and want to apply it.',
+            }),
+        );
+        await user.click(screen.getByRole('button', { name: 'Apply plan' }));
+
+        expect(await screen.findByText('The reviewed plan is stale')).toBeInTheDocument();
+        expect(screen.queryByRole('heading', { name: 'Plan preview' })).not.toBeInTheDocument();
+        expect(screen.getByRole('button', { name: 'Preview' })).toBeInTheDocument();
+    });
+
+    it('names the lock holder instead of showing an anonymous lock', async () => {
+        renderPage();
+
+        expect(await screen.findByText('Project locked')).toBeInTheDocument();
+        expect(screen.getByText(/Lock holder: pid 4242/)).toBeInTheDocument();
+        expect(screen.getByText(/1\.5s/)).toBeInTheDocument();
+    });
+});

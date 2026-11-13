@@ -235,8 +235,18 @@ export interface RecoveryStatusDto {
     total: number;
     /** Newest operation, when any. */
     latest: RecoveryOperationDto | null;
-    /** Whether the cross-process project lock file currently exists. */
+    /**
+     * Whether a cross-process project lock is present.
+     *
+     * A lock whose content cannot be parsed also counts as held.
+     */
     lockHeld: boolean;
+    /** Pid recorded by the lock holder, when the lock is attributable. */
+    lockHolderPid: number | null;
+    /** Age of the lock in milliseconds, when the lock is attributable. */
+    lockHolderAgeMs: number | null;
+    /** Whether the recorded pid belongs to this very process, when attributable. */
+    lockHolderOwnsProcess: boolean | null;
     /** Newest recorded change set of the project, when any. */
     latestChangeSetId: number | null;
 }
@@ -291,8 +301,28 @@ export interface RecoveryApplyRequestDto {
     direction: RecoveryDirection;
     /** Scope to apply. */
     scope: RecoveryScopeRequestDto;
-    /** Permission to overwrite content that changed outside AgentUndo. */
+    /**
+     * Permission to overwrite content that changed outside AgentUndo.
+     *
+     * Kept for backward compatibility; per-file resolutions take precedence.
+     */
     allowRestoreAnyway: boolean;
+    /**
+     * Fingerprint of the plan the user previewed.
+     *
+     * A mismatch makes the backend refuse the apply before anything is written.
+     */
+    fingerprint: string | null;
+    /** Per-file conflict resolutions keyed by project-relative path. */
+    resolutions: RecoveryConflictResolutionDto[];
     /** Explicit user confirmation; the backend refuses to apply without it. */
     confirm: boolean;
+}
+
+/** Resolution carried by an apply request for one conflicted path. */
+export interface RecoveryConflictResolutionDto {
+    /** Project-relative path this resolution applies to. */
+    path: string;
+    /** Resolution chosen for the path. */
+    resolution: RecoveryConflictOption;
 }

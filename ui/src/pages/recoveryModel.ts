@@ -8,9 +8,13 @@
  */
 
 import type {
+    RecoveryApplyOutcomeDto,
     RecoveryApplyRequestDto,
+    RecoveryConflictOption,
+    RecoveryConflictResolutionDto,
     RecoveryDirection,
     RecoveryPlanConflictDto,
+    RecoveryPlanDto,
     RecoveryPlanRequestDto,
     RecoveryScopeKind,
     RecoveryScopeRequestDto,
@@ -25,8 +29,12 @@ export interface RecoveryScopeSelection {
     value: string;
 }
 
-/** Per-conflict resolution chosen by the user. */
-export type ConflictResolution = 'keep_current' | 'restore_anyway';
+/**
+ * Per-conflict resolution chosen by the user.
+ *
+ * `abort` refuses the whole plan; the UI never sends a request in that state.
+ */
+export type ConflictResolution = RecoveryConflictOption;
 
 /** Resolutions keyed by project-relative path. */
 export type ConflictResolutions = Readonly<Record<string, ConflictResolution>>;
@@ -48,6 +56,7 @@ export const RECOVERY_SCOPE_KINDS: readonly RecoveryScopeKind[] = [
     'agent',
     'session',
     'file',
+    'operation',
 ];
 
 /** Returns whether a scope has the value the backend needs. */
@@ -100,6 +109,11 @@ export function hasRestoreAnyway(resolutions: ConflictResolutions): boolean {
     return Object.values(resolutions).some((resolution) => resolution === 'restore_anyway');
 }
 
+/** Returns whether the user asked to abort the whole plan. */
+export function hasAbort(resolutions: ConflictResolutions): boolean {
+    return Object.values(resolutions).some((resolution) => resolution === 'abort');
+}
+
 /** Builds default resolutions: keeping the current content is the safe default. */
 export function defaultResolutions(conflicts: readonly RecoveryPlanConflictDto[]): Record<string, ConflictResolution> {
     return Object.fromEntries(
@@ -107,19 +121,107 @@ export function defaultResolutions(conflicts: readonly RecoveryPlanConflictDto[]
     );
 }
 
-/** Builds the payload of `recovery_apply`. */
+/** Reason an apply request cannot be built. */
+export type ApplyRequestProblem = 'no_plan' | 'abort_selected';
+
+/** Returns why an apply request cannot be built, or `null` when it can. */
+export function applyRequestProblem(
+    plan: Pick<RecoveryPlanDto, 'fingerprint'> | null,
+    resolutions: ConflictResolutions,
+): ApplyRequestProblem | null {
+    if (plan === null || plan.fingerprint.trim() === '') {
+        return 'no_plan';
+    }
+    if (hasAbort(resolutions)) {
+        return 'abort_selected';
+    }
+    return null;
+}
+
+/**
+ * Builds the payload of `recovery_apply`.
+ *
+ * The request is bound to the previewed plan through its fingerprint, so the
+ * backend can refuse an apply whose plan changed after it was reviewed. Every
+ * conflict is sent as its own resolution: collapsing them into one global
+ * `allowRestoreAnyway` flag would widen a single "restore anyway" choice to
+ * files the user explicitly wanted to keep.
+ *
+ * Throws {@link ApplyRequestError} when no plan was previewed or when any
+ * conflict was set to abort; neither case may reach the backend.
+ */
 export function buildApplyRequest(
     direction: RecoveryDirection,
     scope: RecoveryScopeSelection,
+    plan: Pick<RecoveryPlanDto, 'fingerprint'> | null,
     resolutions: ConflictResolutions,
     confirm: boolean,
 ): RecoveryApplyRequestDto {
+    const problem = applyRequestProblem(plan, resolutions);
+    if (problem !== null || plan === null) {
+        throw new ApplyRequestError(problem ?? 'no_plan');
+    }
+
     return {
         direction,
         scope: toScopeRequest(scope),
         allowRestoreAnyway: hasRestoreAnyway(resolutions),
+        fingerprint: plan.fingerprint,
+        resolutions: toConflictResolutions(resolutions),
         confirm,
     };
+}
+
+/** Error raised when an apply request may not be built. */
+export class ApplyRequestError extends Error {
+    /** Why the request was refused. */
+    readonly problem: ApplyRequestProblem;
+
+    constructor(problem: ApplyRequestProblem) {
+        super(
+            problem === 'no_plan'
+                ? 'preview a plan before applying it'
+                : 'a conflict marked abort refuses the whole plan',
+        );
+        this.name = 'ApplyRequestError';
+        this.problem = problem;
+    }
+}
+
+/** Maps the per-path resolution record onto the IPC array form, sorted by path. */
+export function toConflictResolutions(
+    resolutions: ConflictResolutions,
+): RecoveryConflictResolutionDto[] {
+    return Object.entries(resolutions)
+        .map(([path, resolution]) => ({ path, resolution }))
+        .sort((left, right) => left.path.localeCompare(right.path));
+}
+
+/** Message the backend uses when the reviewed plan fingerprint no longer matches. */
+const STALE_PLAN_MESSAGE = 'the plan changed since it was reviewed';
+
+/**
+ * Returns whether an apply outcome means the plan went stale between review and
+ * apply, so the screen must ask for a fresh preview instead of retrying.
+ */
+export function isStalePlanOutcome(outcome: RecoveryApplyOutcomeDto): boolean {
+    return outcome.result === 'conflict' && outcome.message.includes(STALE_PLAN_MESSAGE);
+}
+
+/** Formats a lock age in milliseconds for display. */
+export function formatLockAge(ageMs: number | null): string {
+    if (ageMs === null || !Number.isFinite(ageMs) || ageMs < 0) {
+        return '—';
+    }
+    if (ageMs < 1000) {
+        return `${Math.round(ageMs)}ms`;
+    }
+    if (ageMs < 60_000) {
+        return `${(ageMs / 1000).toFixed(1)}s`;
+    }
+    const minutes = Math.floor(ageMs / 60_000);
+    const seconds = Math.round((ageMs % 60_000) / 1000);
+    return `${minutes}m ${seconds}s`;
 }
 
 /** Whether the user may press Apply. */
@@ -132,16 +234,20 @@ export interface ApplyGate {
     hasRestoreAnyway: boolean;
     /** Whether the safety snapshot acknowledgement is ticked. */
     safetyAckChecked: boolean;
+    /** Whether any conflict is resolved with abort. */
+    abortSelected: boolean;
     /** Whether the plan or apply request is pending. */
     pending: boolean;
 }
 
 /**
  * Apply requires a plan, no pending request, the final confirmation and — when
- * a restore-anyway override is requested — an extra safety acknowledgement.
+ * a restore-anyway override is requested — an extra safety acknowledgement. An
+ * abort resolution disables Apply entirely: the plan must be re-previewed after
+ * the user changes that decision.
  */
 export function canApply(gate: ApplyGate): boolean {
-    if (!gate.hasPlan || gate.pending || !gate.confirmChecked) {
+    if (!gate.hasPlan || gate.pending || !gate.confirmChecked || gate.abortSelected) {
         return false;
     }
     return !gate.hasRestoreAnyway || gate.safetyAckChecked;

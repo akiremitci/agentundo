@@ -11,15 +11,21 @@ import { describe, expect, it } from 'vitest';
 
 import type { RecoveryPlanConflictDto, RecoverySessionDto } from '../ipc/types';
 import {
+    ApplyRequestError,
     buildApplyRequest,
     buildPlanRequest,
     canApply,
     collectAgentNames,
     defaultResolutions,
     errorExcerpt,
+    formatLockAge,
+    hasAbort,
     hasRestoreAnyway,
     isScopeReady,
+    isStalePlanOutcome,
     parseDiffPreview,
+    RECOVERY_SCOPE_KINDS,
+    toConflictResolutions,
     truncateFingerprint,
     type ApplyGate,
     type RecoveryScopeSelection,
@@ -44,10 +50,14 @@ function gate(overrides: Partial<ApplyGate> = {}): ApplyGate {
         confirmChecked: true,
         hasRestoreAnyway: false,
         safetyAckChecked: false,
+        abortSelected: false,
         pending: false,
         ...overrides,
     };
 }
+
+/** Fingerprint carrier accepted by {@link buildApplyRequest}. */
+const previewedPlan = { fingerprint: 'sha256:abc123' };
 
 describe('parseDiffPreview', () => {
     it('returns an empty list for blank previews', () => {
@@ -117,6 +127,8 @@ describe('scope mapping', () => {
 });
 
 describe('conflict resolution mapping', () => {
+    const scope: RecoveryScopeSelection = { kind: 'project', value: '' };
+
     it('defaults every conflict to keeping the current content', () => {
         expect(defaultResolutions([conflict('a.ts'), conflict('b.ts')])).toEqual({
             'a.ts': 'keep_current',
@@ -128,19 +140,131 @@ describe('conflict resolution mapping', () => {
         expect(hasRestoreAnyway({ 'a.ts': 'keep_current' })).toBe(false);
         expect(hasRestoreAnyway({})).toBe(false);
         expect(hasRestoreAnyway({ 'a.ts': 'keep_current', 'b.ts': 'restore_anyway' })).toBe(true);
+        expect(hasRestoreAnyway({ 'a.ts': 'abort', 'b.ts': 'keep_current' })).toBe(false);
     });
 
-    it('maps the resolution set onto the apply payload', () => {
-        const scope: RecoveryScopeSelection = { kind: 'project', value: '' };
-        expect(buildApplyRequest('undo', scope, { 'a.ts': 'keep_current' }, true)).toEqual({
+    it('detects an abort decision', () => {
+        expect(hasAbort({ 'a.ts': 'keep_current', 'b.ts': 'abort' })).toBe(true);
+        expect(hasAbort({ 'a.ts': 'restore_anyway' })).toBe(false);
+        expect(hasAbort({})).toBe(false);
+    });
+
+    it('emits the previewed fingerprint and every per-path resolution', () => {
+        const request = buildApplyRequest(
+            'undo',
+            scope,
+            previewedPlan,
+            { 'b.ts': 'restore_anyway', 'a.ts': 'keep_current' },
+            true,
+        );
+
+        expect(request).toEqual({
             direction: 'undo',
             scope: { kind: 'project' },
-            allowRestoreAnyway: false,
+            allowRestoreAnyway: true,
+            fingerprint: 'sha256:abc123',
+            resolutions: [
+                { path: 'a.ts', resolution: 'keep_current' },
+                { path: 'b.ts', resolution: 'restore_anyway' },
+            ],
             confirm: true,
         });
+    });
+
+    it('keeps per-file choices independent of the legacy global flag', () => {
+        const request = buildApplyRequest(
+            'redo',
+            { kind: 'file', value: ' src/lib.rs ' },
+            previewedPlan,
+            { 'a.ts': 'restore_anyway', 'b.ts': 'keep_current' },
+            true,
+        );
+
+        expect(request.scope).toEqual({ kind: 'file', value: 'src/lib.rs' });
+        expect(request.allowRestoreAnyway).toBe(true);
+        expect(request.resolutions).toEqual([
+            { path: 'a.ts', resolution: 'restore_anyway' },
+            { path: 'b.ts', resolution: 'keep_current' },
+        ]);
+        expect(request.fingerprint).toBe('sha256:abc123');
+    });
+
+    it('refuses to build a request before a plan was previewed', () => {
+        expect(() => buildApplyRequest('undo', scope, null, {}, true)).toThrow(ApplyRequestError);
+        expect(() => buildApplyRequest('undo', scope, null, {}, true)).toThrow(
+            /preview a plan before applying/,
+        );
+
+        try {
+            buildApplyRequest('undo', scope, { fingerprint: '   ' }, {}, true);
+            throw new Error('an empty fingerprint must be rejected');
+        } catch (cause) {
+            expect(cause).toBeInstanceOf(ApplyRequestError);
+            expect((cause as ApplyRequestError).problem).toBe('no_plan');
+        }
+    });
+
+    it('refuses to build a request when any conflict was set to abort', () => {
+        try {
+            buildApplyRequest(
+                'undo',
+                scope,
+                previewedPlan,
+                { 'a.ts': 'keep_current', 'b.ts': 'abort' },
+                true,
+            );
+            throw new Error('an abort decision must be rejected');
+        } catch (cause) {
+            expect(cause).toBeInstanceOf(ApplyRequestError);
+            expect((cause as ApplyRequestError).problem).toBe('abort_selected');
+        }
+    });
+
+    it('sorts the resolution array by path', () => {
+        expect(toConflictResolutions({ zeta: 'keep_current', alpha: 'abort' })).toEqual([
+            { path: 'alpha', resolution: 'abort' },
+            { path: 'zeta', resolution: 'keep_current' },
+        ]);
+    });
+});
+
+describe('apply outcome interpretation', () => {
+    it('recognises a stale plan refusal', () => {
         expect(
-            buildApplyRequest('redo', scope, { 'a.ts': 'restore_anyway' }, true),
-        ).toMatchObject({ allowRestoreAnyway: true });
+            isStalePlanOutcome({
+                result: 'conflict',
+                operationId: null,
+                message: 'the plan changed since it was reviewed; preview it again',
+                fileResults: {},
+                conflicts: [],
+                safetySnapshots: {},
+                safetySnapshotCount: 0,
+            }),
+        ).toBe(true);
+
+        expect(
+            isStalePlanOutcome({
+                result: 'conflict',
+                operationId: null,
+                message: 'plan contains conflicts that cannot be restored safely',
+                fileResults: {},
+                conflicts: [],
+                safetySnapshots: {},
+                safetySnapshotCount: 0,
+            }),
+        ).toBe(false);
+
+        expect(
+            isStalePlanOutcome({
+                result: 'applied',
+                operationId: 1,
+                message: 'the plan changed since it was reviewed',
+                fileResults: {},
+                conflicts: [],
+                safetySnapshots: {},
+                safetySnapshotCount: 0,
+            }),
+        ).toBe(false);
     });
 });
 
@@ -161,6 +285,35 @@ describe('canApply', () => {
     it('requires the safety acknowledgement for restore-anyway overrides', () => {
         expect(canApply(gate({ hasRestoreAnyway: true }))).toBe(false);
         expect(canApply(gate({ hasRestoreAnyway: true, safetyAckChecked: true }))).toBe(true);
+    });
+
+    it('is disabled when a conflict is set to abort', () => {
+        expect(canApply(gate({ abortSelected: true }))).toBe(false);
+        expect(
+            canApply(gate({ abortSelected: true, hasRestoreAnyway: true, safetyAckChecked: true })),
+        ).toBe(false);
+    });
+});
+
+describe('scope kinds', () => {
+    it('offers every scope the backend supports, including operation', () => {
+        expect(RECOVERY_SCOPE_KINDS).toEqual([
+            'project',
+            'agent',
+            'session',
+            'file',
+            'operation',
+        ]);
+    });
+});
+
+describe('formatLockAge', () => {
+    it('formats sub-second, second and minute ages', () => {
+        expect(formatLockAge(null)).toBe('—');
+        expect(formatLockAge(-1)).toBe('—');
+        expect(formatLockAge(250)).toBe('250ms');
+        expect(formatLockAge(1500)).toBe('1.5s');
+        expect(formatLockAge(125_000)).toBe('2m 5s');
     });
 });
 
