@@ -3,30 +3,32 @@
 
 // File: fs_ops.rs
 // Author: Ahmet Kiremitci
-// Description: Symlink-safe file inspection and atomic file writes for recovery
+// Description: Filesystem result types and permission rules for anchored recovery I/O
 
-//! Filesystem primitives used by the recovery engine.
+//! Filesystem result types and permission rules used by the recovery engine.
 //!
-//! Recovery must never follow a symlink: a link anywhere in the chain could
-//! redirect a restore outside the project. [`inspect_current`] walks every
-//! component with `symlink_metadata`, rejects a symlinked leaf unconditionally
-//! and (by default) rejects symlinked ancestors too. The canonical location is
-//! checked once more against the canonical project root as defence in depth.
+//! Every filesystem operation of the recovery engine is *anchored*: it is
+//! performed relative to a directory handle opened once for the canonical
+//! project root, never by re-resolving an absolute path by name. See
+//! [`crate::anchor::AnchoredRoot`] for the platform layer (POSIX `*at` calls on
+//! Unix, handle based Win32 calls on Windows) and the validation sequence that
+//! closes the parent-directory TOCTOU window.
 //!
-//! Writes go to a temporary file in the destination directory, are fsynced,
-//! verified and only then renamed into place, so a crash never leaves a
-//! half-written file.
+//! This module only holds the platform independent pieces: the observable
+//! content state, the inspection errors, the atomic-write failure phases, the
+//! permission resolution rule and the temporary file naming. It never touches
+//! the filesystem itself, so it cannot be the place where a path is followed.
 //!
-//! The temporary file is created `0o600` and keeps exactly those bits for its
-//! whole lifetime: the final mode is applied to the **destination**, after the
-//! rename. A crash can therefore never leave a world-readable temporary file
+//! The temporary file of an atomic write is always created `0o600` and keeps
+//! exactly those bits for its whole lifetime: the final mode is applied to the
+//! **destination** after the rename, through the handle that was opened before
+//! the rename. A crash can therefore never leave a world-readable temporary file
 //! behind, and a restore never widens permissions at any intermediate step. The
 //! final bits are resolved by [`resolve_restore_mode`], which never widens a
 //! legacy file and never re-creates setuid/setgid/sticky bits.
 
-use std::ffi::OsStr;
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -36,6 +38,18 @@ use std::cell::RefCell;
 use agentundo_core::ContentHash;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Returns the name of the next temporary file of an atomic write.
+///
+/// The name is a single path component, so it can be passed to the anchored
+/// `openat`/`renameat` calls of the directory that receives it.
+pub(crate) fn next_temp_name() -> String {
+    format!(
+        ".agentundo-tmp-{}-{}",
+        std::process::id(),
+        TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+    )
+}
 
 /// Observable state of a project file.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -88,37 +102,42 @@ pub(crate) struct InspectError {
 }
 
 impl InspectError {
-    fn new(message: String) -> Self {
+    pub(crate) fn new(message: String) -> Self {
         Self { message }
     }
 
-    fn symlink(path: &Path) -> Self {
+    pub(crate) fn symlink(path: &Path) -> Self {
         Self::new(format!("symlink detected at {}", path.display()))
     }
 
-    fn outside_root(path: &Path) -> Self {
+    pub(crate) fn outside_root(path: &Path) -> Self {
         Self::new(format!(
             "path escapes the canonical project root: {}",
             path.display()
         ))
     }
 
-    fn not_a_file(path: &Path) -> Self {
+    pub(crate) fn not_a_file(path: &Path) -> Self {
         Self::new(format!("path is not a regular file: {}", path.display()))
     }
 
-    fn too_large(size: u64, max: u64) -> Self {
+    pub(crate) fn too_large(size: u64, max: u64) -> Self {
         Self::new(format!(
             "file is larger than the configured limit: {size} bytes (max: {max})"
         ))
     }
 
-    fn io(context: &str, path: &Path, source: &io::Error) -> Self {
+    pub(crate) fn io(context: &str, path: &Path, source: &io::Error) -> Self {
         Self::new(format!("{context} {}: {source}", path.display()))
     }
 }
 
 /// Resolves the canonical project root, reporting missing roots explicitly.
+///
+/// This is the only name based lookup of the anchored layer: the resulting
+/// canonical path is opened exactly once and every later operation is derived
+/// from that handle. It is also used to validate the read-only resolution of an
+/// opt-out symlinked ancestor.
 pub(crate) fn canonical_project_root(project_root: &Path) -> Result<PathBuf, InspectError> {
     let canonical = fs::canonicalize(project_root)
         .map_err(|source| InspectError::io("cannot resolve project root", project_root, &source))?;
@@ -131,75 +150,6 @@ pub(crate) fn canonical_project_root(project_root: &Path) -> Result<PathBuf, Ins
         )));
     }
     Ok(canonical)
-}
-
-/// Reads the current state of `relative` below `canonical_root`.
-///
-/// A missing path is reported as [`CurrentContent::Absent`]. Symlinked leaves
-/// are always rejected; symlinked ancestors are rejected when
-/// `detect_symlink_ancestors` is set (the safe default).
-pub(crate) fn inspect_current(
-    canonical_root: &Path,
-    relative: &Path,
-    detect_symlink_ancestors: bool,
-    max_file_size: u64,
-) -> Result<CurrentContent, InspectError> {
-    let components: Vec<&OsStr> = relative.iter().collect();
-    if components.is_empty() {
-        return Err(InspectError::not_a_file(relative));
-    }
-
-    let mut current = canonical_root.to_path_buf();
-    let component_count = components.len();
-
-    for (index, component) in components.into_iter().enumerate() {
-        current.push(component);
-        let is_last = index + 1 == component_count;
-
-        let metadata = match fs::symlink_metadata(&current) {
-            Ok(metadata) => metadata,
-            Err(source) if source.kind() == io::ErrorKind::NotFound => {
-                return Ok(CurrentContent::Absent);
-            }
-            Err(source) => {
-                return Err(InspectError::io("cannot inspect path", &current, &source));
-            }
-        };
-
-        if metadata.file_type().is_symlink() {
-            if is_last || detect_symlink_ancestors {
-                return Err(InspectError::symlink(&current));
-            }
-            // Opt-out mode: the canonical root check below still rejects a link
-            // that resolves outside the project.
-        } else if (!is_last && !metadata.is_dir()) || (is_last && !metadata.is_file()) {
-            return Err(InspectError::not_a_file(relative));
-        }
-    }
-
-    let resolved = fs::canonicalize(&current)
-        .map_err(|source| InspectError::io("cannot resolve path", &current, &source))?;
-    if !resolved.starts_with(canonical_root) {
-        return Err(InspectError::outside_root(relative));
-    }
-
-    let metadata = fs::symlink_metadata(&resolved)
-        .map_err(|source| InspectError::io("cannot inspect file", &resolved, &source))?;
-    if !metadata.is_file() {
-        return Err(InspectError::not_a_file(relative));
-    }
-    if metadata.len() > max_file_size {
-        return Err(InspectError::too_large(metadata.len(), max_file_size));
-    }
-
-    let bytes = fs::read(&resolved)
-        .map_err(|source| InspectError::io("cannot read file", &resolved, &source))?;
-    let hash = ContentHash::from_bytes(&bytes);
-    // The bits come from `symlink_metadata`, so a link is never followed even
-    // if the canonical root check above were ever bypassed.
-    let mode = permissions_mode(&metadata);
-
-    Ok(CurrentContent::Present { bytes, hash, mode })
 }
 
 /// Resolves the permission bits a restore must apply to the destination.
@@ -247,6 +197,12 @@ pub(crate) enum AtomicWriteError {
     /// The rename and the final bits succeeded, but fsyncing them failed: the
     /// destination holds the new content and bits, their durability is unknown.
     NotDurable(io::Error),
+    /// The rename succeeded, but the anchored re-check could not confirm that
+    /// the destination still is the file this write renamed into place (it was
+    /// swapped, hidden behind a symlink, or its parent left the project). The
+    /// destination state is unknown, so the caller must journal the change and
+    /// let the batch rollback restore the previous state.
+    NotStable(io::Error),
 }
 
 impl std::fmt::Display for AtomicWriteError {
@@ -260,6 +216,10 @@ impl std::fmt::Display for AtomicWriteError {
                 formatter,
                 "{source} (the destination was already replaced and may not be durable)"
             ),
+            Self::NotStable(source) => write!(
+                formatter,
+                "{source} (the destination was already replaced but is not the published file)"
+            ),
         }
     }
 }
@@ -267,7 +227,10 @@ impl std::fmt::Display for AtomicWriteError {
 impl std::error::Error for AtomicWriteError {}
 
 impl AtomicWriteError {
-    /// Returns whether the destination already holds the new content.
+    /// Returns whether the destination may already hold the new content.
+    ///
+    /// Only [`AtomicWriteError::NotPublished`] guarantees that the rename has
+    /// not happened.
     pub(crate) fn is_published(&self) -> bool {
         !matches!(self, Self::NotPublished(_))
     }
@@ -277,154 +240,10 @@ impl AtomicWriteError {
         match self {
             Self::NotPublished(source)
             | Self::ModeNotApplied(source)
-            | Self::NotDurable(source) => source,
+            | Self::NotDurable(source)
+            | Self::NotStable(source) => source,
         }
     }
-}
-
-/// Writes `bytes` to `path` atomically.
-///
-/// The sequence is fixed and must not be reordered:
-///
-/// 1. The temporary file is created `0o600` in the destination directory, the
-///    bytes are written and the file is fsynced. The temporary file carries
-///    exactly `0o600` for its whole lifetime: nothing ever widens it, so a
-///    crash in any later window cannot leave a readable temporary file behind
-///    (the crash path cannot run the in-process cleanup guard).
-/// 2. The staged file is read back and compared with `expected` (or, when that
-///    is `None`, with the hash of `bytes`). A mismatch aborts here, while the
-///    destination is still untouched: strictly stronger than verifying after
-///    the rename.
-/// 3. The temporary file is renamed over `path`. From this point the
-///    destination is the real file and the cleanup guard must never remove it.
-/// 4. `final_mode` is applied to the destination and fsynced through the handle
-///    opened in step 1, so the bits are durable even when the final mode denies
-///    every later open (for example a recorded `0o000`). The directory is
-///    fsynced last.
-///
-/// `final_mode` of `None` keeps the `0o600` bits the temporary file was created
-/// with; it never widens them.
-///
-/// On [`AtomicWriteError::NotPublished`] the destination keeps its own content
-/// and bits and the temporary file is removed. A post-rename failure is
-/// reported as an error instead of being swallowed, so the caller can roll the
-/// batch back.
-pub(crate) fn atomic_write(
-    path: &Path,
-    bytes: &[u8],
-    expected: Option<&ContentHash>,
-    final_mode: Option<u32>,
-) -> Result<(), AtomicWriteError> {
-    let parent = path.parent().ok_or_else(|| {
-        AtomicWriteError::NotPublished(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("path has no parent directory: {}", path.display()),
-        ))
-    })?;
-
-    let temp_path = parent.join(format!(
-        ".agentundo-tmp-{}-{}",
-        std::process::id(),
-        TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
-    ));
-    let mut guard = TempFileGuard::new(&temp_path);
-
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options
-        .open(&temp_path)
-        .map_err(AtomicWriteError::NotPublished)?;
-    file.write_all(bytes)
-        .map_err(AtomicWriteError::NotPublished)?;
-    file.flush().map_err(AtomicWriteError::NotPublished)?;
-    file.sync_all().map_err(AtomicWriteError::NotPublished)?;
-
-    // Verify the staged bytes while the temporary file is still `0o600` and
-    // therefore readable: the destination is not touched on a mismatch.
-    let staged = fs::read(&temp_path).map_err(AtomicWriteError::NotPublished)?;
-    let expected_hash = match expected {
-        Some(hash) => hash.clone(),
-        None => ContentHash::from_bytes(bytes),
-    };
-    if ContentHash::from_bytes(&staged) != expected_hash {
-        return Err(AtomicWriteError::NotPublished(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "staged content for {} does not match the expected hash",
-                path.display()
-            ),
-        )));
-    }
-
-    // A Windows host cannot rename a file that is still open without delete
-    // sharing, and permission bits are a no-op there anyway.
-    #[cfg(not(unix))]
-    drop(file);
-
-    #[cfg(test)]
-    if !before_rename_hook(&temp_path) {
-        return Err(AtomicWriteError::NotPublished(io::Error::other(
-            "the rename was aborted by the test hook",
-        )));
-    }
-
-    fs::rename(&temp_path, path).map_err(AtomicWriteError::NotPublished)?;
-    // The rename has happened: `path` is the real file now, so the guard must
-    // never delete it, whatever happens next.
-    guard.persist();
-
-    #[cfg(unix)]
-    if let Some(mode) = final_mode {
-        apply_mode(path, mode).map_err(AtomicWriteError::ModeNotApplied)?;
-        // The handle was opened before the chmod and still refers to the same
-        // inode, so the new bits can be flushed without reopening a file that
-        // may no longer grant any access.
-        file.sync_all().map_err(AtomicWriteError::NotDurable)?;
-    }
-    #[cfg(not(unix))]
-    let _ = final_mode;
-
-    sync_directory(parent);
-    Ok(())
-}
-
-/// Removes `path` and fsyncs its directory.
-pub(crate) fn remove_file(path: &Path) -> io::Result<()> {
-    fs::remove_file(path)?;
-    if let Some(parent) = path.parent() {
-        sync_directory(parent);
-    }
-    Ok(())
-}
-
-/// Verifies that `path` currently holds exactly `expected` content.
-pub(crate) fn verify_content_hash(path: &Path, expected: &ContentHash) -> io::Result<bool> {
-    let bytes = fs::read(path)?;
-    Ok(ContentHash::from_bytes(&bytes) == *expected)
-}
-
-/// Returns the permission bits of `path` masked to `0o7777`.
-///
-/// The path is inspected with `symlink_metadata`, so a link is never followed.
-/// A non-Unix host reports `None`.
-pub(crate) fn current_mode(path: &Path) -> io::Result<Option<u32>> {
-    let metadata = fs::symlink_metadata(path)?;
-    Ok(permissions_mode(&metadata))
-}
-
-/// Best-effort directory fsync so a completed rename survives a crash.
-pub(crate) fn sync_directory(path: &Path) {
-    #[cfg(unix)]
-    if let Ok(directory) = File::open(path) {
-        let _ = directory.sync_all();
-    }
-    #[cfg(not(unix))]
-    let _ = path;
 }
 
 #[cfg(test)]
@@ -432,80 +251,39 @@ type BeforeRenameHook = Box<dyn Fn(&Path) -> bool>;
 
 #[cfg(test)]
 thread_local! {
-    /// Test-only hook called with the staged path immediately before the
-    /// rename. Returning `false` aborts the rename, so a test can observe the
-    /// temporary file's bits without publishing anything.
+    /// Test-only hook called with the staged file's display path immediately
+    /// before the pre-publish validation and the rename. Returning `false`
+    /// aborts the operation, so a test can observe the temporary file's bits or
+    /// swap the destination without publishing anything.
+    ///
+    /// The path is only a display/observation aid: it is never used to perform
+    /// the operation itself, which stays anchored to the directory handle.
     static BEFORE_RENAME_HOOK: RefCell<Option<BeforeRenameHook>> = RefCell::new(None);
 }
 
-/// Runs the installed pre-rename hook, defaulting to "proceed".
+/// Runs the installed pre-publish hook, defaulting to "proceed".
 #[cfg(test)]
-fn before_rename_hook(path: &Path) -> bool {
+pub(crate) fn before_rename_hook(path: &Path) -> bool {
     BEFORE_RENAME_HOOK.with(|slot| match slot.borrow().as_ref() {
         Some(hook) => hook(path),
         None => true,
     })
 }
 
-/// Installs or clears the pre-rename hook of the current thread.
+/// Installs or clears the pre-publish hook of the current thread.
 #[cfg(test)]
 pub(crate) fn set_before_rename_hook(hook: Option<BeforeRenameHook>) {
     BEFORE_RENAME_HOOK.with(|slot| *slot.borrow_mut() = hook);
 }
 
-#[cfg(unix)]
-fn permissions_mode(metadata: &fs::Metadata) -> Option<u32> {
-    use std::os::unix::fs::PermissionsExt;
-    Some(metadata.permissions().mode() & 0o7777)
-}
-
-#[cfg(not(unix))]
-fn permissions_mode(_metadata: &fs::Metadata) -> Option<u32> {
-    None
-}
-
-/// Applies `mode` (masked to `0o777`) to a path; a no-op on non-Unix hosts.
-#[cfg(unix)]
-fn apply_mode(path: &Path, mode: u32) -> io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(path, fs::Permissions::from_mode(mode & 0o777))
-}
-
-#[cfg(not(unix))]
-fn apply_mode(_path: &Path, _mode: u32) -> io::Result<()> {
-    Ok(())
-}
-
-/// Removes the temporary file unless the write was published successfully.
-struct TempFileGuard<'a> {
-    path: &'a Path,
-    persisted: bool,
-}
-
-impl<'a> TempFileGuard<'a> {
-    fn new(path: &'a Path) -> Self {
-        Self {
-            path,
-            persisted: false,
-        }
-    }
-
-    fn persist(&mut self) {
-        self.persisted = true;
-    }
-}
-
-impl Drop for TempFileGuard<'_> {
-    fn drop(&mut self) {
-        if !self.persisted {
-            let _ = fs::remove_file(self.path);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::anchor::{AnchoredRoot, DestinationState};
+
+    fn root(path: &Path) -> AnchoredRoot {
+        AnchoredRoot::open(path, true).expect("opens the anchored root")
+    }
 
     #[test]
     fn resolve_restore_mode_prefers_recorded_bits() {
@@ -542,25 +320,43 @@ mod tests {
     #[test]
     fn atomic_write_applies_the_resolved_mode() {
         let temp = tempfile::tempdir().expect("temp dir");
+        let anchor = root(temp.path());
         let path = temp.path().join("restored.txt");
         fs::write(&path, b"old").expect("writes the old content");
 
-        atomic_write(&path, b"new", None, Some(0o640)).expect("writes atomically");
+        anchor
+            .atomic_write(
+                Path::new("restored.txt"),
+                b"new",
+                None,
+                DestinationState::Unchecked,
+                Some(0o640),
+            )
+            .expect("writes atomically");
 
         assert_eq!(fs::read(&path).expect("reads"), b"new".to_vec());
-        assert_eq!(current_mode(&path).expect("mode"), Some(0o640));
+        assert_eq!(mode_of(&anchor, "restored.txt"), Some(0o640));
     }
 
     #[cfg(unix)]
     #[test]
     fn atomic_write_without_a_resolved_mode_keeps_the_private_temp_bits() {
         let temp = tempfile::tempdir().expect("temp dir");
+        let anchor = root(temp.path());
         let path = temp.path().join("restored.txt");
         fs::write(&path, b"old").expect("writes the old content");
 
-        atomic_write(&path, b"new", None, None).expect("writes atomically");
+        anchor
+            .atomic_write(
+                Path::new("restored.txt"),
+                b"new",
+                None,
+                DestinationState::Unchecked,
+                None,
+            )
+            .expect("writes atomically");
 
-        assert_eq!(current_mode(&path).expect("mode"), Some(0o600));
+        assert_eq!(mode_of(&anchor, "restored.txt"), Some(0o600));
     }
 
     #[cfg(unix)]
@@ -569,14 +365,23 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let temp = tempfile::tempdir().expect("temp dir");
+        let anchor = root(temp.path());
         let path = temp.path().join("restored.txt");
         fs::write(&path, b"old").expect("writes the old content");
 
         // A recorded `0o000` mode must not turn a correct write into a failure:
         // the durability fsync uses the handle opened before the chmod.
         let expected = ContentHash::from_bytes(b"new");
-        atomic_write(&path, b"new", Some(&expected), Some(0o000)).expect("writes atomically");
-        assert_eq!(current_mode(&path).expect("mode"), Some(0o000));
+        anchor
+            .atomic_write(
+                Path::new("restored.txt"),
+                b"new",
+                Some(&expected),
+                DestinationState::Unchecked,
+                Some(0o000),
+            )
+            .expect("writes atomically");
+        assert_eq!(mode_of(&anchor, "restored.txt"), Some(0o000));
 
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("restores access");
         assert_eq!(fs::read(&path).expect("reads"), b"new".to_vec());
@@ -586,15 +391,23 @@ mod tests {
     #[test]
     fn atomic_write_refuses_to_publish_content_that_does_not_match() {
         let temp = tempfile::tempdir().expect("temp dir");
+        let anchor = root(temp.path());
         let path = temp.path().join("restored.txt");
         fs::write(&path, b"old").expect("writes the old content");
 
         let wrong = ContentHash::from_bytes(b"something else");
-        let error = atomic_write(&path, b"new", Some(&wrong), Some(0o644))
+        let error = anchor
+            .atomic_write(
+                Path::new("restored.txt"),
+                b"new",
+                Some(&wrong),
+                DestinationState::Unchecked,
+                Some(0o644),
+            )
             .expect_err("the staged content must be verified");
 
         assert!(!error.is_published(), "the rename must not have happened");
-        assert_eq!(current_mode(&path).expect("mode"), Some(0o644));
+        assert_eq!(mode_of(&anchor, "restored.txt"), Some(0o644));
         assert_eq!(fs::read(&path).expect("reads"), b"old".to_vec());
         assert!(temp_files(temp.path()).is_empty());
     }
@@ -605,6 +418,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let temp = tempfile::tempdir().expect("temp dir");
+        let anchor = root(temp.path());
         let path = temp.path().join("restored.txt");
         fs::write(&path, b"old").expect("writes the old content");
         fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).expect("sets the old mode");
@@ -616,12 +430,21 @@ mod tests {
         let observed = std::rc::Rc::new(RefCell::new(Vec::new()));
         let recorder = std::rc::Rc::clone(&observed);
         set_before_rename_hook(Some(Box::new(move |staged: &Path| {
-            recorder
-                .borrow_mut()
-                .push(current_mode(staged).expect("mode").expect("unix"));
+            let bits = fs::symlink_metadata(staged)
+                .expect("staged metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            recorder.borrow_mut().push(bits);
             false
         })));
-        let error = atomic_write(&path, b"new", None, Some(0o777));
+        let error = anchor.atomic_write(
+            Path::new("restored.txt"),
+            b"new",
+            None,
+            DestinationState::Unchecked,
+            Some(0o777),
+        );
         set_before_rename_hook(None);
 
         assert!(!error
@@ -630,15 +453,14 @@ mod tests {
         let observed = observed.borrow();
         assert_eq!(observed.len(), 1, "the hook must run exactly once");
         assert_eq!(
-            observed[0] & 0o777,
-            0o600,
+            observed[0], 0o600,
             "the staged file carried {:#o} before the rename",
             observed[0]
         );
 
         // Nothing was published and no temporary file was left behind.
         assert_eq!(fs::read(&path).expect("reads"), b"old".to_vec());
-        assert_eq!(current_mode(&path).expect("mode"), Some(0o640));
+        assert_eq!(mode_of(&anchor, "restored.txt"), Some(0o640));
         assert!(temp_files(temp.path()).is_empty());
     }
 
@@ -648,6 +470,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let temp = tempfile::tempdir().expect("temp dir");
+        let anchor = root(temp.path());
         // Renaming a file over a directory always fails, after the temporary
         // file has been created: the guard must clean it up.
         let destination = temp.path().join("destination");
@@ -655,13 +478,26 @@ mod tests {
         fs::set_permissions(&destination, fs::Permissions::from_mode(0o750))
             .expect("sets the directory mode");
 
-        let error = atomic_write(&destination, b"bytes", None, Some(0o600))
+        let error = anchor
+            .atomic_write(
+                Path::new("destination"),
+                b"bytes",
+                None,
+                DestinationState::Unchecked,
+                Some(0o600),
+            )
             .expect_err("the rename must fail");
         assert!(!error.is_published());
         assert!(destination.is_dir());
 
         assert!(temp_files(temp.path()).is_empty());
-        assert_eq!(current_mode(&destination).expect("mode"), Some(0o750));
+        assert_eq!(metadata_mode(&destination), 0o750);
+    }
+
+    /// Reads the permission bits through the anchored layer.
+    #[cfg(unix)]
+    fn mode_of(anchor: &AnchoredRoot, relative: &str) -> Option<u32> {
+        anchor.mode_of(Path::new(relative)).expect("mode")
     }
 
     /// Names of the leftover temporary files in `directory`.
@@ -673,5 +509,15 @@ mod tests {
             .map(|entry| entry.file_name().to_string_lossy().into_owned())
             .filter(|name| name.starts_with(".agentundo-tmp-"))
             .collect()
+    }
+
+    #[cfg(unix)]
+    fn metadata_mode(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        fs::symlink_metadata(path)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777
     }
 }

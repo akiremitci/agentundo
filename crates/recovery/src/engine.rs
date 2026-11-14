@@ -35,6 +35,7 @@ use agentundo_storage::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::anchor::{AnchoredRoot, DestinationState, RemoveError};
 use crate::apply_result::{ApplyOptions, ApplyOutcome, ApplyResult, FileApplyResult};
 use crate::errors::{RecoveryError, RecoveryResult};
 use crate::fs_ops::{self, CurrentContent, InspectError};
@@ -161,14 +162,20 @@ struct PlannedFile {
 /// Each variant records the content **and the permission bits** the change left
 /// on disk, so a rollback can verify that nothing else touched the file before it
 /// overwrites it again and can put the real pre-operation bits back.
+///
+/// The path is stored project-relative: a rollback re-enters the anchored layer
+/// instead of writing an absolute path that could resolve somewhere else. The
+/// absolute form is only kept as a rendered message (`path`).
 enum AppliedChange {
     Wrote {
-        path: PathBuf,
+        path: String,
+        relative: PathBuf,
         previous: Option<(Vec<u8>, Option<u32>)>,
         written: ContentHash,
     },
     Removed {
-        path: PathBuf,
+        path: String,
+        relative: PathBuf,
         previous: Vec<u8>,
         mode: Option<u32>,
     },
@@ -303,7 +310,9 @@ impl RecoveryEngine {
             return Ok(Vec::new());
         }
 
-        let root = fs_ops::canonical_project_root(project_root).map_err(inspect_error)?;
+        let anchor =
+            AnchoredRoot::open(project_root, self.config.detect_symlinks).map_err(inspect_error)?;
+        let root = anchor.canonical_root().to_path_buf();
 
         // Crash recovery rewrites journal rows of in-flight operations. Running
         // it while a live apply holds the project lock would mark that
@@ -330,7 +339,7 @@ impl RecoveryEngine {
             let mut any_conflict = false;
 
             for action in &operation.file_actions {
-                let classification = self.classify_journal_action(&root, action);
+                let classification = self.classify_journal_action(&anchor, action);
                 match classification {
                     RecoveryFileActionStatus::Applied => {
                         any_applied = true;
@@ -448,7 +457,8 @@ impl RecoveryEngine {
         project_root: &Path,
         is_redo: bool,
     ) -> RecoveryResult<UndoPlan> {
-        let root = fs_ops::canonical_project_root(project_root).map_err(inspect_error)?;
+        let anchor =
+            AnchoredRoot::open(project_root, self.config.detect_symlinks).map_err(inspect_error)?;
         let project_id = self.project_id_for(project_root)?;
         // A file scope is stored in normalized portable form so `./src/a.rs`
         // and `src/a.rs` produce the same plan, scope and fingerprint.
@@ -480,12 +490,7 @@ impl RecoveryEngine {
 
         for (portable, spec) in specs {
             let relative = PathBuf::from(&portable);
-            let inspected = fs_ops::inspect_current(
-                &root,
-                &relative,
-                self.config.detect_symlinks,
-                self.config.max_file_size,
-            );
+            let inspected = anchor.inspect(&relative, self.config.max_file_size);
 
             let (current_bytes, current_hash) = match inspected {
                 Ok(CurrentContent::Absent) => (None, None),
@@ -780,7 +785,9 @@ impl RecoveryEngine {
         project_root: &Path,
         options: ApplyOptions,
     ) -> RecoveryResult<ApplyOutcome> {
-        let root = fs_ops::canonical_project_root(project_root).map_err(inspect_error)?;
+        let anchor =
+            AnchoredRoot::open(project_root, self.config.detect_symlinks).map_err(inspect_error)?;
+        let root = anchor.canonical_root().to_path_buf();
         let project_id = self.project_id_for(project_root)?;
         if id_u64(project_id.get()) != plan.project_id {
             return Err(RecoveryError::Failed {
@@ -829,12 +836,7 @@ impl RecoveryEngine {
             let expected_current = parse_hash(file_action.current_hash.as_deref(), path)?;
             let target = parse_hash(file_action.target_hash.as_deref(), path)?;
 
-            let inspected = fs_ops::inspect_current(
-                &root,
-                &relative,
-                self.config.detect_symlinks,
-                self.config.max_file_size,
-            );
+            let inspected = anchor.inspect(&relative, self.config.max_file_size);
             let current = match inspected {
                 Ok(current) => current,
                 Err(error) => {
@@ -1141,7 +1143,7 @@ impl RecoveryEngine {
                 continue;
             }
 
-            match self.apply_file(&root, file, &mut applied) {
+            match self.apply_file(&anchor, file, &mut applied) {
                 Ok(result) => {
                     let status = match result {
                         FileApplyResult::Applied => RecoveryFileActionStatus::Applied,
@@ -1187,7 +1189,7 @@ impl RecoveryEngine {
         }
 
         if let Some(message) = failure {
-            let report = rollback(&applied);
+            let report = rollback(&anchor, &applied);
             let rolled_back = report.is_clean();
             let mut outcome_message = if rolled_back {
                 format!("apply failed and was rolled back: {message}")
@@ -1290,19 +1292,15 @@ impl RecoveryEngine {
 
     fn apply_file(
         &self,
-        root: &Path,
+        anchor: &AnchoredRoot,
         file: &PlannedFile,
         applied: &mut Vec<AppliedChange>,
     ) -> RecoveryResult<FileApplyResult> {
-        let inspected = fs_ops::inspect_current(
-            root,
-            &file.relative,
-            self.config.detect_symlinks,
-            self.config.max_file_size,
-        )
-        .map_err(|error| RecoveryError::Conflict {
-            message: error.message,
-        })?;
+        let inspected = anchor
+            .inspect(&file.relative, self.config.max_file_size)
+            .map_err(|error| RecoveryError::Conflict {
+                message: error.message,
+            })?;
 
         let expected = if file.has_conflict {
             file.journal_expected.clone()
@@ -1318,8 +1316,6 @@ impl RecoveryEngine {
             });
         }
 
-        let absolute = root.join(&file.relative);
-
         match file.action {
             FileActionType::Delete => {
                 let Some(bytes) = inspected.bytes() else {
@@ -1327,14 +1323,36 @@ impl RecoveryEngine {
                 };
                 let previous = bytes.to_vec();
                 let mode = inspected.mode();
+                let Some(current) = inspected.hash() else {
+                    return Ok(FileApplyResult::Skipped);
+                };
                 // Only the file is removed: the parent directory keeps its bits.
-                fs_ops::remove_file(&absolute)?;
-                applied.push(AppliedChange::Removed {
-                    path: absolute,
-                    previous,
-                    mode,
-                });
-                Ok(FileApplyResult::Applied)
+                // The anchored delete re-validates the parent and the content
+                // before it unlinks, so a swapped path is never deleted.
+                let removed = anchor.remove(&file.relative, &current);
+                let record = |applied: &mut Vec<AppliedChange>| {
+                    applied.push(AppliedChange::Removed {
+                        path: file.path.clone(),
+                        relative: file.relative.clone(),
+                        previous: previous.clone(),
+                        mode,
+                    });
+                };
+                match removed {
+                    Ok(()) => {
+                        record(applied);
+                        Ok(FileApplyResult::Applied)
+                    }
+                    Err(RemoveError::NotRemoved(error)) => Err(RecoveryError::Io(error)),
+                    Err(error @ RemoveError::RemovedButUnverified(_)) => {
+                        // The file is gone: record it first so the batch
+                        // rollback re-creates it, then report the failure.
+                        record(applied);
+                        Err(RecoveryError::Failed {
+                            message: format!("{} could not be removed safely: {error}", file.path),
+                        })
+                    }
+                }
             }
             FileActionType::Restore | FileActionType::RestoreAnyway => {
                 let target_bytes =
@@ -1367,19 +1385,35 @@ impl RecoveryEngine {
                     None
                 };
 
+                // The destination must still hold exactly the state this file
+                // was inspected in: the anchored write re-checks it against the
+                // compare-and-swap expectation immediately before publishing.
+                let destination = match expected.as_ref() {
+                    Some(hash) => DestinationState::Hash(hash),
+                    None => DestinationState::Absent,
+                };
+
                 // The staged content is verified before the rename, so a
                 // mismatch never touches the destination.
-                match fs_ops::atomic_write(&absolute, target_bytes, Some(target_hash), final_mode) {
+                match anchor.atomic_write(
+                    &file.relative,
+                    target_bytes,
+                    Some(target_hash),
+                    destination,
+                    final_mode,
+                ) {
                     Ok(()) => {}
                     Err(error) if !error.is_published() => {
                         return Err(RecoveryError::Io(error.into_io()));
                     }
                     Err(error) => {
-                        // The destination already holds the new content: record
-                        // it first so the batch rollback restores the previous
-                        // content and bits, then report the failure.
+                        // The destination is already replaced (or its final
+                        // state is unknown): record it first so the batch
+                        // rollback restores the previous content and bits, then
+                        // report the failure.
                         applied.push(AppliedChange::Wrote {
-                            path: absolute.clone(),
+                            path: file.path.clone(),
+                            relative: file.relative.clone(),
                             previous,
                             written: ContentHash::from_bytes(target_bytes),
                         });
@@ -1390,7 +1424,8 @@ impl RecoveryEngine {
                 // Record the change before verification so a failed verification
                 // still restores the previous content and bits during rollback.
                 applied.push(AppliedChange::Wrote {
-                    path: absolute.clone(),
+                    path: file.path.clone(),
+                    relative: file.relative.clone(),
                     previous,
                     written: ContentHash::from_bytes(target_bytes),
                 });
@@ -1401,7 +1436,7 @@ impl RecoveryEngine {
                 // unreadable (a recorded `0o000`/`0o200` target mode is legal
                 // and must stay a success). Every other error still fails the
                 // operation.
-                match fs_ops::verify_content_hash(&absolute, target_hash) {
+                match anchor.verify_hash(&file.relative, target_hash) {
                     Ok(true) => {}
                     Ok(false) => {
                         return Err(RecoveryError::Failed {
@@ -1417,7 +1452,7 @@ impl RecoveryEngine {
 
                 if let Some(expected_mode) = final_mode {
                     // A non-Unix host reports `None` and cannot be verified.
-                    if let Some(actual_mode) = fs_ops::current_mode(&absolute)? {
+                    if let Some(actual_mode) = anchor.mode_of(&file.relative)? {
                         let actual = actual_mode & 0o777;
                         if actual != expected_mode {
                             return Err(RecoveryError::PermissionError {
@@ -1463,19 +1498,16 @@ impl RecoveryEngine {
 
     fn classify_journal_action(
         &self,
-        root: &Path,
+        anchor: &AnchoredRoot,
         action: &agentundo_storage::RecoveryFileActionRecord,
     ) -> RecoveryFileActionStatus {
         let relative = match normalize_relative(Path::new(&action.path)) {
             Ok(relative) => relative,
             Err(_) => return RecoveryFileActionStatus::Conflict,
         };
-        let current = match fs_ops::inspect_current(
-            root,
-            &relative,
-            self.config.detect_symlinks,
-            self.config.max_file_size,
-        ) {
+        // The read is anchored: a symlink or parent swap yields a rejected walk
+        // (and therefore `Conflict`), never a read of attacker-chosen content.
+        let current = match anchor.inspect(&relative, self.config.max_file_size) {
             Ok(current) => current,
             Err(_) => return RecoveryFileActionStatus::Conflict,
         };
@@ -1695,59 +1727,81 @@ fn parse_hash(value: Option<&str>, path: &str) -> RecoveryResult<Option<ContentH
 /// `0o600` bits of the staged file in place, a rollback is not a forward
 /// operation. Its only job is to put back the exact state that existed before
 /// the batch started, bits included.
-fn rollback(applied: &[AppliedChange]) -> RollbackReport {
+///
+/// Every read, write and delete goes through the same [`AnchoredRoot`] as the
+/// forward apply, with the same pre-publish validation. A path whose parent
+/// moved out of the project, was replaced by a symlink, or whose content no
+/// longer matches what this batch wrote is reported and left untouched: a
+/// rollback never overwrites blindly and never writes outside the project root.
+fn rollback(anchor: &AnchoredRoot, applied: &[AppliedChange]) -> RollbackReport {
     let mut report = RollbackReport::default();
 
     for change in applied.iter().rev() {
         match change {
             AppliedChange::Wrote {
                 path,
+                relative,
                 previous: Some((bytes, mode)),
                 written,
-            } => match current_hash(path) {
+            } => match anchor.content_hash(relative) {
                 Ok(Some(current)) if current == *written => {
-                    restore_file(path, bytes, rollback_mode(*mode), &mut report);
+                    restore_file(
+                        anchor,
+                        path,
+                        relative,
+                        bytes,
+                        rollback_mode(*mode),
+                        &mut report,
+                    );
                 }
-                Ok(_) => report.skipped.push(format!(
-                    "{} changed again during the batch and was left untouched",
-                    path.display()
+                Ok(None) => report
+                    .skipped
+                    .push(format!("{path} is absent and was left untouched")),
+                Ok(Some(_)) => report.skipped.push(format!(
+                    "{path} changed again during the batch and was left untouched"
                 )),
                 Err(error) => report_unverifiable(path, &error, &mut report),
             },
             AppliedChange::Wrote {
                 path,
+                relative,
                 previous: None,
                 written,
-            } => match current_hash(path) {
+            } => match anchor.content_hash(relative) {
                 Ok(None) => {}
                 Ok(Some(current)) if current == *written => {
-                    if let Err(error) = fs_ops::remove_file(path) {
+                    if let Err(error) = anchor.remove(relative, written) {
+                        let error = error.into_io();
                         if error.kind() != std::io::ErrorKind::NotFound {
-                            report
-                                .errors
-                                .push(format!("cannot remove {}: {error}", path.display()));
+                            report.errors.push(format!("cannot remove {path}: {error}"));
                         }
                     }
                 }
                 Ok(Some(_)) => report.skipped.push(format!(
-                    "{} changed again during the batch and was left untouched",
-                    path.display()
+                    "{path} changed again during the batch and was left untouched"
                 )),
                 Err(error) => report_unverifiable(path, &error, &mut report),
             },
             AppliedChange::Removed {
                 path,
+                relative,
                 previous,
                 mode,
-            } => match exists(path) {
-                Ok(false) => restore_file(path, previous, rollback_mode(*mode), &mut report),
+            } => match anchor.entry_exists(relative) {
+                Ok(false) => restore_file(
+                    anchor,
+                    path,
+                    relative,
+                    previous,
+                    rollback_mode(*mode),
+                    &mut report,
+                ),
                 Ok(true) => report.skipped.push(format!(
-                    "{} was recreated during the batch and was left untouched",
-                    path.display()
+                    "{path} was recreated during the batch and was left untouched"
                 )),
                 Err(error) => report
                     .errors
-                    .push(format!("cannot inspect {}: {error}", path.display())),
+                    .push(format!("cannot inspect {path}: {error}")),
             },
         }
     }
@@ -1757,34 +1811,52 @@ fn rollback(applied: &[AppliedChange]) -> RollbackReport {
 
 /// Rewrites `bytes` with `mode` and re-verifies the result.
 ///
-/// The content is verified before the rename inside `fs_ops::atomic_write`;
-/// the read-back afterwards is a redundant confirmation that is skipped, with an
-/// explicit note, when the restored bits deny reading (a previous `0o000` mode
-/// is legitimate) instead of turning a correct rollback into a failure.
-fn restore_file(path: &Path, bytes: &[u8], mode: Option<u32>, report: &mut RollbackReport) {
+/// The content is verified through the staged descriptor before the rename
+/// inside the anchored write, and the destination state is re-validated against
+/// the content this batch left there. The read-back afterwards is a redundant
+/// confirmation that is skipped, with an explicit note, when the restored bits
+/// deny reading (a previous `0o000` mode is legitimate) instead of turning a
+/// correct rollback into a failure.
+fn restore_file(
+    anchor: &AnchoredRoot,
+    path: &str,
+    relative: &Path,
+    bytes: &[u8],
+    mode: Option<u32>,
+    report: &mut RollbackReport,
+) {
     let expected = ContentHash::from_bytes(bytes);
-    if let Err(error) = fs_ops::atomic_write(path, bytes, Some(&expected), mode) {
+    // The rollback replaces the state this batch wrote, so the destination must
+    // still hold exactly that state when the write publishes.
+    let current = anchor.content_hash(relative);
+    let destination = match &current {
+        Ok(Some(previous)) => DestinationState::Hash(previous),
+        Ok(None) => DestinationState::Absent,
+        Err(error) => {
+            // The destination cannot be read back: refuse instead of guessing.
+            report_unverifiable(path, error, report);
+            return;
+        }
+    };
+    if let Err(error) = anchor.atomic_write(relative, bytes, Some(&expected), destination, mode) {
         report
             .errors
-            .push(format!("cannot restore {}: {error}", path.display()));
+            .push(format!("cannot restore {path}: {error}"));
         return;
     }
 
-    match fs_ops::verify_content_hash(path, &expected) {
+    match anchor.verify_hash(relative, &expected) {
         Ok(true) => {}
-        Ok(false) => report.errors.push(format!(
-            "restored content of {} failed verification",
-            path.display()
-        )),
+        Ok(false) => report
+            .errors
+            .push(format!("restored content of {path} failed verification")),
         Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
-            report.skipped.push(format!(
-                "cannot verify {}: permission denied",
-                path.display()
-            ));
+            report
+                .skipped
+                .push(format!("cannot verify {path}: permission denied"));
         }
         Err(error) => report.errors.push(format!(
-            "cannot verify the restored content of {}: {error}",
-            path.display()
+            "cannot verify the restored content of {path}: {error}"
         )),
     }
 }
@@ -1792,29 +1864,36 @@ fn restore_file(path: &Path, bytes: &[u8], mode: Option<u32>, report: &mut Rollb
 /// Reports a file whose content cannot be hashed during the rollback.
 ///
 /// Such a file is never overwritten: its content could not be proven to be what
-/// this batch wrote, so a refusal is reported instead of a guessed write.
-fn report_unverifiable(path: &Path, error: &std::io::Error, report: &mut RollbackReport) {
+/// this batch wrote, so a refusal is reported instead of a guessed write. This
+/// covers a parent directory that left the project or was replaced by a symlink
+/// as much as an unreadable file.
+fn report_unverifiable(path: &str, error: &std::io::Error, report: &mut RollbackReport) {
     if error.kind() == std::io::ErrorKind::PermissionDenied {
         report.skipped.push(format!(
-            "cannot verify {}: permission denied; it was left untouched",
-            path.display()
+            "cannot verify {path}: permission denied; it was left untouched"
         ));
     } else {
         report
             .errors
-            .push(format!("cannot inspect {}: {error}", path.display()));
+            .push(format!("cannot inspect {path}: {error}"));
     }
 }
 
 /// Maps a post-rename write failure to a recovery error.
 ///
 /// The caller has already journaled the applied change, so the batch rollback
-/// restores the previous content and bits in both cases.
+/// restores the previous content and bits in every case.
 fn post_publish_error(path: &str, error: fs_ops::AtomicWriteError) -> RecoveryError {
     match error {
         fs_ops::AtomicWriteError::ModeNotApplied(source) => RecoveryError::PermissionError {
             message: format!(
                 "{path} was written but its permission bits could not be applied: {source}"
+            ),
+        },
+        fs_ops::AtomicWriteError::NotStable(source) => RecoveryError::Failed {
+            message: format!(
+                "{path} was published but the destination is no longer the file that was \
+                 written: {source}"
             ),
         },
         _ => RecoveryError::Failed {
@@ -1830,24 +1909,6 @@ fn post_publish_error(path: &str, error: fs_ops::AtomicWriteError) -> RecoveryEr
 /// reports no bits, which keeps the private default of the atomic write.
 fn rollback_mode(mode: Option<u32>) -> Option<u32> {
     mode.map(|mode| mode & 0o777)
-}
-
-/// Returns the content hash currently stored at `path`, or `None` when absent.
-fn current_hash(path: &Path) -> std::io::Result<Option<ContentHash>> {
-    match std::fs::read(path) {
-        Ok(bytes) => Ok(Some(ContentHash::from_bytes(&bytes))),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
-    }
-}
-
-/// Returns whether `path` exists, without following a final symlink.
-fn exists(path: &Path) -> std::io::Result<bool> {
-    match std::fs::symlink_metadata(path) {
-        Ok(_) => Ok(true),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error),
-    }
 }
 
 fn inspect_error(error: InspectError) -> RecoveryError {
@@ -1870,6 +1931,11 @@ fn to_sql_id(value: u64, entity: &str) -> RecoveryResult<i64> {
 mod tests {
     use super::*;
 
+    /// Opens the temporary directory as an anchored root.
+    fn anchored(root: &Path) -> AnchoredRoot {
+        AnchoredRoot::open(root, true).expect("opens the anchored root")
+    }
+
     #[cfg(unix)]
     #[test]
     fn rollback_reports_an_unreadable_file_instead_of_overwriting_it() {
@@ -1882,14 +1948,15 @@ mod tests {
             .expect("removes every access bit");
 
         let applied = vec![AppliedChange::Wrote {
-            path: path.clone(),
+            path: "secret.txt".to_string(),
+            relative: PathBuf::from("secret.txt"),
             previous: Some((b"before".to_vec(), Some(0o600))),
             written: ContentHash::from_bytes(b"after"),
         }];
 
         // The current content cannot be hashed, so it cannot be proven to be
         // what this batch wrote: the file is left untouched and reported.
-        let report = rollback(&applied);
+        let report = rollback(&anchored(temp.path()), &applied);
         assert!(report.errors.is_empty(), "{:?}", report.errors);
         assert_eq!(report.skipped.len(), 1, "{:?}", report.skipped);
         assert!(report.skipped[0].contains("cannot verify"));
@@ -1910,14 +1977,15 @@ mod tests {
         std::fs::write(&path, b"after").expect("writes the batch result");
 
         let applied = vec![AppliedChange::Wrote {
-            path: path.clone(),
+            path: "secret.txt".to_string(),
+            relative: PathBuf::from("secret.txt"),
             previous: Some((b"before".to_vec(), Some(0o000))),
             written: ContentHash::from_bytes(b"after"),
         }];
 
         // The real previous bits are put back even though they deny reading; the
         // redundant read-back is reported as unverifiable, never as corruption.
-        let report = rollback(&applied);
+        let report = rollback(&anchored(temp.path()), &applied);
         assert!(report.errors.is_empty(), "{:?}", report.errors);
         assert!(
             report
@@ -1958,6 +2026,19 @@ mod tests {
             "{durability_error}"
         );
 
+        let unstable_error = post_publish_error(
+            "src/app.txt",
+            fs_ops::AtomicWriteError::NotStable(std::io::Error::from(std::io::ErrorKind::Other)),
+        );
+        assert!(
+            matches!(unstable_error, RecoveryError::Failed { .. }),
+            "{unstable_error}"
+        );
+        assert!(fs_ops::AtomicWriteError::NotStable(std::io::Error::from(
+            std::io::ErrorKind::Other
+        ))
+        .is_published());
+
         let not_published = fs_ops::AtomicWriteError::NotPublished(std::io::Error::from(
             std::io::ErrorKind::PermissionDenied,
         ));
@@ -1971,7 +2052,8 @@ mod tests {
         std::fs::write(&path, b"after").expect("writes the batch result");
 
         let applied = vec![AppliedChange::Wrote {
-            path: path.clone(),
+            path: "changed.txt".to_string(),
+            relative: PathBuf::from("changed.txt"),
             previous: Some((b"before".to_vec(), Some(0o644))),
             written: ContentHash::from_bytes(b"after"),
         }];
@@ -1979,7 +2061,7 @@ mod tests {
         // A third party edits the file after the batch wrote it: the rollback
         // must not overwrite that edit.
         std::fs::write(&path, b"third-party edit").expect("writes the manual edit");
-        let report = rollback(&applied);
+        let report = rollback(&anchored(temp.path()), &applied);
         assert!(report.errors.is_empty(), "{:?}", report.errors);
         assert_eq!(report.skipped.len(), 1);
         assert!(report.skipped[0].contains("changed again"));
@@ -1991,7 +2073,7 @@ mod tests {
 
         // When nothing else touched the file, the previous bytes are restored.
         std::fs::write(&path, b"after").expect("restores the batch result");
-        let report = rollback(&applied);
+        let report = rollback(&anchored(temp.path()), &applied);
         assert!(report.is_clean(), "{:?}", report.errors);
         assert_eq!(std::fs::read(&path).expect("reads"), b"before".to_vec());
     }
