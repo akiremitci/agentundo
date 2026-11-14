@@ -73,7 +73,7 @@ function status(overrides: Partial<RecoveryStatusDto> = {}): RecoveryStatusDto {
     };
 }
 
-function plan(): RecoveryPlanDto {
+function plan(targetMode: number | null = 420): RecoveryPlanDto {
     return {
         direction: 'undo',
         isRedo: false,
@@ -96,6 +96,7 @@ function plan(): RecoveryPlanDto {
                 targetHash: HASH_B,
                 expectedHash: HASH_C,
                 targetExecutable: false,
+                targetMode,
             },
         ],
         conflicts: [
@@ -221,6 +222,37 @@ describe('RecoveryPage', () => {
         expect(await screen.findByText('The reviewed plan is stale')).toBeInTheDocument();
         expect(screen.queryByRole('heading', { name: 'Plan preview' })).not.toBeInTheDocument();
         expect(screen.getByRole('button', { name: 'Preview' })).toBeInTheDocument();
+    });
+
+    it('shows the permission bits the apply step will write before confirming', async () => {
+        renderPage();
+        await previewPlan();
+
+        const mode = screen.getByLabelText('Mode: 0644');
+        expect(mode).toBeInTheDocument();
+        // The recorded 0o644 (420) keeps its octal form and explains itself.
+        expect(mode).toHaveAttribute(
+            'title',
+            expect.stringContaining('Setuid, setgid and sticky bits are not restored'),
+        );
+
+        // The apply button is still disabled: the mode is visible before confirm.
+        expect(screen.getByRole('button', { name: 'Apply plan' })).toBeDisabled();
+    });
+
+    it('marks a legacy plan without recorded bits as such', async () => {
+        ipcMock.recoveryPlan.mockResolvedValue(plan(null));
+
+        renderPage();
+        await previewPlan();
+
+        const legacy = screen.getByLabelText('Mode: legacy');
+        expect(legacy).toBeInTheDocument();
+        expect(legacy).toHaveAttribute(
+            'title',
+            expect.stringContaining('keeps its current bits'),
+        );
+        expect(screen.queryByText('0644')).not.toBeInTheDocument();
     });
 
     it('names the lock holder instead of showing an anonymous lock', async () => {

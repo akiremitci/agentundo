@@ -141,6 +141,12 @@ export const tr: Translations = {
         fileConflict: 'Çakışma',
         fileClean: 'Temiz',
         fileNoPreview: 'Bu dosya için fark önizlemesi yok.',
+        modeLabel: 'İzinler',
+        modeHint:
+            'Geri yüklenen dosyaya yazılacak izin bitleri. Setuid, setgid ve sticky bitleri geri yüklenmez.',
+        modeLegacy: 'eski kayıt',
+        modeLegacyHint:
+            'Bu değişiklik için izin bitleri kaydedilmedi: var olan dosya mevcut izinlerini korur, olmayan dosya ise 0600 özel varsayılanıyla (klasörlerde 0700) oluşturulur.',
         diffTitle: 'Fark önizlemesi',
         actionRestore: 'Geri yükle',
         actionDelete: 'Sil',

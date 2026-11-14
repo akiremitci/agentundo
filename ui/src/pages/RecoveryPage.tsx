@@ -33,6 +33,7 @@ import {
     defaultResolutions,
     errorExcerpt,
     formatLockAge,
+    formatTargetMode,
     formatTimestamp,
     hasAbort,
     hasRestoreAnyway,
@@ -731,6 +732,19 @@ export function RecoveryPage() {
                                             {plan.files.map((file) => {
                                                 const selected =
                                                     selectedFile?.path === file.path;
+                                                // Formatting lives in the model helper;
+                                                // the component only picks the locale text.
+                                                const targetMode = formatTargetMode(
+                                                    file.targetMode,
+                                                );
+                                                const modeLabel =
+                                                    targetMode.kind === 'legacy'
+                                                        ? t('recovery.modeLegacy')
+                                                        : targetMode.text;
+                                                const modeHint =
+                                                    targetMode.kind === 'legacy'
+                                                        ? t('recovery.modeLegacyHint')
+                                                        : t('recovery.modeHint');
                                                 return (
                                                     <li key={file.path}>
                                                         <button
@@ -754,6 +768,15 @@ export function RecoveryPage() {
                                                                 )}`}
                                                             >
                                                                 {t(ACTION_LABEL[file.action])}
+                                                            </span>
+                                                            <span
+                                                                className="recovery-badge recovery-badge--mode"
+                                                                title={modeHint}
+                                                                aria-label={`${t(
+                                                                    'recovery.modeLabel',
+                                                                )}: ${modeLabel}`}
+                                                            >
+                                                                {modeLabel}
                                                             </span>
                                                             {file.isIdempotent && (
                                                                 <span className="recovery-badge recovery-badge--idempotent">

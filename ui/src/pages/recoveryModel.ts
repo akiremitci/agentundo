@@ -227,6 +227,39 @@ export function formatLockAge(ageMs: number | null): string {
 }
 
 /**
+ * Display form of a planned file's target permission bits.
+ *
+ * `octal` carries the already formatted mode, `legacy` marks a record without
+ * recorded bits so the caller supplies the locale-specific wording.
+ */
+export type TargetModeDisplay =
+    | { readonly kind: 'octal'; readonly text: string }
+    | { readonly kind: 'legacy' };
+
+/**
+ * Formats the permission bits the apply step will give a restored file.
+ *
+ * The engine applies `mode & 0o777`, so setuid, setgid and sticky bits never
+ * reach the file: a recorded `0o4755` is displayed as the effective `0755`.
+ * The value is zero-padded to four octal digits without a prefix (`384` becomes
+ * `0644`, `0` becomes `0000`).
+ *
+ * `null` is not a mode: it marks a legacy record whose bits were never stored,
+ * in which case the engine keeps the current bits of an existing file and
+ * falls back to a private default for an absent one. It is returned as a
+ * distinct result instead of being faked into an octal string, and the helper
+ * stays free of locale data. Invalid numbers behave deterministically: the
+ * bitwise mask maps `NaN` to `0000` and negative values to their masked bits.
+ */
+export function formatTargetMode(mode: number | null): TargetModeDisplay {
+    if (mode === null) {
+        return { kind: 'legacy' };
+    }
+    const effective = mode & 0o777;
+    return { kind: 'octal', text: effective.toString(8).padStart(4, '0') };
+}
+
+/**
  * Lock fields the staleness hint depends on.
  */
 export type LockStatusView = Pick<

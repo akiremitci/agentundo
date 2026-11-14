@@ -105,6 +105,14 @@ export interface RecoveryPlannedFileDto {
     expectedHash: string | null;
     /** Executable bit the restored file must have. */
     targetExecutable: boolean;
+    /**
+     * Permission bits the apply step will give the restored file.
+     *
+     * The value is the recorded permissions masked to `0o7777`. `null` marks a
+     * legacy change whose bits were never recorded: an existing file keeps its
+     * current bits and an absent file gets a private default.
+     */
+    targetMode: number | null;
 }
 
 /** One conflict raised by a plan. */
