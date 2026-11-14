@@ -24,8 +24,8 @@ use agentundo_core::{
     SnapshotStore, Timestamp,
 };
 use agentundo_recovery::{
-    ApplyOptions, ApplyOutcome, ApplyResult, ConflictOption, FileApplyResult, RecoveryEngine,
-    RecoveryStatusSummary, Selection, UndoPlan,
+    ApplyOptions, ApplyOutcome, ApplyResult, ConflictOption, FileAction, FileActionType,
+    FileApplyResult, RecoveryEngine, RecoveryStatusSummary, Selection, UndoPlan,
 };
 use agentundo_storage::project_lock;
 use agentundo_storage::{RecoveryOperationRecord, Storage};
@@ -721,7 +721,12 @@ fn render_plan(plan: &UndoPlan) -> String {
             } else {
                 ""
             };
-            let _ = write!(output, "\n    {} {path}{marker}", action.action.as_str());
+            let _ = write!(
+                output,
+                "\n    {} {path}{}{marker}",
+                action.action.as_str(),
+                render_mode_marker(action)
+            );
             if !action.diff_preview.trim().is_empty() {
                 let mut lines = action.diff_preview.lines();
                 for line in lines.by_ref().take(PREVIEW_LINE_LIMIT) {
@@ -754,6 +759,24 @@ fn render_plan(plan: &UndoPlan) -> String {
     }
 
     output
+}
+
+/// Renders the permission marker shown on a planned file line.
+///
+/// Only restore-type actions carry bits: a delete removes the file and a
+/// `keep_current` row is not written. The displayed value is the effective one,
+/// so the setuid, setgid and sticky bits are masked away exactly like the apply
+/// step does; the user approves the bits that will really be applied. A legacy
+/// action has no recorded bits (an existing file keeps its current bits, an
+/// absent one gets a private default), so no number is invented for it.
+fn render_mode_marker(action: &FileAction) -> String {
+    match action.action {
+        FileActionType::Restore | FileActionType::RestoreAnyway => match action.target_mode {
+            Some(mode) => format!(" [mode {:04o}]", mode & 0o777),
+            None => " [mode legacy: not recorded]".to_string(),
+        },
+        FileActionType::Delete | FileActionType::KeepCurrent => String::new(),
+    }
 }
 
 /// Renders the outcome of an applied plan.
@@ -1884,5 +1907,127 @@ mod tests {
             "{error}"
         );
         assert_eq!(fixture.change_sets(), 1, "nothing new may be recorded");
+    }
+
+    /// Builds a one-file plan for rendering tests.
+    fn plan_with_action(action: FileActionType, target_mode: Option<u32>) -> UndoPlan {
+        let mut plan = UndoPlan::new(
+            Selection::File {
+                path: "src/a.rs".to_string(),
+            },
+            1,
+            false,
+        );
+        plan.summary = "Undo plan".to_string();
+        plan.file_actions.insert(
+            "src/a.rs".to_string(),
+            FileAction {
+                path: "src/a.rs".to_string(),
+                action,
+                diff_preview: String::new(),
+                has_conflict: false,
+                conflict_reason: None,
+                current_hash: None,
+                target_hash: Some("hash".to_string()),
+                expected_hash: None,
+                target_executable: false,
+                target_mode,
+                is_idempotent: false,
+            },
+        );
+        plan
+    }
+
+    #[test]
+    fn plan_renders_the_effective_target_mode() {
+        // A recorded `0o600` and `0o755` are shown as they will be applied.
+        let plan = plan_with_action(FileActionType::Restore, Some(0o600));
+        assert!(
+            render_plan(&plan).contains("\n    restore src/a.rs [mode 0600]"),
+            "{}",
+            render_plan(&plan)
+        );
+        let plan = plan_with_action(FileActionType::Restore, Some(0o755));
+        assert!(
+            render_plan(&plan).contains("\n    restore src/a.rs [mode 0755]"),
+            "{}",
+            render_plan(&plan)
+        );
+
+        // The setuid bit is dropped by the apply step, so it is not displayed.
+        let plan = plan_with_action(FileActionType::Restore, Some(0o4755));
+        let output = render_plan(&plan);
+        assert!(output.contains("[mode 0755]"), "{output}");
+        assert!(!output.contains("4755"), "{output}");
+    }
+
+    #[test]
+    fn plan_marks_a_legacy_mode_instead_of_a_number() {
+        let plan = plan_with_action(FileActionType::Restore, None);
+        let output = render_plan(&plan);
+        assert!(
+            output.contains("restore src/a.rs [mode legacy: not recorded]"),
+            "{output}"
+        );
+        // No fabricated bits: the apply step keeps the current bits or uses a
+        // private default, so no four-digit mode may appear.
+        assert!(!output.contains("[mode 0"), "{output}");
+    }
+
+    #[test]
+    fn plan_renders_the_mode_for_restore_anyway_before_the_conflict_marker() {
+        let mut plan = plan_with_action(FileActionType::RestoreAnyway, Some(0o644));
+        if let Some(action) = plan.file_actions.get_mut("src/a.rs") {
+            action.has_conflict = true;
+            action.conflict_reason = Some("modified outside AgentUndo".to_string());
+        }
+        let output = render_plan(&plan);
+        assert!(
+            output.contains("restore_anyway src/a.rs [mode 0644] [conflict]"),
+            "{output}"
+        );
+    }
+
+    #[test]
+    fn plan_renders_no_mode_for_delete_or_keep_current() {
+        // The file disappears, so its bits are not part of the approval surface.
+        let plan = plan_with_action(FileActionType::Delete, Some(0o600));
+        let output = render_plan(&plan);
+        assert!(output.contains("\n    delete src/a.rs"), "{output}");
+        assert!(!output.contains("[mode"), "{output}");
+
+        // A kept row is not written either, even though the plan carries bits.
+        let plan = plan_with_action(FileActionType::KeepCurrent, Some(0o600));
+        let output = render_plan(&plan);
+        assert!(output.contains("\n    keep_current src/a.rs"), "{output}");
+        assert!(!output.contains("[mode"), "{output}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn undo_plan_shows_the_recorded_mode_of_the_restored_file() {
+        let fixture = Fixture::new();
+        fixture.write("src/a.rs", "v1\n");
+        fixture.chmod("src/a.rs", 0o600);
+        record(
+            &fixture.storage,
+            &fixture.root,
+            &record_args("codex", &["src/a.rs"]),
+        )
+        .expect("records the creation");
+
+        fixture.write("src/a.rs", "v2\n");
+        fixture.chmod("src/a.rs", 0o600);
+        record(
+            &fixture.storage,
+            &fixture.root,
+            &record_args("codex", &["src/a.rs"]),
+        )
+        .expect("records the modification");
+
+        let mut dry = recovery_args(no_scope());
+        dry.dry_run = true;
+        let output = undo(&fixture.storage, &fixture.root, &dry).expect("plans the undo");
+        assert!(output.contains("restore src/a.rs [mode 0600]"), "{output}");
     }
 }
