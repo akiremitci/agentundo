@@ -637,6 +637,11 @@ select {
     color: var(--au-accent-text);
 }
 
+.recovery-badge--mode {
+    font-family: var(--au-font-mono);
+    font-variant-numeric: tabular-nums;
+}
+
 .recovery-status {
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(7rem, 1fr));

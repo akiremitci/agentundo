@@ -19,6 +19,7 @@ import {
     defaultResolutions,
     errorExcerpt,
     formatLockAge,
+    formatTargetMode,
     hasAbort,
     hasRestoreAnyway,
     isScopeReady,
@@ -305,6 +306,27 @@ describe('scope kinds', () => {
             'file',
             'operation',
         ]);
+    });
+});
+
+describe('formatTargetMode', () => {
+    it('renders the effective mode as four octal digits without a prefix', () => {
+        // The backend sends the numeric bit value: 0o644 is 420 in decimal.
+        expect(formatTargetMode(420)).toEqual({ kind: 'octal', text: '0644' });
+        expect(formatTargetMode(493)).toEqual({ kind: 'octal', text: '0755' });
+        expect(formatTargetMode(384)).toEqual({ kind: 'octal', text: '0600' });
+        expect(formatTargetMode(0)).toEqual({ kind: 'octal', text: '0000' });
+    });
+
+    it('drops privilege bits the engine never applies', () => {
+        // 0o4755 is recorded with the setuid bit, but apply masks with 0o777.
+        expect(formatTargetMode(0o4755)).toEqual({ kind: 'octal', text: '0755' });
+        expect(formatTargetMode(0o2755)).toEqual({ kind: 'octal', text: '0755' });
+        expect(formatTargetMode(0o1777)).toEqual({ kind: 'octal', text: '0777' });
+    });
+
+    it('keeps a legacy record distinct from any octal mode', () => {
+        expect(formatTargetMode(null)).toEqual({ kind: 'legacy' });
     });
 });
 

@@ -208,6 +208,13 @@ pub struct RecoveryPlannedFileDto {
     pub expected_hash: Option<String>,
     /// Executable bit the restored file must have.
     pub target_executable: bool,
+    /// Permission bits the apply step will give the restored file.
+    ///
+    /// The bits are the recorded permissions masked to `0o7777`. `null` marks a
+    /// legacy change whose bits were never recorded: the apply step then keeps
+    /// the current bits of an existing file and falls back to a private default
+    /// (`0600` for a file, `0700` for a directory) when the file is absent.
+    pub target_mode: Option<u32>,
 }
 
 /// One conflict raised by a plan.
@@ -926,6 +933,7 @@ fn plan_dto(
             target_hash: action.target_hash.clone(),
             expected_hash: action.expected_hash.clone(),
             target_executable: action.target_executable,
+            target_mode: action.target_mode,
         })
         .collect();
 
@@ -1154,6 +1162,15 @@ mod tests {
             target_hash: Some("b".repeat(64)),
             expected_hash: Some("c".repeat(64)),
             target_executable: false,
+            target_mode: Some(0o644),
+        }
+    }
+
+    fn legacy_file_action() -> RecoveryPlannedFileDto {
+        RecoveryPlannedFileDto {
+            path: "docs/legacy.md".to_string(),
+            target_mode: None,
+            ..sample_file_action()
         }
     }
 
@@ -1174,7 +1191,7 @@ mod tests {
             change_set_ids: vec![12],
             summary: "undo plan: 1 change set(s)".to_string(),
             fingerprint: "sha256:abc".to_string(),
-            files: vec![sample_file_action()],
+            files: vec![sample_file_action(), legacy_file_action()],
             conflicts: vec![RecoveryPlanConflictDto {
                 path: "src/lib.rs".to_string(),
                 reason: "modified outside AgentUndo".to_string(),
@@ -1204,6 +1221,12 @@ mod tests {
             "@@ -1,1 +1,1 @@\n-old\n+new\n"
         );
         assert_eq!(json["files"][0]["targetExecutable"], false);
+        // Recorded bits reach the frontend as a number; a legacy record whose
+        // bits were never stored is serialized as explicit `null`, so the UI can
+        // tell "no recorded mode" from "mode 0000".
+        assert_eq!(json["files"][0]["targetMode"], 0o644);
+        assert_eq!(json["files"][1]["targetMode"], serde_json::Value::Null);
+        assert!(json["files"][0].get("target_mode").is_none());
         assert_eq!(json["conflicts"][0]["options"][1], "restore_anyway");
         assert!(json.get("requested_scope").is_none());
         assert!(json["files"][0].get("is_idempotent").is_none());

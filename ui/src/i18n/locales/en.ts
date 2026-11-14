@@ -140,6 +140,12 @@ export const en = {
         fileConflict: 'Conflict',
         fileClean: 'Clean',
         fileNoPreview: 'No diff preview is available for this file.',
+        modeLabel: 'Mode',
+        modeHint:
+            'Permission bits written to the restored file. Setuid, setgid and sticky bits are not restored.',
+        modeLegacy: 'legacy',
+        modeLegacyHint:
+            'No permission bits were recorded for this change: an existing file keeps its current bits, and an absent file is created with the private default 0600 (0700 for a directory).',
         diffTitle: 'Diff preview',
         actionRestore: 'Restore',
         actionDelete: 'Delete',
