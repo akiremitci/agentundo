@@ -33,13 +33,16 @@ Cargonix project (architecture, technology choices, agents, or rules) applies he
 ```
 crates/core/        Rust core domain logic and inter-module contracts
 crates/storage/     SQLite storage: schema, migrations, queries
+crates/diff/        Line diff and exact-match patch application (no fuzzy apply)
 crates/recovery/    Recovery module
 crates/ai/          AI Review, Code Improvement, Standards Compliance
 crates/cli/         CLI entry point (clap)
 src-tauri/          Tauri 2 shell and IPC commands/events
 ui/                 React + TypeScript frontend
-docs/               Technical documentation
+docs/               Technical documentation (reserved; created when needed)
 .opencode/agents/   Project-scoped OpenCode agents
+.gitignore          Build artifacts, local worktrees and runtime state
+.worktrees/         Orchestrator-managed Git worktrees (gitignored)
 AGENTS.md           This file
 opencode.jsonc      Project OpenCode configuration
 ```
@@ -48,8 +51,8 @@ opencode.jsonc      Project OpenCode configuration
 
 | Agent | Writes only | Never writes |
 | --- | --- | --- |
-| `agentundo-orchestrator` | Git operations, integration, root `Cargo.toml`/`Cargo.lock` integration edits | source files, global config, Cargonix |
-| `rust-engineer` | `crates/core/**`, `crates/storage/**`, `crates/cli/**` | `src-tauri/**`, `ui/**`, other crates |
+| `agentundo-orchestrator` | Git operations (branches, worktrees, commits, integration), root `Cargo.toml`/`Cargo.lock` integration edits, `AGENTS.md`, `opencode.jsonc`, `.opencode/agents/**`, `.gitignore` | source files, global config, Cargonix |
+| `rust-engineer` | `crates/core/**`, `crates/storage/**`, `crates/diff/**`, `crates/cli/**` | `src-tauri/**`, `ui/**`, other crates |
 | `desktop-engineer` | `src-tauri/**`, `ui/**` | SQL, migrations, persistence logic, `Cargo.toml` |
 | `recovery-engineer` | `crates/recovery/**` | storage schema, other crates |
 | `ai-engineer` | `crates/ai/**`, `docs/**` | other crates, `AGENTS.md`, `opencode.jsonc` |
@@ -67,6 +70,9 @@ Rules:
   allowlist, and commits.
 - Two writers may run in parallel only when their task paths do not conflict.
   Dependent work runs sequentially in dependency order.
+- `crates/diff/**` is shared infrastructure: `rust-engineer` owns it because it is
+  a pure foundation crate like `crates/core`; the recovery module consumes it
+  through its public API and must not modify it.
 - Architectural contracts must be defined before parallel implementation begins.
 
 ## 4. Coordination workflow
