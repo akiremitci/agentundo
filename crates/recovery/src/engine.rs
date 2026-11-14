@@ -70,6 +70,11 @@ pub struct EngineConfig {
     /// When disabled, the file keeps the bits the atomic write produced: the
     /// temporary file is always created `0o600`, so a restore never widens
     /// permissions and never re-applies a recorded mode.
+    ///
+    /// This setting only affects a forward apply. A rollback deliberately
+    /// ignores it and always restores the real pre-operation bits, because a
+    /// rollback restores the state that existed before the batch, not a new
+    /// goal state.
     pub preserve_permissions: bool,
     /// Run crash recovery when [`RecoveryEngine::crash_recover`] is called.
     pub enable_crash_recovery: bool,
@@ -1362,7 +1367,25 @@ impl RecoveryEngine {
                     None
                 };
 
-                fs_ops::atomic_write(&absolute, target_bytes, final_mode)?;
+                // The staged content is verified before the rename, so a
+                // mismatch never touches the destination.
+                match fs_ops::atomic_write(&absolute, target_bytes, Some(target_hash), final_mode) {
+                    Ok(()) => {}
+                    Err(error) if !error.is_published() => {
+                        return Err(RecoveryError::Io(error.into_io()));
+                    }
+                    Err(error) => {
+                        // The destination already holds the new content: record
+                        // it first so the batch rollback restores the previous
+                        // content and bits, then report the failure.
+                        applied.push(AppliedChange::Wrote {
+                            path: absolute.clone(),
+                            previous,
+                            written: ContentHash::from_bytes(target_bytes),
+                        });
+                        return Err(post_publish_error(&file.path, error));
+                    }
+                }
 
                 // Record the change before verification so a failed verification
                 // still restores the previous content and bits during rollback.
@@ -1372,13 +1395,24 @@ impl RecoveryEngine {
                     written: ContentHash::from_bytes(target_bytes),
                 });
 
-                if !fs_ops::verify_content_hash(&absolute, target_hash)? {
-                    return Err(RecoveryError::Failed {
-                        message: format!(
-                            "{} was written but its content hash does not match the target",
-                            file.path
-                        ),
-                    });
+                // Redundant post-rename re-check. The staged bytes were already
+                // verified against the target hash before the rename, so a
+                // permission error here only means the destination is now
+                // unreadable (a recorded `0o000`/`0o200` target mode is legal
+                // and must stay a success). Every other error still fails the
+                // operation.
+                match fs_ops::verify_content_hash(&absolute, target_hash) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        return Err(RecoveryError::Failed {
+                            message: format!(
+                                "{} was written but its content hash does not match the target",
+                                file.path
+                            ),
+                        });
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {}
+                    Err(error) => return Err(RecoveryError::Io(error)),
                 }
 
                 if let Some(expected_mode) = final_mode {
@@ -1653,6 +1687,14 @@ fn parse_hash(value: Option<&str>, path: &str) -> RecoveryResult<Option<ContentH
         .transpose()
 }
 
+/// Restores every already applied change of an interrupted batch.
+///
+/// This intentionally always restores the real pre-operation permission bits and
+/// ignores [`EngineConfig::preserve_permissions`]: unlike
+/// `RecoveryEngine::apply_file`, which may deliberately leave the private
+/// `0o600` bits of the staged file in place, a rollback is not a forward
+/// operation. Its only job is to put back the exact state that existed before
+/// the batch started, bits included.
 fn rollback(applied: &[AppliedChange]) -> RollbackReport {
     let mut report = RollbackReport::default();
 
@@ -1664,26 +1706,13 @@ fn rollback(applied: &[AppliedChange]) -> RollbackReport {
                 written,
             } => match current_hash(path) {
                 Ok(Some(current)) if current == *written => {
-                    if let Err(error) = fs_ops::atomic_write(path, bytes, rollback_mode(*mode)) {
-                        report
-                            .errors
-                            .push(format!("cannot restore {}: {error}", path.display()));
-                    } else if let Err(error) =
-                        fs_ops::verify_content_hash(path, &ContentHash::from_bytes(bytes))
-                    {
-                        report.errors.push(format!(
-                            "restored content of {} failed verification: {error}",
-                            path.display()
-                        ));
-                    }
+                    restore_file(path, bytes, rollback_mode(*mode), &mut report);
                 }
                 Ok(_) => report.skipped.push(format!(
                     "{} changed again during the batch and was left untouched",
                     path.display()
                 )),
-                Err(error) => report
-                    .errors
-                    .push(format!("cannot inspect {}: {error}", path.display())),
+                Err(error) => report_unverifiable(path, &error, &mut report),
             },
             AppliedChange::Wrote {
                 path,
@@ -1704,29 +1733,14 @@ fn rollback(applied: &[AppliedChange]) -> RollbackReport {
                     "{} changed again during the batch and was left untouched",
                     path.display()
                 )),
-                Err(error) => report
-                    .errors
-                    .push(format!("cannot inspect {}: {error}", path.display())),
+                Err(error) => report_unverifiable(path, &error, &mut report),
             },
             AppliedChange::Removed {
                 path,
                 previous,
                 mode,
             } => match exists(path) {
-                Ok(false) => {
-                    if let Err(error) = fs_ops::atomic_write(path, previous, rollback_mode(*mode)) {
-                        report
-                            .errors
-                            .push(format!("cannot restore {}: {error}", path.display()));
-                    } else if let Err(error) =
-                        fs_ops::verify_content_hash(path, &ContentHash::from_bytes(previous))
-                    {
-                        report.errors.push(format!(
-                            "restored content of {} failed verification: {error}",
-                            path.display()
-                        ));
-                    }
-                }
+                Ok(false) => restore_file(path, previous, rollback_mode(*mode), &mut report),
                 Ok(true) => report.skipped.push(format!(
                     "{} was recreated during the batch and was left untouched",
                     path.display()
@@ -1739,6 +1753,74 @@ fn rollback(applied: &[AppliedChange]) -> RollbackReport {
     }
 
     report
+}
+
+/// Rewrites `bytes` with `mode` and re-verifies the result.
+///
+/// The content is verified before the rename inside `fs_ops::atomic_write`;
+/// the read-back afterwards is a redundant confirmation that is skipped, with an
+/// explicit note, when the restored bits deny reading (a previous `0o000` mode
+/// is legitimate) instead of turning a correct rollback into a failure.
+fn restore_file(path: &Path, bytes: &[u8], mode: Option<u32>, report: &mut RollbackReport) {
+    let expected = ContentHash::from_bytes(bytes);
+    if let Err(error) = fs_ops::atomic_write(path, bytes, Some(&expected), mode) {
+        report
+            .errors
+            .push(format!("cannot restore {}: {error}", path.display()));
+        return;
+    }
+
+    match fs_ops::verify_content_hash(path, &expected) {
+        Ok(true) => {}
+        Ok(false) => report.errors.push(format!(
+            "restored content of {} failed verification",
+            path.display()
+        )),
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            report.skipped.push(format!(
+                "cannot verify {}: permission denied",
+                path.display()
+            ));
+        }
+        Err(error) => report.errors.push(format!(
+            "cannot verify the restored content of {}: {error}",
+            path.display()
+        )),
+    }
+}
+
+/// Reports a file whose content cannot be hashed during the rollback.
+///
+/// Such a file is never overwritten: its content could not be proven to be what
+/// this batch wrote, so a refusal is reported instead of a guessed write.
+fn report_unverifiable(path: &Path, error: &std::io::Error, report: &mut RollbackReport) {
+    if error.kind() == std::io::ErrorKind::PermissionDenied {
+        report.skipped.push(format!(
+            "cannot verify {}: permission denied; it was left untouched",
+            path.display()
+        ));
+    } else {
+        report
+            .errors
+            .push(format!("cannot inspect {}: {error}", path.display()));
+    }
+}
+
+/// Maps a post-rename write failure to a recovery error.
+///
+/// The caller has already journaled the applied change, so the batch rollback
+/// restores the previous content and bits in both cases.
+fn post_publish_error(path: &str, error: fs_ops::AtomicWriteError) -> RecoveryError {
+    match error {
+        fs_ops::AtomicWriteError::ModeNotApplied(source) => RecoveryError::PermissionError {
+            message: format!(
+                "{path} was written but its permission bits could not be applied: {source}"
+            ),
+        },
+        _ => RecoveryError::Failed {
+            message: format!("{path} was written but could not be made durable: {error}"),
+        },
+    }
 }
 
 /// Returns the bits a rollback write must restore.
@@ -1787,6 +1869,100 @@ fn to_sql_id(value: u64, entity: &str) -> RecoveryResult<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn rollback_reports_an_unreadable_file_instead_of_overwriting_it() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().expect("temp dir");
+        let path = temp.path().join("secret.txt");
+        std::fs::write(&path, b"after").expect("writes the batch result");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000))
+            .expect("removes every access bit");
+
+        let applied = vec![AppliedChange::Wrote {
+            path: path.clone(),
+            previous: Some((b"before".to_vec(), Some(0o600))),
+            written: ContentHash::from_bytes(b"after"),
+        }];
+
+        // The current content cannot be hashed, so it cannot be proven to be
+        // what this batch wrote: the file is left untouched and reported.
+        let report = rollback(&applied);
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(report.skipped.len(), 1, "{:?}", report.skipped);
+        assert!(report.skipped[0].contains("cannot verify"));
+        assert!(report.skipped[0].contains("permission denied"));
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+            .expect("restores access");
+        assert_eq!(std::fs::read(&path).expect("reads"), b"after".to_vec());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rollback_restores_bits_that_deny_reading_and_still_completes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().expect("temp dir");
+        let path = temp.path().join("secret.txt");
+        std::fs::write(&path, b"after").expect("writes the batch result");
+
+        let applied = vec![AppliedChange::Wrote {
+            path: path.clone(),
+            previous: Some((b"before".to_vec(), Some(0o000))),
+            written: ContentHash::from_bytes(b"after"),
+        }];
+
+        // The real previous bits are put back even though they deny reading; the
+        // redundant read-back is reported as unverifiable, never as corruption.
+        let report = rollback(&applied);
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert!(
+            report
+                .skipped
+                .iter()
+                .any(|note| note.contains("cannot verify") && note.contains("permission denied")),
+            "{:?}",
+            report.skipped
+        );
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+            .expect("restores access");
+        assert_eq!(std::fs::read(&path).expect("reads"), b"before".to_vec());
+    }
+
+    /// The post-rename failures must be reported by phase: a chmod failure is a
+    /// permission error, a failed durability fsync is a plain failure. The
+    /// caller journals the applied change for both, so the batch rollback runs.
+    #[test]
+    fn a_post_rename_failure_is_reported_by_phase() {
+        let mode_error = post_publish_error(
+            "src/app.txt",
+            fs_ops::AtomicWriteError::ModeNotApplied(std::io::Error::from(
+                std::io::ErrorKind::PermissionDenied,
+            )),
+        );
+        assert!(
+            matches!(mode_error, RecoveryError::PermissionError { .. }),
+            "{mode_error}"
+        );
+
+        let durability_error = post_publish_error(
+            "src/app.txt",
+            fs_ops::AtomicWriteError::NotDurable(std::io::Error::from(std::io::ErrorKind::Other)),
+        );
+        assert!(
+            matches!(durability_error, RecoveryError::Failed { .. }),
+            "{durability_error}"
+        );
+
+        let not_published = fs_ops::AtomicWriteError::NotPublished(std::io::Error::from(
+            std::io::ErrorKind::PermissionDenied,
+        ));
+        assert!(!not_published.is_published());
+    }
 
     #[test]
     fn rollback_skips_a_file_changed_during_the_batch() {
