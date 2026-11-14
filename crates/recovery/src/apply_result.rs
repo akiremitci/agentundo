@@ -48,11 +48,19 @@ impl std::fmt::Display for ApplyResult {
 /// Per-file resolutions take precedence over the legacy global
 /// [`ApplyOptions::allow_restore_anyway`] override, so a caller that offers the
 /// user a "keep current" choice for one conflicted file never has that choice
-/// widened by another file's "restore anyway".
+/// widened by another file's "restore anyway". Once [`ApplyOptions::overrides`]
+/// is non-empty it is authoritative: a conflicted file without an entry is kept
+/// as it is, and the global fallback no longer applies to it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApplyOptions {
-    /// Legacy global override: conflicts without an explicit per-file entry are
-    /// treated as RestoreAnyway.
+    /// Legacy global override: when no per-file override is supplied at all,
+    /// conflicts without an explicit per-file entry are treated as
+    /// RestoreAnyway.
+    ///
+    /// The override is ignored as soon as [`ApplyOptions::overrides`] contains
+    /// any entry, so one file's explicit resolution can never silently widen the
+    /// decision taken for another file; an unlisted conflicted file is then
+    /// kept and reported as skipped.
     ///
     /// A conflicted file is only overwritten when its current content is
     /// readable and can be stored as a safety snapshot first. The snapshot hash
@@ -61,6 +69,11 @@ pub struct ApplyOptions {
     /// is not a recoverable action, so the file is kept and reported skipped.
     pub allow_restore_anyway: bool,
     /// Per-file resolutions keyed by the normalized project-relative path.
+    ///
+    /// A non-empty map switches the resolution into per-file mode: conflicted
+    /// files with an entry follow it, and conflicted files without an entry are
+    /// kept (`KeepCurrent`) regardless of
+    /// [`ApplyOptions::allow_restore_anyway`].
     pub overrides: BTreeMap<String, ConflictOption>,
     /// Fingerprint of the plan the user reviewed; a mismatch must refuse to
     /// apply.

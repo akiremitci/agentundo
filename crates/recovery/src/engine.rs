@@ -59,7 +59,17 @@ pub struct EngineConfig {
     pub detect_symlinks: bool,
     /// Maximum size of a file that planning or applying will read (10 MiB).
     pub max_file_size: u64,
-    /// Restore the recorded executable bit after writing a file.
+    /// Restore the recorded permission bits after writing a file.
+    ///
+    /// When enabled, the final bits are resolved from the recorded mode of the
+    /// restored state: recorded bits are applied without their setuid/setgid/
+    /// sticky bits, a legacy record keeps the current bits of an existing file
+    /// unchanged, and a legacy record restored to an absent path falls back to
+    /// `0o600` (`0o700` when it was recorded executable).
+    ///
+    /// When disabled, the file keeps the bits the atomic write produced: the
+    /// temporary file is always created `0o600`, so a restore never widens
+    /// permissions and never re-applies a recorded mode.
     pub preserve_permissions: bool,
     /// Run crash recovery when [`RecoveryEngine::crash_recover`] is called.
     pub enable_crash_recovery: bool,
@@ -129,6 +139,8 @@ struct PlannedFile {
     current_hash: Option<ContentHash>,
     target_hash: Option<ContentHash>,
     target_executable: bool,
+    /// Recorded permission bits of the target state; `None` for legacy records.
+    target_mode: Option<u32>,
     is_idempotent: bool,
     target_bytes: Option<Vec<u8>>,
     current_bytes: Option<Vec<u8>>,
@@ -141,18 +153,19 @@ struct PlannedFile {
 
 /// A file change already made by an in-flight apply, kept for rollback.
 ///
-/// Each variant records the content the change left on disk, so a rollback can
-/// verify that nothing else touched the file before it overwrites it again.
+/// Each variant records the content **and the permission bits** the change left
+/// on disk, so a rollback can verify that nothing else touched the file before it
+/// overwrites it again and can put the real pre-operation bits back.
 enum AppliedChange {
     Wrote {
         path: PathBuf,
-        previous: Option<(Vec<u8>, bool)>,
+        previous: Option<(Vec<u8>, Option<u32>)>,
         written: ContentHash,
     },
     Removed {
         path: PathBuf,
         previous: Vec<u8>,
-        executable: bool,
+        mode: Option<u32>,
     },
 }
 
@@ -492,6 +505,10 @@ impl RecoveryEngine {
                                 .target
                                 .as_ref()
                                 .is_some_and(|state| state.executable),
+                            target_mode: spec
+                                .target
+                                .as_ref()
+                                .and_then(|state| state.recorded_mode()),
                             is_idempotent: false,
                         },
                         ConflictInfo {
@@ -631,6 +648,7 @@ impl RecoveryEngine {
         let expected_hash = spec.expected.as_ref().map(|state| state.hash.to_string());
         let target_hash = spec.target.as_ref().map(|state| state.hash.to_string());
         let target_executable = spec.target.as_ref().is_some_and(|state| state.executable);
+        let target_mode = spec.target.as_ref().and_then(|state| state.recorded_mode());
 
         let mut action = FileAction {
             path: portable.to_string(),
@@ -642,6 +660,7 @@ impl RecoveryEngine {
             target_hash,
             expected_hash,
             target_executable,
+            target_mode,
             is_idempotent: false,
         };
 
@@ -895,6 +914,7 @@ impl RecoveryEngine {
                 current_hash: expected_current,
                 target_hash: target,
                 target_executable: file_action.target_executable,
+                target_mode: file_action.target_mode,
                 is_idempotent: file_action.is_idempotent,
                 target_bytes,
                 current_bytes: current.bytes().map(ToOwned::to_owned),
@@ -971,13 +991,17 @@ impl RecoveryEngine {
             if file.is_idempotent || !file.has_conflict {
                 continue;
             }
-            let resolution = options.overrides.get(&file.path).copied().unwrap_or(
-                if options.allow_restore_anyway {
+            // An explicitly supplied map is authoritative: a conflicted file
+            // without an entry is kept, even when the legacy global override is
+            // set. The global fallback only applies when no map was supplied at
+            // all.
+            let resolution = match options.overrides.get(&file.path).copied() {
+                Some(resolution) => resolution,
+                None if options.overrides.is_empty() && options.allow_restore_anyway => {
                     ConflictOption::RestoreAnyway
-                } else {
-                    ConflictOption::KeepCurrent
-                },
-            );
+                }
+                None => ConflictOption::KeepCurrent,
+            };
 
             match (resolution, file.action) {
                 (ConflictOption::RestoreAnyway, FileActionType::Restore) => {
@@ -1158,7 +1182,7 @@ impl RecoveryEngine {
         }
 
         if let Some(message) = failure {
-            let report = rollback(&applied, self.config.preserve_permissions);
+            let report = rollback(&applied);
             let rolled_back = report.is_clean();
             let mut outcome_message = if rolled_back {
                 format!("apply failed and was rolled back: {message}")
@@ -1297,12 +1321,13 @@ impl RecoveryEngine {
                     return Ok(FileApplyResult::Skipped);
                 };
                 let previous = bytes.to_vec();
-                let executable = inspected.executable();
+                let mode = inspected.mode();
+                // Only the file is removed: the parent directory keeps its bits.
                 fs_ops::remove_file(&absolute)?;
                 applied.push(AppliedChange::Removed {
                     path: absolute,
                     previous,
-                    executable,
+                    mode,
                 });
                 Ok(FileApplyResult::Applied)
             }
@@ -1320,19 +1345,27 @@ impl RecoveryEngine {
                             message: format!("no target hash is available for {}", file.path),
                         })?;
 
+                // `inspected` is the state right before the write, which is
+                // exactly the `current` input of the legacy resolution rule.
                 let previous = inspected
                     .bytes()
-                    .map(|bytes| (bytes.to_vec(), inspected.executable()));
+                    .map(|bytes| (bytes.to_vec(), inspected.mode()));
 
-                fs_ops::atomic_write(
-                    &absolute,
-                    target_bytes,
-                    file.target_executable,
-                    self.config.preserve_permissions,
-                )?;
+                let final_mode = if self.config.preserve_permissions {
+                    Some(fs_ops::resolve_restore_mode(
+                        file.target_mode,
+                        inspected.mode(),
+                        file.target_executable,
+                    ))
+                } else {
+                    // Disabled: keep the `0o600` bits of the temporary file.
+                    None
+                };
+
+                fs_ops::atomic_write(&absolute, target_bytes, final_mode)?;
 
                 // Record the change before verification so a failed verification
-                // still restores the previous content during rollback.
+                // still restores the previous content and bits during rollback.
                 applied.push(AppliedChange::Wrote {
                     path: absolute.clone(),
                     previous,
@@ -1348,15 +1381,20 @@ impl RecoveryEngine {
                     });
                 }
 
-                if self.config.preserve_permissions
-                    && file.target_executable != fs_ops::is_executable_path(&absolute)?
-                {
-                    return Err(RecoveryError::PermissionError {
-                        message: format!(
-                            "{} was written but its executable bit does not match the target",
-                            file.path
-                        ),
-                    });
+                if let Some(expected_mode) = final_mode {
+                    // A non-Unix host reports `None` and cannot be verified.
+                    if let Some(actual_mode) = fs_ops::current_mode(&absolute)? {
+                        let actual = actual_mode & 0o777;
+                        if actual != expected_mode {
+                            return Err(RecoveryError::PermissionError {
+                                message: format!(
+                                    "{} was written but its permission bits are {actual:04o} \
+                                     instead of the resolved {expected_mode:04o}",
+                                    file.path
+                                ),
+                            });
+                        }
+                    }
                 }
 
                 Ok(FileApplyResult::Applied)
@@ -1615,20 +1653,18 @@ fn parse_hash(value: Option<&str>, path: &str) -> RecoveryResult<Option<ContentH
         .transpose()
 }
 
-fn rollback(applied: &[AppliedChange], preserve_permissions: bool) -> RollbackReport {
+fn rollback(applied: &[AppliedChange]) -> RollbackReport {
     let mut report = RollbackReport::default();
 
     for change in applied.iter().rev() {
         match change {
             AppliedChange::Wrote {
                 path,
-                previous: Some((bytes, executable)),
+                previous: Some((bytes, mode)),
                 written,
             } => match current_hash(path) {
                 Ok(Some(current)) if current == *written => {
-                    if let Err(error) =
-                        fs_ops::atomic_write(path, bytes, *executable, preserve_permissions)
-                    {
+                    if let Err(error) = fs_ops::atomic_write(path, bytes, rollback_mode(*mode)) {
                         report
                             .errors
                             .push(format!("cannot restore {}: {error}", path.display()));
@@ -1675,12 +1711,10 @@ fn rollback(applied: &[AppliedChange], preserve_permissions: bool) -> RollbackRe
             AppliedChange::Removed {
                 path,
                 previous,
-                executable,
+                mode,
             } => match exists(path) {
                 Ok(false) => {
-                    if let Err(error) =
-                        fs_ops::atomic_write(path, previous, *executable, preserve_permissions)
-                    {
+                    if let Err(error) = fs_ops::atomic_write(path, previous, rollback_mode(*mode)) {
                         report
                             .errors
                             .push(format!("cannot restore {}: {error}", path.display()));
@@ -1705,6 +1739,15 @@ fn rollback(applied: &[AppliedChange], preserve_permissions: bool) -> RollbackRe
     }
 
     report
+}
+
+/// Returns the bits a rollback write must restore.
+///
+/// The real pre-operation bits are put back, except for setuid/setgid/sticky:
+/// a re-created file never carries a privilege bit. A non-Unix inspection
+/// reports no bits, which keeps the private default of the atomic write.
+fn rollback_mode(mode: Option<u32>) -> Option<u32> {
+    mode.map(|mode| mode & 0o777)
 }
 
 /// Returns the content hash currently stored at `path`, or `None` when absent.
@@ -1753,14 +1796,14 @@ mod tests {
 
         let applied = vec![AppliedChange::Wrote {
             path: path.clone(),
-            previous: Some((b"before".to_vec(), false)),
+            previous: Some((b"before".to_vec(), Some(0o644))),
             written: ContentHash::from_bytes(b"after"),
         }];
 
         // A third party edits the file after the batch wrote it: the rollback
         // must not overwrite that edit.
         std::fs::write(&path, b"third-party edit").expect("writes the manual edit");
-        let report = rollback(&applied, false);
+        let report = rollback(&applied);
         assert!(report.errors.is_empty(), "{:?}", report.errors);
         assert_eq!(report.skipped.len(), 1);
         assert!(report.skipped[0].contains("changed again"));
@@ -1772,7 +1815,7 @@ mod tests {
 
         // When nothing else touched the file, the previous bytes are restored.
         std::fs::write(&path, b"after").expect("restores the batch result");
-        let report = rollback(&applied, false);
+        let report = rollback(&applied);
         assert!(report.is_clean(), "{:?}", report.errors);
         assert_eq!(std::fs::read(&path).expect("reads"), b"before".to_vec());
     }
