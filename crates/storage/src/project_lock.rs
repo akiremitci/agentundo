@@ -185,16 +185,31 @@ impl LockHolder {
     /// determined, because stealing a live lock is worse than reporting a
     /// conflict.
     fn is_stale(&self, stale_after: Duration) -> bool {
-        match process_liveness(self.pid) {
-            Liveness::Dead => true,
-            Liveness::Alive => false,
-            Liveness::Unknown => self.age() >= stale_after,
-        }
+        is_stale_after(self.liveness(), self.age(), stale_after)
+    }
+
+    /// Liveness of the recorded owner, as probed by [`process_liveness`].
+    fn liveness(&self) -> Liveness {
+        process_liveness(self.pid)
     }
 
     /// Age of the lock according to its `created_at_ms` stamp.
     fn age(&self) -> Duration {
         Duration::from_millis(now_ms().saturating_sub(self.created_at_ms))
+    }
+}
+
+/// Single stale rule shared by [`ProjectLock::acquire_with_stale_timeout`] and
+/// [`inspect`].
+///
+/// Keeping the classification and the age fallback in one function is what makes
+/// the status report trustworthy: `inspect` can never claim a lock is stale when
+/// `acquire` would refuse to take it over.
+fn is_stale_after(liveness: Liveness, age: Duration, stale_after: Duration) -> bool {
+    match liveness {
+        Liveness::Dead => true,
+        Liveness::Alive => false,
+        Liveness::Unknown => age >= stale_after,
     }
 }
 
@@ -207,6 +222,31 @@ enum Liveness {
     Dead,
     /// The probe could not decide; callers must treat this as alive.
     Unknown,
+}
+
+/// Liveness of a lock owner, as reported to callers.
+///
+/// This mirrors the internal [`Liveness`] probe result so diagnostics can show
+/// whether a recorded lock is provably abandoned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LockLiveness {
+    /// The owning process exists.
+    Alive,
+    /// The owning process provably no longer exists.
+    Dead,
+    /// The probe could not decide (non-Unix, a failed probe or an inconclusive
+    /// `kill` result).
+    Unknown,
+}
+
+impl From<Liveness> for LockLiveness {
+    fn from(liveness: Liveness) -> Self {
+        match liveness {
+            Liveness::Alive => Self::Alive,
+            Liveness::Dead => Self::Dead,
+            Liveness::Unknown => Self::Unknown,
+        }
+    }
 }
 
 /// Describes the process that currently holds a project lock.
@@ -226,6 +266,14 @@ pub struct LockHolderInfo {
     /// unrelated process could share the pid. It is only used for reporting,
     /// never to grant or deny ownership.
     pub owns_lock_by_this_process: bool,
+    /// Liveness of the recorded owner.
+    pub liveness: LockLiveness,
+    /// Whether [`ProjectLock::acquire`] would take this lock over.
+    ///
+    /// Computed with the same rule `acquire` uses, including
+    /// [`DEFAULT_STALE_AFTER`] as the age fallback for [`LockLiveness::Unknown`]
+    /// owners, so reporting and takeover can never disagree.
+    pub stale: bool,
 }
 
 /// Inspects the project lock without acquiring or modifying it.
@@ -235,6 +283,13 @@ pub struct LockHolderInfo {
 /// record: an unparseable lock cannot be attributed to any process and is
 /// therefore reported instead of being guessed at. I/O failures while reading
 /// the file are reported as [`StorageError::Io`].
+///
+/// The returned [`LockHolderInfo`] carries the probed [`LockLiveness`] and the
+/// `stale` decision computed with the same rule
+/// [`ProjectLock::acquire_with_stale_timeout`] applies, using
+/// [`DEFAULT_STALE_AFTER`] as the age fallback for an owner that cannot be
+/// probed. Diagnostics can therefore say "this lock will be taken over" without
+/// guessing.
 ///
 /// The project root does not have to exist; a missing lock file is simply
 /// absent.
@@ -248,12 +303,18 @@ pub fn inspect(project_root: &Path) -> StorageResult<Option<LockHolderInfo>> {
                 path.display()
             ),
         }),
-        LockState::Held(holder) => Ok(Some(LockHolderInfo {
-            pid: holder.pid,
-            created_at_ms: holder.created_at_ms,
-            age: holder.age(),
-            owns_lock_by_this_process: holder.pid == std::process::id(),
-        })),
+        LockState::Held(holder) => {
+            let liveness = holder.liveness();
+            let age = holder.age();
+            Ok(Some(LockHolderInfo {
+                pid: holder.pid,
+                created_at_ms: holder.created_at_ms,
+                age,
+                owns_lock_by_this_process: holder.pid == std::process::id(),
+                liveness: liveness.into(),
+                stale: is_stale_after(liveness, age, DEFAULT_STALE_AFTER),
+            }))
+        }
     }
 }
 
@@ -598,6 +659,80 @@ mod tests {
         // The real acquire path is visible through inspect as well.
         let lock = ProjectLock::acquire(&root).expect_err("this pid already holds it");
         assert!(matches!(lock, StorageError::Conflict { .. }));
+    }
+
+    #[test]
+    fn inspect_reports_a_dead_owner_as_stale() {
+        let (_temp, root) = project_root();
+        // A freshly written lock whose owner is provably gone is stale at age 0:
+        // the takeover must not wait for the stale timeout.
+        write_lock_file(&root, 999_999, now_ms(), "dead-owner");
+
+        let holder = inspect(&root)
+            .expect("inspects")
+            .expect("lock file is reported");
+        assert_eq!(holder.liveness, LockLiveness::Dead);
+        assert!(holder.stale, "a dead owner is stale regardless of age");
+        assert!(holder.age < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn inspect_reports_a_live_owner_as_not_stale() {
+        let (_temp, root) = project_root();
+        write_lock_file(&root, std::process::id(), now_ms(), "live-owner");
+
+        let holder = inspect(&root)
+            .expect("inspects")
+            .expect("lock file is reported");
+        assert_eq!(holder.liveness, LockLiveness::Alive);
+        assert!(!holder.stale, "a live owner is never stale");
+        assert!(holder.owns_lock_by_this_process);
+    }
+
+    #[test]
+    fn unknown_liveness_is_stale_only_after_the_timeout() {
+        // The age fallback is the only case where time decides, and it is shared
+        // with `acquire`, so `inspect` and takeover cannot disagree.
+        assert!(!is_stale_after(
+            Liveness::Unknown,
+            Duration::from_secs(9),
+            Duration::from_secs(10)
+        ));
+        assert!(is_stale_after(
+            Liveness::Unknown,
+            Duration::from_secs(10),
+            Duration::from_secs(10)
+        ));
+        assert!(is_stale_after(
+            Liveness::Unknown,
+            Duration::from_secs(0),
+            Duration::ZERO
+        ));
+        // Dead owners are stale immediately, live owners never.
+        assert!(is_stale_after(
+            Liveness::Dead,
+            Duration::ZERO,
+            Duration::from_secs(600)
+        ));
+        assert!(!is_stale_after(
+            Liveness::Alive,
+            Duration::from_secs(3_600),
+            Duration::from_secs(1)
+        ));
+    }
+
+    #[test]
+    fn inspect_stale_agrees_with_takeover() {
+        let (_temp, root) = project_root();
+        // `inspect` must predict exactly what `acquire` does for a dead owner.
+        write_lock_file(&root, 999_999, now_ms(), "dead-owner");
+        let holder = inspect(&root)
+            .expect("inspects")
+            .expect("lock file is reported");
+        assert!(holder.stale);
+
+        let lock = ProjectLock::acquire(&root).expect("takes over the stale lock");
+        assert!(lock.path().is_file());
     }
 
     #[test]

@@ -35,6 +35,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "recovery_journal",
         sql: include_str!("migrations/002_recovery_journal.sql"),
     },
+    Migration {
+        version: 3,
+        name: "file_permissions",
+        sql: include_str!("migrations/003_file_permissions.sql"),
+    },
 ];
 
 const CREATE_SCHEMA_MIGRATIONS: &str = "
@@ -152,6 +157,27 @@ mod tests {
             .expect("read table_info")
     }
 
+    /// Reads `(name, notnull, dflt_value)` of `table` through `PRAGMA table_info`.
+    fn table_column_specs(
+        connection: &Connection,
+        table: &str,
+    ) -> Vec<(String, i64, Option<String>)> {
+        let mut statement = connection
+            .prepare(&format!("PRAGMA table_info({table})"))
+            .expect("prepare table_info");
+        statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                ))
+            })
+            .expect("query table_info")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("read table_info")
+    }
+
     fn table_exists(connection: &Connection, table: &str) -> bool {
         let found: i64 = connection
             .query_row(
@@ -166,8 +192,9 @@ mod tests {
     #[test]
     fn migrations_are_contiguous_starting_at_one() {
         validate_sequence().expect("valid sequence");
-        // Migration 002 registers the Phase 2 recovery journal.
-        assert_eq!(latest_version(), 2);
+        // Migration 002 registers the Phase 2 recovery journal, migration 003
+        // adds recorded file permission bits.
+        assert_eq!(latest_version(), 3);
     }
 
     #[test]
@@ -403,8 +430,133 @@ mod tests {
             vec![
                 (1, "initial_schema".to_string()),
                 (2, "recovery_journal".to_string()),
+                (3, "file_permissions".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn file_permissions_migration_is_additive_and_adds_nullable_modes() {
+        let connection = migrated_connection();
+
+        assert_eq!(latest_version(), 3);
+        assert_eq!(
+            current_version(&connection).expect("version"),
+            3,
+            "migration 003 must be the newest applied schema"
+        );
+
+        // Both mode columns exist, are nullable and carry no default: NULL means
+        // "permission bits were never recorded", which legacy rows must keep.
+        let specs = table_column_specs(&connection, "file_changes");
+        for column in ["before_mode", "after_mode"] {
+            let (_, notnull, default) = specs
+                .iter()
+                .find(|(name, _, _)| name == column)
+                .unwrap_or_else(|| panic!("file_changes is missing column {column}"));
+            assert_eq!(*notnull, 0, "{column} must be nullable");
+            assert_eq!(*default, None, "{column} must have no default");
+        }
+
+        // The columns migration 001 and 002 created are untouched: 003 only adds.
+        let columns = table_columns(&connection, "file_changes");
+        for column in [
+            "id",
+            "change_set_id",
+            "path",
+            "change_kind",
+            "before_hash",
+            "after_hash",
+            "before_size",
+            "after_size",
+            "before_executable",
+            "after_executable",
+        ] {
+            assert!(
+                columns.iter().any(|existing| existing == column),
+                "migration 003 dropped or renamed {column}"
+            );
+        }
+        for table in [
+            "projects",
+            "snapshots",
+            "sessions",
+            "operations",
+            "change_sets",
+            "recovery_operations",
+            "recovery_file_actions",
+        ] {
+            assert!(
+                table_exists(&connection, table),
+                "migration 003 dropped {table}"
+            );
+        }
+
+        // The recorded migration rows are append-only in version order.
+        let recorded: Vec<(i64, String)> = connection
+            .prepare("SELECT version, name FROM schema_migrations ORDER BY version")
+            .expect("prepare")
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .expect("query")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("rows");
+        assert_eq!(
+            recorded,
+            vec![
+                (1, "initial_schema".to_string()),
+                (2, "recovery_journal".to_string()),
+                (3, "file_permissions".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn file_permissions_migration_upgrades_a_database_that_already_has_rows() {
+        // Simulate a database written before this change: apply only the first
+        // two migrations, insert a legacy change, then let `apply` run 003.
+        let mut connection = Connection::open_in_memory().expect("in-memory database");
+        connection
+            .execute_batch(CREATE_SCHEMA_MIGRATIONS)
+            .expect("schema_migrations");
+        for migration in MIGRATIONS.iter().filter(|migration| migration.version < 3) {
+            connection
+                .execute_batch(migration.sql)
+                .expect("earlier migration");
+            connection
+                .execute(
+                    "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, 0)",
+                    params![i64::from(migration.version), migration.name],
+                )
+                .expect("record earlier migration");
+        }
+        assert_eq!(current_version(&connection).expect("version"), 2);
+
+        connection
+            .execute_batch(
+                "INSERT INTO projects (id, name, root_path, created_at, updated_at)
+                     VALUES (1, 'demo', '/work/demo', 1, 1);
+                 INSERT INTO snapshots (hash, size, created_at) VALUES ('legacy-hash', 3, 1);
+                 INSERT INTO sessions (id, project_id, started_at) VALUES (1, 1, 1);
+                 INSERT INTO operations (id, session_id, kind, created_at) VALUES (1, 1, 'agent', 1);
+                 INSERT INTO change_sets (id, project_id, session_id, operation_id, created_at)
+                     VALUES (1, 1, 1, 1, 1);
+                 INSERT INTO file_changes
+                     (change_set_id, path, change_kind, after_hash, after_size, after_executable)
+                     VALUES (1, 'src/secret.rs', 'created', 'legacy-hash', 3, 0);",
+            )
+            .expect("legacy rows");
+
+        assert_eq!(apply(&mut connection).expect("applies 003"), 3);
+
+        // The legacy row survived and its modes stayed NULL.
+        let modes: (Option<i64>, Option<i64>) = connection
+            .query_row(
+                "SELECT before_mode, after_mode FROM file_changes WHERE path = 'src/secret.rs'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("legacy row is readable after the upgrade");
+        assert_eq!(modes, (None, None));
     }
 
     #[test]

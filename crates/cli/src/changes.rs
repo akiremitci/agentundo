@@ -66,9 +66,13 @@ pub(crate) fn record(storage: &Storage, start_dir: &Path, args: &RecordArgs) -> 
     for relative in &targets {
         let previous = previous_state(storage, project.id, relative)?;
         let after = match read_working_file(&project.root, relative)? {
-            Some((bytes, executable)) => {
-                let stored = snapshots.store_bytes(&bytes)?;
-                Some(FileState::new(stored.hash, stored.size, executable))
+            Some(file) => {
+                let stored = snapshots.store_bytes(&file.bytes)?;
+                let state = FileState::new(stored.hash, stored.size, file.executable);
+                Some(match file.mode {
+                    Some(mode) => state.with_mode(mode),
+                    None => state,
+                })
             }
             None => None,
         };
@@ -79,7 +83,12 @@ pub(crate) fn record(storage: &Storage, start_dir: &Path, args: &RecordArgs) -> 
                 to_portable_string(relative)
             )));
         }
-        if previous == after {
+        // Changedness is decided from content, size and the executable bit - the
+        // exact comparison this command has always used. The recorded
+        // permission mode is deliberately excluded, so a pure `chmod` (and a
+        // legacy revision whose mode was never stored) does not start producing
+        // change sets or make a file look modified.
+        if same_tracked_state(&previous, &after) {
             unchanged.push(to_portable_string(relative));
             continue;
         }
@@ -444,21 +453,53 @@ fn previous_state(
     Ok(None)
 }
 
+/// A working-tree file as observed by `record`.
+struct WorkingFile {
+    bytes: Vec<u8>,
+    executable: bool,
+    /// Permission bits (`0..=0o7777`); `None` off Unix.
+    mode: Option<u32>,
+}
+
 /// Reads a working-tree file and its executable bit, when it exists.
 ///
 /// Every component from the project root down to the leaf is inspected with
 /// `symlink_metadata`, mirroring the recovery engine's path inspection: a
 /// symlinked ancestor could otherwise make `record` read content from outside
 /// the project that a later apply would refuse to write.
-fn read_working_file(project_root: &Path, relative: &Path) -> CliResult<Option<(Vec<u8>, bool)>> {
+fn read_working_file(project_root: &Path, relative: &Path) -> CliResult<Option<WorkingFile>> {
     let Some((absolute, metadata)) = inspect_working_path(project_root, relative)? else {
         return Ok(None);
     };
 
     let executable = is_executable(&metadata);
+    let mode = file_mode(&metadata);
     let bytes =
         fs::read(&absolute).map_err(|source| CliError::io("read working-tree file", source))?;
-    Ok(Some((bytes, executable)))
+    Ok(Some(WorkingFile {
+        bytes,
+        executable,
+        mode,
+    }))
+}
+
+/// Returns whether two observations describe the same tracked state.
+///
+/// The comparison is content hash, size and executable bit - exactly what
+/// `record` compared before permission modes were persisted. The mode is left
+/// out on purpose: recovering the full mode is a later phase's concern, and
+/// making it part of changedness would turn every `chmod`, and every legacy
+/// revision recorded without a mode, into a spurious change set.
+fn same_tracked_state(before: &Option<FileState>, after: &Option<FileState>) -> bool {
+    match (before, after) {
+        (None, None) => true,
+        (Some(before), Some(after)) => {
+            before.hash == after.hash
+                && before.size == after.size
+                && before.executable == after.executable
+        }
+        (Some(_), None) | (None, Some(_)) => false,
+    }
 }
 
 /// Validates the whole path chain and returns the resolved file and metadata.
@@ -541,6 +582,21 @@ fn is_executable(metadata: &fs::Metadata) -> bool {
 #[cfg(not(unix))]
 fn is_executable(_metadata: &fs::Metadata) -> bool {
     false
+}
+
+/// Returns the Unix permission bits of a file, masked to `0..=0o7777`.
+///
+/// Only the permission, setuid, setgid and sticky bits are kept: file-type bits
+/// and platform flags are not part of a file state and must never be restored.
+#[cfg(unix)]
+fn file_mode(metadata: &fs::Metadata) -> Option<u32> {
+    use std::os::unix::fs::PermissionsExt;
+    Some(metadata.permissions().mode() & 0o7777)
+}
+
+#[cfg(not(unix))]
+fn file_mode(_metadata: &fs::Metadata) -> Option<u32> {
+    None
 }
 
 /// Builds the recovery selection from the scope flags.
@@ -817,19 +873,25 @@ fn render_status(project: &Project, summary: &RecoveryStatusSummary) -> String {
 ///
 /// A malformed or unreadable lock file is reported as an unknown state instead
 /// of failing the whole status command; the lock file is diagnostic here, not
-/// something this command owns.
+/// something this command owns. The liveness suffix comes from the same stale
+/// rule `acquire` uses, so "will be taken over" here always means exactly that.
 fn write_project_lock(output: &mut String, project_root: &Path) {
     match project_lock::inspect(project_root) {
         Ok(None) => output.push_str("  project lock: not held"),
         Ok(Some(holder)) if holder.owns_lock_by_this_process => {
-            output.push_str("  project lock: held by this process");
+            let _ = write!(
+                output,
+                "  project lock: held by this process {}",
+                lock_liveness_label(&holder)
+            );
         }
         Ok(Some(holder)) => {
             let _ = write!(
                 output,
-                "  project lock: held by pid {} for {}s",
+                "  project lock: held by pid {} for {}s {}",
                 holder.pid,
-                holder.age.as_secs()
+                holder.age.as_secs(),
+                lock_liveness_label(&holder)
             );
         }
         Err(error) => {
@@ -837,6 +899,23 @@ fn write_project_lock(output: &mut String, project_root: &Path) {
         }
     }
     output.push('\n');
+}
+
+/// Describes whether the reported lock holder still holds the project.
+///
+/// A provably dead owner, and an unprobeable owner older than the stale
+/// timeout, are locks the next apply will take over, so the report says so
+/// instead of presenting them exactly like a live lock.
+fn lock_liveness_label(holder: &project_lock::LockHolderInfo) -> &'static str {
+    use project_lock::LockLiveness;
+    match holder.liveness {
+        LockLiveness::Dead => "(stale, will be taken over on the next apply)",
+        LockLiveness::Alive => "(alive)",
+        LockLiveness::Unknown if holder.stale => {
+            "(state unknown, stale after the timeout; will be taken over on the next apply)"
+        }
+        LockLiveness::Unknown => "(state unknown)",
+    }
 }
 
 fn describe_selection(selection: &Selection) -> String {
@@ -943,6 +1022,37 @@ mod tests {
 
         fn exists(&self, relative: &str) -> bool {
             self.root.join(relative).exists()
+        }
+
+        #[cfg(unix)]
+        fn chmod(&self, relative: &str, mode: u32) {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(self.root.join(relative), fs::Permissions::from_mode(mode))
+                .expect("sets permissions");
+        }
+
+        #[cfg(unix)]
+        fn mode(&self, relative: &str) -> u32 {
+            use std::os::unix::fs::PermissionsExt;
+            fs::metadata(self.root.join(relative))
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o7777
+        }
+
+        /// Loads the recorded change set that touched `relative` most recently.
+        fn recorded_change(&self, relative: &str) -> FileChange {
+            let sets = self
+                .storage
+                .changes()
+                .change_sets_for_project(self.project().id, 100)
+                .expect("lists change sets");
+            sets.iter()
+                .flat_map(|set| set.changes())
+                .find(|change| change.path() == Path::new(relative))
+                .cloned()
+                .unwrap_or_else(|| panic!("{relative} has no recorded change"))
         }
 
         fn journal_len(&self) -> usize {
@@ -1437,7 +1547,7 @@ mod tests {
         )
         .expect("status");
         assert!(
-            output.contains("project lock: held by this process"),
+            output.contains("project lock: held by this process (alive)"),
             "{output}"
         );
         drop(held);
@@ -1479,6 +1589,12 @@ mod tests {
         .expect("status");
         assert!(
             output.contains("project lock: held by pid 999999 for "),
+            "{output}"
+        );
+        // pid 999999 is provably gone, so the lock is reported as stale rather
+        // than looking identical to a live one.
+        assert!(
+            output.contains("(stale, will be taken over on the next apply)"),
             "{output}"
         );
     }
@@ -1594,6 +1710,98 @@ mod tests {
         assert_eq!(excerpt("first line\nsecond line", 60), "first line");
         assert!(excerpt("abcdefghij", 5).ends_with('…'));
         assert_eq!(excerpt("", 5), "");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn record_persists_the_real_permission_modes() {
+        let fixture = Fixture::new();
+        fixture.write("src/secret.rs", "secret\n");
+        fixture.write("bin/tool", "#!/bin/sh\n");
+        fixture.chmod("src/secret.rs", 0o600);
+        fixture.chmod("bin/tool", 0o755);
+
+        record(
+            &fixture.storage,
+            &fixture.root,
+            &record_args("codex", &["src/secret.rs", "bin/tool"]),
+        )
+        .expect("records both files");
+
+        let secret = fixture.recorded_change("src/secret.rs");
+        assert_eq!(secret.after().expect("after").recorded_mode(), Some(0o600));
+        assert_eq!(
+            secret.after().expect("after").recorded_mode(),
+            Some(fixture.mode("src/secret.rs"))
+        );
+        assert!(!secret.after().expect("after").executable);
+
+        let tool = fixture.recorded_change("bin/tool");
+        assert_eq!(tool.after().expect("after").recorded_mode(), Some(0o755));
+        assert!(tool.after().expect("after").executable);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pure_chmod_does_not_record_a_change_set() {
+        let fixture = Fixture::new();
+        fixture.write("src/a.rs", "alpha\n");
+        fixture.chmod("src/a.rs", 0o644);
+        record(
+            &fixture.storage,
+            &fixture.root,
+            &record_args("codex", &["src/a.rs"]),
+        )
+        .expect("records the creation");
+
+        // The content and the executable bit are unchanged; only the permission
+        // bits differ. Recording must keep reporting "unchanged" instead of
+        // turning every chmod into a revision.
+        fixture.chmod("src/a.rs", 0o600);
+        let error = record(
+            &fixture.storage,
+            &fixture.root,
+            &record_args("codex", &["src/a.rs"]),
+        )
+        .expect_err("a pure chmod is not a content change");
+        assert!(error.to_string().contains("nothing to record"), "{error}");
+        assert_eq!(fixture.change_sets(), 1);
+    }
+
+    #[test]
+    fn legacy_rows_without_modes_still_read_as_none() {
+        let fixture = Fixture::new();
+        fixture.write("src/a.rs", "alpha\n");
+        record(
+            &fixture.storage,
+            &fixture.root,
+            &record_args("codex", &["src/a.rs"]),
+        )
+        .expect("records the creation");
+
+        // Simulate a row written before migration 003: real hashes, NULL modes.
+        let snapshots = fixture.storage.snapshots().expect("snapshots");
+        let before = snapshots.store_bytes(b"legacy before").expect("stores");
+        let after = snapshots.store_bytes(b"legacy after").expect("stores");
+        fixture
+            .storage
+            .database()
+            .with_connection(|connection| {
+                connection.execute(
+                    "INSERT INTO file_changes
+                        (change_set_id, path, change_kind, before_hash, after_hash,
+                         before_size, after_size, before_executable, after_executable)
+                     VALUES (1, 'src/legacy.rs', 'modified', ?1, ?2, 13, 12, 0, 0)",
+                    [before.hash.as_str(), after.hash.as_str()],
+                )?;
+                Ok(())
+            })
+            .expect("legacy row");
+
+        let legacy = fixture.recorded_change("src/legacy.rs");
+        assert_eq!(legacy.before().expect("before").recorded_mode(), None);
+        assert_eq!(legacy.after().expect("after").recorded_mode(), None);
+        assert!(!legacy.after().expect("after").executable);
     }
 
     #[cfg(unix)]
