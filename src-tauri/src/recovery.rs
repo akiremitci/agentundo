@@ -17,7 +17,7 @@
 //! off the async executor. The cross-process project lock is acquired by the
 //! engine inside a single command and is never held across two IPC calls.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use agentundo_core::path::{normalize_relative, to_portable_string};
@@ -26,7 +26,9 @@ use agentundo_recovery::{
     ApplyOptions, ApplyOutcome, ApplyResult, ConflictInfo, ConflictOption, RecoveryEngine,
     Selection, UndoPlan,
 };
-use agentundo_storage::project_lock::{inspect as inspect_project_lock, LockHolderInfo};
+use agentundo_storage::project_lock::{
+    inspect as inspect_project_lock, LockHolderInfo, LockLiveness,
+};
 use agentundo_storage::{
     RecoveryFileActionKind, RecoveryFileActionRecord, RecoveryFileActionStatus,
     RecoveryOperationKind, RecoveryOperationRecord, RecoveryOperationStatus, Storage,
@@ -304,6 +306,31 @@ pub struct RecoveryOperationDto {
     pub file_actions: Vec<RecoveryFileActionDto>,
 }
 
+/// Liveness of the process recorded by a project lock.
+///
+/// Mirrors [`LockLiveness`] so the frontend receives a stable, snake_case
+/// vocabulary instead of depending on the storage crate's enum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LockLivenessDto {
+    /// The recorded process exists.
+    Alive,
+    /// The recorded process provably no longer exists.
+    Dead,
+    /// The liveness probe could not decide.
+    Unknown,
+}
+
+impl From<LockLiveness> for LockLivenessDto {
+    fn from(liveness: LockLiveness) -> Self {
+        match liveness {
+            LockLiveness::Alive => Self::Alive,
+            LockLiveness::Dead => Self::Dead,
+            LockLiveness::Unknown => Self::Unknown,
+        }
+    }
+}
+
 /// Per-status counts and the newest operation of a project.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -336,6 +363,13 @@ pub struct RecoveryStatusDto {
     pub lock_holder_age_ms: Option<u64>,
     /// Whether the recorded pid is this very process, when attributable.
     pub lock_holder_owns_process: Option<bool>,
+    /// Liveness of the recorded lock owner, when the lock is attributable.
+    pub lock_holder_liveness: Option<LockLivenessDto>,
+    /// Whether the next lock acquisition would take this lock over as stale.
+    ///
+    /// Computed with exactly the rule the acquisition path applies, so a
+    /// `true` here means the lock will not block the next recovery run.
+    pub lock_stale: bool,
     /// Newest recorded change set of the project, when any.
     pub latest_change_set_id: Option<i64>,
 }
@@ -479,6 +513,13 @@ fn status_for(storage: &Storage, project_id: i64) -> Result<RecoveryStatusDto, S
             .holder
             .as_ref()
             .map(|holder| holder.owns_lock_by_this_process),
+        lock_holder_liveness: lock
+            .holder
+            .as_ref()
+            .map(|holder| LockLivenessDto::from(holder.liveness)),
+        // An unattributable lock cannot be proven stale, so it is reported as
+        // not stale and stays visible as "held, owner unknown".
+        lock_stale: lock.holder.as_ref().is_some_and(|holder| holder.stale),
         latest_change_set_id,
     })
 }
@@ -570,6 +611,12 @@ fn apply_for(
     let selection = resolve_selection(storage, project.id, requested_scope)?;
     let engine = engine(storage)?;
     let plan = build_plan(&engine, request.direction, &selection, &project.root)?;
+    // Every resolution must address an actual conflict of the previewed plan.
+    // Without this check a stale or mistyped path would silently fall through to
+    // the global `allow_restore_anyway` override and overwrite a file the user
+    // meant to keep. The plan is only read here: rejecting at this point
+    // prevents any write.
+    ensure_resolutions_match_plan(&overrides, &plan)?;
     let options = ApplyOptions {
         allow_restore_anyway: request.allow_restore_anyway,
         overrides,
@@ -617,23 +664,22 @@ fn ensure_confirmed(confirm: bool) -> Result<(), String> {
 /// path that is not a safe project-relative path, or that appears twice, is
 /// rejected instead of silently resolved: two conflicting instructions for one
 /// file mean the request is ambiguous.
+///
+/// Whether the resulting keys address real conflicts of the previewed plan is
+/// checked separately by [`ensure_resolutions_match_plan`], because the plan is
+/// not known yet at this point.
 fn conflict_overrides(
     resolutions: &[RecoveryConflictResolutionDto],
 ) -> Result<BTreeMap<String, ConflictOption>, String> {
     let mut overrides: BTreeMap<String, ConflictOption> = BTreeMap::new();
 
     for resolution in resolutions {
-        // A leading or trailing space is almost certainly an input slip and
-        // would otherwise become part of the key, so it is trimmed before
-        // normalizing just like the scope values are.
-        let requested = resolution.path.trim();
-        let normalized = normalize_relative(Path::new(requested)).map_err(|error| {
+        let key = normalize_conflict_key(&resolution.path).map_err(|error| {
             format!(
                 "conflict resolution path {:?} is not a safe project-relative path: {error}",
                 resolution.path
             )
         })?;
-        let key = to_portable_string(&normalized);
         if key.is_empty() {
             return Err("conflict resolution path must not be empty".to_string());
         }
@@ -649,6 +695,59 @@ fn conflict_overrides(
     }
 
     Ok(overrides)
+}
+
+/// Normalizes a project-relative path to the key the engine uses for overrides.
+///
+/// A leading or trailing space is almost certainly an input slip and would
+/// otherwise become part of the key, so it is trimmed before normalizing just
+/// like the scope values are.
+fn normalize_conflict_key(path: &str) -> Result<String, agentundo_core::CoreError> {
+    let normalized = normalize_relative(Path::new(path.trim()))?;
+    Ok(to_portable_string(&normalized))
+}
+
+/// Rejects resolutions that do not target a conflicted path of the plan.
+///
+/// The engine resolves a conflict through `overrides[path]`, then
+/// `allow_restore_anyway`, then `KeepCurrent`. A resolution whose path does not
+/// match any conflict would therefore be ignored and the global override could
+/// overwrite a file the user meant to keep. Rejecting the whole request here
+/// keeps the decision unambiguous and happens before the engine writes anything.
+fn ensure_resolutions_match_plan(
+    overrides: &BTreeMap<String, ConflictOption>,
+    plan: &UndoPlan,
+) -> Result<(), String> {
+    if overrides.is_empty() {
+        return Ok(());
+    }
+
+    // The conflicts are re-normalized so a path the engine rendered slightly
+    // differently still matches the key produced from the request.
+    let conflicted: BTreeSet<String> = plan
+        .conflicts
+        .iter()
+        .map(|conflict| {
+            normalize_conflict_key(&conflict.path)
+                .unwrap_or_else(|_| conflict.path.trim().to_string())
+        })
+        .collect();
+
+    for path in overrides.keys() {
+        if !conflicted.contains(path) {
+            let expected = if conflicted.is_empty() {
+                "none".to_string()
+            } else {
+                conflicted.iter().cloned().collect::<Vec<_>>().join(", ")
+            };
+            return Err(format!(
+                "resolution for {path:?} is not one of the plan's conflicted paths (expected: \
+                 {expected})"
+            ));
+        }
+    }
+
+    Ok(())
 }
 
 fn engine(storage: &Storage) -> Result<RecoveryEngine, String> {
@@ -1125,6 +1224,8 @@ mod tests {
             lock_holder_pid: Some(4242),
             lock_holder_age_ms: Some(1_500),
             lock_holder_owns_process: Some(false),
+            lock_holder_liveness: Some(LockLivenessDto::Dead),
+            lock_stale: true,
             latest_change_set_id: Some(5),
         };
 
@@ -1137,9 +1238,13 @@ mod tests {
         assert_eq!(json["lockHolderPid"], 4242);
         assert_eq!(json["lockHolderAgeMs"], 1_500);
         assert_eq!(json["lockHolderOwnsProcess"], false);
+        assert_eq!(json["lockHolderLiveness"], "dead");
+        assert_eq!(json["lockStale"], true);
         assert!(json.get("project_id").is_none());
         assert!(json.get("latest_change_set_id").is_none());
         assert!(json.get("lock_holder_pid").is_none());
+        assert!(json.get("lock_holder_liveness").is_none());
+        assert!(json.get("lock_stale").is_none());
     }
 
     #[test]
@@ -1157,6 +1262,8 @@ mod tests {
             lock_holder_pid: None,
             lock_holder_age_ms: None,
             lock_holder_owns_process: None,
+            lock_holder_liveness: None,
+            lock_stale: false,
             latest_change_set_id: None,
         };
 
@@ -1165,6 +1272,26 @@ mod tests {
         assert_eq!(json["lockHeld"], false);
         assert_eq!(json["lockHolderPid"], serde_json::Value::Null);
         assert_eq!(json["lockHolderAgeMs"], serde_json::Value::Null);
+        assert_eq!(json["lockHolderLiveness"], serde_json::Value::Null);
+        assert_eq!(json["lockStale"], false);
+    }
+
+    #[test]
+    fn lock_liveness_dto_uses_snake_case_values() {
+        for (liveness, expected) in [
+            (LockLivenessDto::Alive, "alive"),
+            (LockLivenessDto::Dead, "dead"),
+            (LockLivenessDto::Unknown, "unknown"),
+        ] {
+            assert_eq!(
+                serde_json::to_value(liveness).expect("serialises"),
+                serde_json::Value::String(expected.to_string())
+            );
+        }
+        assert_eq!(
+            LockLivenessDto::from(LockLiveness::Dead),
+            LockLivenessDto::Dead
+        );
     }
 
     #[test]
@@ -1278,6 +1405,91 @@ mod tests {
         }
 
         assert!(conflict_overrides(&[]).expect("no resolutions").is_empty());
+    }
+
+    fn plan_with_conflicts(paths: &[&str]) -> UndoPlan {
+        let mut plan = UndoPlan::new(Selection::ChangeSet { id: 5 }, 7, false);
+        plan.conflicts = paths
+            .iter()
+            .map(|path| ConflictInfo {
+                path: (*path).to_string(),
+                reason: "content modified outside AgentUndo".to_string(),
+                options: vec![ConflictOption::KeepCurrent, ConflictOption::RestoreAnyway],
+            })
+            .collect();
+        plan
+    }
+
+    #[test]
+    fn resolution_for_a_path_outside_the_plan_conflicts_is_rejected() {
+        let overrides = conflict_overrides(&[
+            RecoveryConflictResolutionDto {
+                path: "src/Other.rs".to_string(),
+                resolution: RecoveryConflictResolutionKind::KeepCurrent,
+            },
+            RecoveryConflictResolutionDto {
+                path: "src/b.rs".to_string(),
+                resolution: RecoveryConflictResolutionKind::RestoreAnyway,
+            },
+        ])
+        .expect("resolutions convert");
+        let plan = plan_with_conflicts(&["src/b.rs"]);
+
+        // The unmatched entry is rejected before the plan reaches the engine,
+        // so `allow_restore_anyway` can never overwrite the file it names.
+        let error = ensure_resolutions_match_plan(&overrides, &plan)
+            .expect_err("unmatched resolution is rejected");
+
+        assert_eq!(
+            error,
+            "resolution for \"src/Other.rs\" is not one of the plan's conflicted paths \
+             (expected: src/b.rs)"
+        );
+    }
+
+    #[test]
+    fn resolution_paths_are_compared_after_normalization() {
+        let overrides = conflict_overrides(&[RecoveryConflictResolutionDto {
+            path: " ./src/./b.rs ".to_string(),
+            resolution: RecoveryConflictResolutionKind::KeepCurrent,
+        }])
+        .expect("resolutions convert");
+        let plan = plan_with_conflicts(&["src/b.rs"]);
+
+        assert!(ensure_resolutions_match_plan(&overrides, &plan).is_ok());
+    }
+
+    #[test]
+    fn matching_resolutions_are_passed_to_the_engine() {
+        let overrides = conflict_overrides(&[
+            RecoveryConflictResolutionDto {
+                path: "src/b.rs".to_string(),
+                resolution: RecoveryConflictResolutionKind::RestoreAnyway,
+            },
+            RecoveryConflictResolutionDto {
+                path: "src/c.rs".to_string(),
+                resolution: RecoveryConflictResolutionKind::KeepCurrent,
+            },
+        ])
+        .expect("resolutions convert");
+        let plan = plan_with_conflicts(&["src/b.rs", "src/c.rs"]);
+
+        ensure_resolutions_match_plan(&overrides, &plan).expect("matching resolutions pass");
+        assert_eq!(overrides.len(), 2);
+        assert_eq!(
+            overrides.get("src/b.rs"),
+            Some(&ConflictOption::RestoreAnyway)
+        );
+    }
+
+    #[test]
+    fn no_resolutions_still_allows_the_global_restore_override() {
+        let overrides = conflict_overrides(&[]).expect("no resolutions");
+        let plan = plan_with_conflicts(&["src/b.rs"]);
+
+        // An empty resolution list keeps the legacy `allow_restore_anyway`
+        // behaviour: there is no per-file instruction to validate.
+        assert!(ensure_resolutions_match_plan(&overrides, &plan).is_ok());
     }
 
     #[test]

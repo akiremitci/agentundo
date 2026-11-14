@@ -19,7 +19,9 @@ import type {
     RecoveryScopeKind,
     RecoveryScopeRequestDto,
     RecoverySessionDto,
+    RecoveryStatusDto,
 } from '../ipc/types';
+import type { TranslationKey } from '../i18n';
 
 /** Scope chosen in the recovery controls. */
 export interface RecoveryScopeSelection {
@@ -222,6 +224,34 @@ export function formatLockAge(ageMs: number | null): string {
     const minutes = Math.floor(ageMs / 60_000);
     const seconds = Math.round((ageMs % 60_000) / 1000);
     return `${minutes}m ${seconds}s`;
+}
+
+/**
+ * Lock fields the staleness hint depends on.
+ */
+export type LockStatusView = Pick<
+    RecoveryStatusDto,
+    'lockHeld' | 'lockHolderLiveness' | 'lockStale'
+>;
+
+/**
+ * Translation key describing a lock that will not block the next recovery run.
+ *
+ * Returns `null` when no lock is present or the lock is healthy, so the status
+ * strip stays quiet in the normal case. A dead owner is reported explicitly
+ * because it explains why the lock will be taken over.
+ */
+export function lockLivenessHint(status: LockStatusView): TranslationKey | null {
+    if (!status.lockHeld) {
+        return null;
+    }
+    if (status.lockHolderLiveness === 'dead') {
+        return 'recovery.lockStaleOwnerDead';
+    }
+    if (status.lockStale) {
+        return 'recovery.lockStale';
+    }
+    return null;
 }
 
 /** Whether the user may press Apply. */
