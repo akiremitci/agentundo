@@ -21,7 +21,8 @@ use agentundo_core::{
 };
 use agentundo_recovery::{
     ApplyOptions, ApplyOutcome, ApplyResult, ConflictOption, EngineConfig, FileAction,
-    FileActionType, FileApplyResult, RecoveryEngine, RecoveryError, Selection, UndoPlan,
+    FileActionType, FileApplyResult, PlanFingerprint, RecoveryEngine, RecoveryError, Selection,
+    UndoPlan,
 };
 use agentundo_storage::{
     DataPaths, NewFileAction, NewRecoveryOperation, ProjectLock, RecoveryFileActionKind,
@@ -797,6 +798,121 @@ fn fingerprint_is_stable_and_tracks_state_changes() {
 
     let redo = harness.plan_redo(&selection);
     assert_ne!(first.fingerprint, redo.fingerprint);
+}
+
+/// Returns a copy of a plan with one file's target mode replaced, recomputing
+/// the fingerprint exactly as the planner does.
+fn plan_with_target_mode(plan: &UndoPlan, path: &str, mode: Option<u32>) -> UndoPlan {
+    let mut copy = plan.clone();
+    copy.file_actions
+        .get_mut(path)
+        .expect("planned action")
+        .target_mode = mode;
+    copy.fingerprint = PlanFingerprint::compute(&copy.selection, &copy.file_actions, copy.is_redo);
+    copy
+}
+
+#[test]
+fn fingerprint_binds_the_target_mode() {
+    let harness = Harness::new();
+    let change = harness.modified_state(
+        "config/.env",
+        harness.state(b"token=before", false, Some(0o600)),
+        harness.state(b"token=after", false, Some(0o600)),
+    );
+    let id = harness.record(vec![change], 100);
+    harness.write("config/.env", b"token=after");
+
+    let plan = harness.plan_undo(&harness.selection(id));
+    assert_eq!(
+        plan.get_action("config/.env").expect("action").target_mode,
+        Some(0o600)
+    );
+    let reviewed = plan.fingerprint.clone();
+
+    // Identical plans apart from the recorded permission bits must not share a
+    // fingerprint: widening 0o600 to 0o644, and dropping the mode entirely
+    // (legacy record), both change the reviewed value.
+    let wider = plan_with_target_mode(&plan, "config/.env", Some(0o644));
+    let legacy = plan_with_target_mode(&plan, "config/.env", None);
+    assert_ne!(reviewed, wider.fingerprint);
+    assert_ne!(reviewed, legacy.fingerprint);
+    assert_ne!(wider.fingerprint, legacy.fingerprint);
+    assert_ne!(
+        reviewed.as_string(),
+        wider.fingerprint.as_string(),
+        "the truncated display form must change too"
+    );
+
+    // Stability: the same plan content computed twice is identical.
+    let stable = plan_with_target_mode(&plan, "config/.env", Some(0o600));
+    assert_eq!(reviewed, stable.fingerprint);
+    assert_eq!(reviewed.as_string(), stable.fingerprint.as_string());
+
+    // Canonical encoding: the encoder masks to 0o7777, so file-type bits that
+    // leak into the value cannot fork the fingerprint from its masked form.
+    let masked = plan_with_target_mode(&plan, "config/.env", Some(0o600));
+    let unmasked = plan_with_target_mode(&plan, "config/.env", Some(0o10_0600));
+    assert_eq!(masked.fingerprint, unmasked.fingerprint);
+    // A setuid bit is a real recorded permission value (0o7777 includes 0o4000)
+    // and must stay distinguishable from the plain executable mode.
+    assert_ne!(
+        plan_with_target_mode(&plan, "config/.env", Some(0o4755)).fingerprint,
+        plan_with_target_mode(&plan, "config/.env", Some(0o755)).fingerprint
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn apply_binds_the_confirmation_to_the_target_mode() {
+    let harness = Harness::new();
+    let change = harness.modified_state(
+        "config/.env",
+        harness.state(b"token=before", false, Some(0o600)),
+        harness.state(b"token=after", false, Some(0o600)),
+    );
+    let id = harness.record(vec![change], 100);
+    harness.write("config/.env", b"token=after");
+
+    let plan = harness.plan_undo(&harness.selection(id));
+    let approved = plan.fingerprint.as_string();
+
+    // A tampered preview that would restore wider bits re-computes a different
+    // fingerprint, so the reviewed approval no longer authorises it.
+    let widened = plan_with_target_mode(&plan, "config/.env", Some(0o644));
+    assert_ne!(approved, widened.fingerprint.as_string());
+    let refused = harness
+        .engine
+        .apply_undo(
+            &widened,
+            &harness.root,
+            ApplyOptions {
+                expected_fingerprint: Some(approved.clone()),
+                ..ApplyOptions::default()
+            },
+        )
+        .expect("refuses without an engine error");
+    assert_eq!(refused.result, ApplyResult::Conflict);
+    assert_eq!(refused.operation_id, None);
+    assert_eq!(harness.read("config/.env"), b"token=after");
+    assert!(harness.history().is_empty());
+
+    // The reviewed plan still applies under its own fingerprint.
+    set_mode(&harness.root.join("config/.env"), 0o644);
+    let applied = harness
+        .engine
+        .apply_undo(
+            &plan,
+            &harness.root,
+            ApplyOptions {
+                expected_fingerprint: Some(approved),
+                ..ApplyOptions::default()
+            },
+        )
+        .expect("applies the reviewed plan");
+    assert_eq!(applied.result, ApplyResult::Applied, "{}", applied.message);
+    assert_eq!(harness.read("config/.env"), b"token=before");
+    assert_eq!(mode(&harness.root.join("config/.env")), 0o600);
 }
 
 #[test]
