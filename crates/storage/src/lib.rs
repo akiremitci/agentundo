@@ -39,7 +39,7 @@ pub use data_dir::{DataPaths, Platform, BLOBS_DIR_NAME, DATABASE_FILE_NAME, DATA
 pub use database::Database;
 pub use error::{StorageError, StorageResult};
 pub use migrations::{latest_version, MIGRATIONS};
-pub use project_lock::{LockHolderInfo, ProjectLock};
+pub use project_lock::{LockHolderInfo, LockLiveness, ProjectLock};
 pub use project_repository::SqliteProjectRepository;
 pub use recovery_journal::{
     NewFileAction, NewRecoveryOperation, RecoveryFileActionKind, RecoveryFileActionRecord,

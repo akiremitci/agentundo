@@ -24,17 +24,46 @@ pub struct FileState {
     /// Length of the file in bytes.
     pub size: u64,
     /// Whether the executable bit is set for the owner.
+    ///
+    /// This is the coarse, cross-platform view: it is the fallback recovery
+    /// uses when [`FileState::mode`] is `None`, because a boolean cannot
+    /// express permissions such as `0600`.
     pub executable: bool,
+    /// Unix permission bits (`0..=0o7777`) as observed on disk.
+    /// `None` means the permission bits were never recorded (legacy data).
+    pub mode: Option<u32>,
 }
 
 impl FileState {
-    /// Creates a file state value.
+    /// Creates a file state value without recorded permission bits.
+    ///
+    /// The mode stays `None`, which marks the state as "executable bit only";
+    /// call [`FileState::with_mode`] when the real permission bits are known.
     pub fn new(hash: ContentHash, size: u64, executable: bool) -> Self {
         Self {
             hash,
             size,
             executable,
+            mode: None,
         }
+    }
+
+    /// Records the Unix permission bits of the file.
+    ///
+    /// Only the permission bits are kept (`0o7777`): the file-type bits and any
+    /// platform-specific flags are not part of a file state, so a round trip
+    /// through storage restores permissions instead of raw `st_mode` values.
+    #[must_use]
+    pub fn with_mode(mut self, mode: u32) -> Self {
+        self.mode = Some(mode & 0o7777);
+        self
+    }
+
+    /// Returns the recorded permission bits, when they are known.
+    ///
+    /// The value is already masked to `0..=0o7777` by [`FileState::with_mode`].
+    pub fn recorded_mode(&self) -> Option<u32> {
+        self.mode
     }
 }
 
@@ -580,6 +609,21 @@ mod tests {
             .unwrap()
             .expect("modified");
         assert_eq!(modified.kind(), ChangeKind::Modified);
+    }
+
+    #[test]
+    fn permission_modes_are_optional_and_masked() {
+        let plain = FileState::new(ContentHash::from_bytes(b"x"), 1, false);
+        assert_eq!(plain.recorded_mode(), None);
+
+        // Only permission bits survive: file-type bits are dropped by the setter.
+        let recorded = plain.clone().with_mode(0o100_600);
+        assert_eq!(recorded.recorded_mode(), Some(0o600));
+        assert!(!recorded.executable);
+
+        // The mode participates in equality; callers that must ignore a
+        // permission-only difference compare content explicitly.
+        assert_ne!(recorded, plain.with_mode(0o644));
     }
 
     #[test]

@@ -42,7 +42,14 @@ const CHANGE_SET_COLUMNS: &str =
     "SELECT id, project_id, session_id, operation_id, created_at FROM change_sets";
 
 const FILE_CHANGE_COLUMNS: &str = "SELECT path, change_kind, before_hash, after_hash, \
-     before_size, after_size, before_executable, after_executable FROM file_changes";
+     before_size, after_size, before_executable, after_executable, \
+     before_mode, after_mode FROM file_changes";
+
+/// Highest permission bit combination a file state may record (`0o7777`).
+///
+/// The stored value is `st_mode & 0o7777`: setuid, setgid, sticky and the nine
+/// permission bits. File-type bits are never persisted.
+const MAX_FILE_MODE: u32 = 0o7777;
 
 /// Documented operation vocabulary shared by `operations.kind` and
 /// `operations.source`.
@@ -417,6 +424,8 @@ struct FileChangeRow {
     after_size: Option<i64>,
     before_executable: i64,
     after_executable: i64,
+    before_mode: Option<i64>,
+    after_mode: Option<i64>,
 }
 
 impl FileChangeRow {
@@ -430,6 +439,8 @@ impl FileChangeRow {
             after_size: row.get(5)?,
             before_executable: row.get(6)?,
             after_executable: row.get(7)?,
+            before_mode: row.get(8)?,
+            after_mode: row.get(9)?,
         })
     }
 }
@@ -444,6 +455,8 @@ struct NewFileChange {
     after_size: Option<i64>,
     before_executable: i64,
     after_executable: i64,
+    before_mode: Option<i64>,
+    after_mode: Option<i64>,
 }
 
 /// Converts one core file change into its row representation.
@@ -463,6 +476,8 @@ fn file_change_values(change: &FileChange) -> StorageResult<NewFileChange> {
         after_size: after.as_ref().map(|state| state.size),
         before_executable: before.as_ref().map_or(0, |state| state.executable),
         after_executable: after.as_ref().map_or(0, |state| state.executable),
+        before_mode: before.as_ref().and_then(|state| state.mode),
+        after_mode: after.as_ref().and_then(|state| state.mode),
     })
 }
 
@@ -471,6 +486,8 @@ struct StateValues {
     hash: String,
     size: i64,
     executable: i64,
+    /// Permission bits already masked to `0..=0o7777`, or `None` when legacy.
+    mode: Option<i64>,
 }
 
 fn state_values(state: &FileState) -> StorageResult<StateValues> {
@@ -480,6 +497,22 @@ fn state_values(state: &FileState) -> StorageResult<StateValues> {
             message: format!("file size is too large to record: {} bytes", state.size),
         })?,
         executable: i64::from(state.executable),
+        // `FileState::with_mode` masks the value, but the core type's field is
+        // public, so validate instead of trusting it here.
+        mode: state
+            .mode
+            .map(|mode| {
+                if mode > MAX_FILE_MODE {
+                    return Err(StorageError::InvalidInput {
+                        message: format!(
+                            "file permission mode {mode:#o} is out of range; \
+                             only the bits 0..=0o7777 may be recorded"
+                        ),
+                    });
+                }
+                Ok(i64::from(mode))
+            })
+            .transpose()?,
     })
 }
 
@@ -492,8 +525,9 @@ fn insert_file_change(
         .execute(
             "INSERT INTO file_changes
                 (change_set_id, path, change_kind, before_hash, after_hash,
-                 before_size, after_size, before_executable, after_executable)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                 before_size, after_size, before_executable, after_executable,
+                 before_mode, after_mode)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 change_set_row_id,
                 values.path,
@@ -504,6 +538,8 @@ fn insert_file_change(
                 values.after_size,
                 values.before_executable,
                 values.after_executable,
+                values.before_mode,
+                values.after_mode,
             ],
         )
         .map_err(|error| {
@@ -660,6 +696,7 @@ fn file_change_from_row(row: FileChangeRow) -> StorageResult<FileChange> {
         row.before_hash,
         row.before_size,
         row.before_executable,
+        row.before_mode,
         "before",
         &row.path,
     )?;
@@ -667,6 +704,7 @@ fn file_change_from_row(row: FileChangeRow) -> StorageResult<FileChange> {
         row.after_hash,
         row.after_size,
         row.after_executable,
+        row.after_mode,
         "after",
         &row.path,
     )?;
@@ -710,6 +748,7 @@ fn file_state_from_row(
     hash: Option<String>,
     size: Option<i64>,
     executable: i64,
+    mode: Option<i64>,
     side: &str,
     path: &str,
 ) -> StorageResult<Option<FileState>> {
@@ -719,6 +758,11 @@ fn file_state_from_row(
         if size.is_some() {
             return Err(StorageError::Corrupted {
                 message: format!("stored {side} size of {path} has no hash"),
+            });
+        }
+        if mode.is_some() {
+            return Err(StorageError::Corrupted {
+                message: format!("stored {side} mode of {path} has no hash"),
             });
         }
         return Ok(None);
@@ -745,7 +789,26 @@ fn file_state_from_row(
         }
     };
 
-    Ok(Some(FileState::new(hash, size, executable)))
+    // `NULL` keeps its meaning: the permission bits were never recorded (legacy
+    // data). A value outside the permission mask is reported instead of masked,
+    // because silently reading `0o644` for a corrupt `0o100644` would restore
+    // permissions the user never set.
+    let state = FileState::new(hash, size, executable);
+    match mode {
+        None => Ok(Some(state)),
+        Some(mode) => {
+            let mode = u32::try_from(mode)
+                .ok()
+                .filter(|mode| *mode <= MAX_FILE_MODE)
+                .ok_or_else(|| StorageError::Corrupted {
+                    message: format!(
+                        "stored {side} mode of {path} is out of range: {mode}; \
+                         expected 0..=0o7777"
+                    ),
+                })?;
+            Ok(Some(state.with_mode(mode)))
+        }
+    }
 }
 
 /// Normalizes a caller-supplied path into the portable stored form.
@@ -855,6 +918,10 @@ mod tests {
         )
     }
 
+    fn state_with_mode(content: &[u8], executable: bool, mode: u32) -> FileState {
+        state(content, executable).with_mode(mode)
+    }
+
     fn record_session(
         repository: &SqliteChangeRepository,
         agent: Option<&str>,
@@ -891,6 +958,144 @@ mod tests {
         repository
             .record_change_set(&change_set)
             .expect("records change set")
+    }
+
+    #[test]
+    fn permission_modes_round_trip_and_legacy_rows_read_as_none() {
+        let (database, repository) = repository();
+        store_snapshot(&database, b"secret");
+        store_snapshot(&database, b"tool");
+        let (session, operation) = record_session(&repository, Some("codex"));
+
+        // A recorded mode survives the write/read round trip, and the implicit
+        // executable flag is still derived from the recorded bits by the caller.
+        let change_set = ChangeSet::new(
+            project_id(),
+            session,
+            operation,
+            timestamp(20),
+            vec![
+                FileChange::modified(
+                    "src/secret.rs",
+                    state_with_mode(b"secret", false, 0o644),
+                    state_with_mode(b"secret", false, 0o600),
+                )
+                .expect("modified"),
+                FileChange::created("bin/tool", state_with_mode(b"tool", true, 0o750))
+                    .expect("created"),
+            ],
+        )
+        .expect("valid change set");
+        let id = repository.record_change_set(&change_set).expect("records");
+
+        let loaded = repository.change_set(id).expect("reads").expect("present");
+        let secret = &loaded.changes()[0];
+        assert_eq!(
+            secret.before().expect("before").recorded_mode(),
+            Some(0o644)
+        );
+        assert_eq!(secret.after().expect("after").recorded_mode(), Some(0o600));
+        let tool = &loaded.changes()[1];
+        assert_eq!(tool.before(), None, "an absent side records no mode");
+        assert_eq!(tool.after().expect("after").recorded_mode(), Some(0o750));
+        assert!(tool.after().expect("after").executable);
+
+        // A legacy row (written before migration 003) keeps NULL modes and is
+        // still readable; `mode == None` marks "permissions never recorded".
+        let legacy_before = store_snapshot(&database, b"legacy before");
+        let legacy_after = store_snapshot(&database, b"legacy after");
+        database
+            .with_connection(|connection| {
+                connection.execute(
+                    "INSERT INTO file_changes
+                        (change_set_id, path, change_kind, before_hash, after_hash,
+                         before_size, after_size, before_executable, after_executable)
+                     VALUES (?1, 'src/legacy.rs', 'modified', ?2, ?3, 13, 12, 0, 0)",
+                    params![id.get(), legacy_before.as_str(), legacy_after.as_str()],
+                )?;
+                Ok(())
+            })
+            .expect("legacy row");
+
+        let loaded = repository.change_set(id).expect("reads").expect("present");
+        let legacy = loaded
+            .changes()
+            .iter()
+            .find(|change| change.path() == Path::new("src/legacy.rs"))
+            .expect("legacy change");
+        assert_eq!(legacy.before().expect("before").recorded_mode(), None);
+        assert_eq!(legacy.after().expect("after").recorded_mode(), None);
+    }
+
+    #[test]
+    fn out_of_range_modes_are_reported_instead_of_masked() {
+        let (database, repository) = repository();
+        store_snapshot(&database, b"content");
+        let (session, operation) = record_session(&repository, Some("codex"));
+        let change_set = ChangeSet::new(
+            project_id(),
+            session,
+            operation,
+            timestamp(20),
+            vec![FileChange::created("src/lib.rs", state(b"content", false)).expect("created")],
+        )
+        .expect("valid change set");
+        let id = repository.record_change_set(&change_set).expect("records");
+
+        // File-type bits are not permission bits: `0o100644` is a raw `st_mode`
+        // that the repository never writes, so reading it must fail loudly
+        // rather than silently truncating to `0o644`.
+        database
+            .with_connection(|connection| {
+                connection.execute(
+                    "UPDATE file_changes SET after_mode = ?1 WHERE change_set_id = ?2",
+                    params![0o100_644, id.get()],
+                )?;
+                Ok(())
+            })
+            .expect("corrupts the row");
+
+        let error = repository
+            .change_set(id)
+            .expect_err("an out-of-range mode must be reported");
+        assert!(matches!(error, StorageError::Corrupted { .. }), "{error:?}");
+        let message = error.to_string();
+        assert!(message.contains("out of range"), "{message}");
+        assert!(message.contains("0o7777"), "{message}");
+    }
+
+    #[test]
+    fn out_of_range_modes_are_rejected_before_writing() {
+        let (database, repository) = repository();
+        store_snapshot(&database, b"content");
+        let (session, operation) = record_session(&repository, Some("codex"));
+
+        // `FileState::mode` is public, so a caller can bypass `with_mode`.
+        let mut state = state(b"content", false);
+        state.mode = Some(0o100_644);
+        let change_set = ChangeSet::new(
+            project_id(),
+            session,
+            operation,
+            timestamp(20),
+            vec![FileChange::created("src/lib.rs", state).expect("created")],
+        )
+        .expect("valid change set");
+
+        let error = repository
+            .record_change_set(&change_set)
+            .expect_err("an out-of-range mode must be rejected");
+        assert!(
+            matches!(error, StorageError::InvalidInput { .. }),
+            "{error:?}"
+        );
+        assert!(error.to_string().contains("out of range"), "{error}");
+
+        // Nothing was written: the transaction rolled back as a whole.
+        assert!(repository
+            .change_sets_for_project(project_id(), 10)
+            .expect("lists")
+            .is_empty());
     }
 
     #[test]
