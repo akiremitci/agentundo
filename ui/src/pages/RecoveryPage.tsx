@@ -38,6 +38,7 @@ import {
     hasRestoreAnyway,
     isScopeReady,
     isStalePlanOutcome,
+    lockLivenessHint,
     parseDiffPreview,
     RECOVERY_SCOPE_KINDS,
     truncateFingerprint,
@@ -147,6 +148,8 @@ export function RecoveryPage() {
     const agents = useMemo(() => collectAgentNames(sessions), [sessions]);
     const restoreAnyway = hasRestoreAnyway(resolutions);
     const abortSelected = hasAbort(resolutions);
+    /** Lock staleness hint, or `null` when the lock is free or healthy. */
+    const lockHint = status === null ? null : lockLivenessHint(status);
 
     const resetPlan = useCallback(() => {
         setPlan(null);
@@ -635,6 +638,11 @@ export function RecoveryPage() {
                             {status.lockHeld && status.lockHolderPid === null && (
                                 <p className="recovery-panel__hint">
                                     {t('recovery.lockHolderUnknown')}
+                                </p>
+                            )}
+                            {lockHint !== null && (
+                                <p className="recovery-panel__hint" role="status">
+                                    {t(lockHint)}
                                 </p>
                             )}
                             <dl className="recovery-status">

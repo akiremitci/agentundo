@@ -122,6 +122,9 @@ export const tr: Translations = {
         lockHolder: 'Kilit sahibi',
         lockHeldFor: 'kilitli süre',
         lockHolderUnknown: 'Proje kilidi var ancak kilidi tutan süreç belirlenemiyor.',
+        lockStale: 'Proje kilidi bayat; sonraki kurtarma çalışması kilidi devralacak.',
+        lockStaleOwnerDead:
+            'Proje kilidini tutan süreç artık yok; sonraki kurtarma çalışması kilidi devralacak.',
         planTitle: 'Plan önizlemesi',
         planSummary: 'Özet',
         planFingerprint: 'Parmak izi',

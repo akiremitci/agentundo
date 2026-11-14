@@ -52,7 +52,7 @@ const HASH_A = 'a'.repeat(64);
 const HASH_B = 'b'.repeat(64);
 const HASH_C = 'c'.repeat(64);
 
-function status(): RecoveryStatusDto {
+function status(overrides: Partial<RecoveryStatusDto> = {}): RecoveryStatusDto {
     return {
         projectId: 1,
         planned: 1,
@@ -66,7 +66,10 @@ function status(): RecoveryStatusDto {
         lockHolderPid: 4242,
         lockHolderAgeMs: 1500,
         lockHolderOwnsProcess: false,
+        lockHolderLiveness: 'alive',
+        lockStale: false,
         latestChangeSetId: 5,
+        ...overrides,
     };
 }
 
@@ -226,5 +229,28 @@ describe('RecoveryPage', () => {
         expect(await screen.findByText('Project locked')).toBeInTheDocument();
         expect(screen.getByText(/Lock holder: pid 4242/)).toBeInTheDocument();
         expect(screen.getByText(/1\.5s/)).toBeInTheDocument();
+    });
+
+    it('explains a stale lock and that the next run will take it over', async () => {
+        ipcMock.recoveryStatus.mockResolvedValue(
+            status({ lockHolderLiveness: 'dead', lockStale: true }),
+        );
+
+        renderPage();
+
+        expect(
+            await screen.findByText(
+                /The process holding the project lock is gone; the next recovery run will take the lock over\./,
+            ),
+        ).toBeInTheDocument();
+    });
+
+    it('keeps the status strip quiet for a healthy lock', async () => {
+        renderPage();
+
+        expect(await screen.findByText('Project locked')).toBeInTheDocument();
+        expect(screen.queryByText(/lock is stale/i)).not.toBeInTheDocument();
+        expect(screen.queryByText(/owning process is gone|holding the project lock is gone/i))
+            .not.toBeInTheDocument();
     });
 });

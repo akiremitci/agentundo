@@ -23,6 +23,7 @@ import {
     hasRestoreAnyway,
     isScopeReady,
     isStalePlanOutcome,
+    lockLivenessHint,
     parseDiffPreview,
     RECOVERY_SCOPE_KINDS,
     toConflictResolutions,
@@ -314,6 +315,48 @@ describe('formatLockAge', () => {
         expect(formatLockAge(250)).toBe('250ms');
         expect(formatLockAge(1500)).toBe('1.5s');
         expect(formatLockAge(125_000)).toBe('2m 5s');
+    });
+});
+
+describe('lockLivenessHint', () => {
+    it('stays quiet for a free or healthy lock', () => {
+        expect(
+            lockLivenessHint({ lockHeld: false, lockHolderLiveness: null, lockStale: false }),
+        ).toBeNull();
+        expect(
+            lockLivenessHint({
+                lockHeld: true,
+                lockHolderLiveness: 'alive',
+                lockStale: false,
+            }),
+        ).toBeNull();
+        expect(
+            lockLivenessHint({
+                lockHeld: true,
+                lockHolderLiveness: 'unknown',
+                lockStale: false,
+            }),
+        ).toBeNull();
+    });
+
+    it('names a stale lock that will be taken over', () => {
+        expect(
+            lockLivenessHint({
+                lockHeld: true,
+                lockHolderLiveness: 'unknown',
+                lockStale: true,
+            }),
+        ).toBe('recovery.lockStale');
+    });
+
+    it('says the owning process is gone when its liveness is dead', () => {
+        expect(
+            lockLivenessHint({
+                lockHeld: true,
+                lockHolderLiveness: 'dead',
+                lockStale: true,
+            }),
+        ).toBe('recovery.lockStaleOwnerDead');
     });
 });
 

@@ -121,6 +121,9 @@ export const en = {
         lockHolder: 'Lock holder',
         lockHeldFor: 'held for',
         lockHolderUnknown: 'The project lock is present but its holder cannot be identified.',
+        lockStale: 'The project lock is stale and the next recovery run will take it over.',
+        lockStaleOwnerDead:
+            'The process holding the project lock is gone; the next recovery run will take the lock over.',
         planTitle: 'Plan preview',
         planSummary: 'Summary',
         planFingerprint: 'Fingerprint',

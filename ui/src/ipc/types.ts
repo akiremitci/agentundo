@@ -247,6 +247,18 @@ export interface RecoveryStatusDto {
     lockHolderAgeMs: number | null;
     /** Whether the recorded pid belongs to this very process, when attributable. */
     lockHolderOwnsProcess: boolean | null;
+    /**
+     * Liveness of the recorded lock owner, when the lock is attributable.
+     *
+     * `null` means no lock is present or its content cannot be parsed.
+     */
+    lockHolderLiveness: 'alive' | 'dead' | 'unknown' | null;
+    /**
+     * Whether the next lock acquisition would take the lock over as stale.
+     *
+     * An unattributable lock is reported as not stale.
+     */
+    lockStale: boolean;
     /** Newest recorded change set of the project, when any. */
     latestChangeSetId: number | null;
 }
