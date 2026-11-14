@@ -30,8 +30,14 @@
 //! refuses the whole plan. A delete conflict is never carried out, because
 //! deleting content edited outside AgentUndo cannot be recovered.
 
-#![forbid(unsafe_code)]
+// `unsafe` is allowed only in the anchored filesystem layer, where it wraps the
+// POSIX `*at` syscalls and the Win32 handle calls. Every other module stays safe
+// code: the anchored layer hands out ordinary `File`/`OwnedFd`/handle values.
+#![deny(unsafe_code)]
 
+mod anchor;
+#[cfg(test)]
+mod anchored_tests;
 mod apply_result;
 mod engine;
 mod errors;
