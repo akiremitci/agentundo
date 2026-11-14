@@ -50,6 +50,11 @@ pub struct FileAction {
     /// `None` marks a legacy change whose bits were never recorded. The apply
     /// step then keeps the current bits of an existing file, and falls back to a
     /// private default for an absent one.
+    ///
+    /// The value is part of [`PlanFingerprint`]: an approval binds the reviewed
+    /// permissions as well as the reviewed content. A plan previewed with one
+    /// value cannot be applied after the recorded bits change, because the
+    /// fingerprint check fails and the plan must be previewed again.
     #[serde(default)]
     pub target_mode: Option<u32>,
     /// Whether the file already is in its target state.
@@ -189,12 +194,24 @@ pub enum ConflictOption {
 /// SHA-256 fingerprint of a plan.
 ///
 /// The fingerprint covers the serialized selection and, for every file sorted
-/// by path, `(path, current_hash, target_hash, action, is_redo)`. A file scope is
-/// normalized first, so `./src/a.rs` and `src/a.rs` produce the same scope hash.
-/// Re-planning against unchanged files therefore yields an identical
-/// fingerprint, while any content or scope change yields a different one. Apply
-/// binds its confirmation to this value through
+/// by path, `(path, current_hash, target_hash, action, target_mode, is_redo)`.
+/// The target mode is encoded from the *masked* value (`mode & 0o7777`) in a
+/// fixed four-digit octal form, so representation differences cannot fork the
+/// hash: a recorded `0o4755` and a stray unmasked `0o104755` both encode as
+/// `4755`, while `None` uses the same `-` sentinel as missing hashes. A file
+/// scope is normalized first, so `./src/a.rs` and `src/a.rs` produce the same
+/// scope hash. Re-planning against unchanged files therefore yields an
+/// identical fingerprint, while any content, permission or scope change yields
+/// a different one. Apply binds its confirmation to this value through
 /// [`ApplyOptions::expected_fingerprint`](crate::ApplyOptions::expected_fingerprint).
+///
+/// Backward compatibility: fingerprints persisted in
+/// `recovery_operations.fingerprint` are historical audit records. They are
+/// written from a plan computed in this process and are never recompared
+/// against a freshly computed fingerprint, so widening the covered tuple needs
+/// no migration. A plan previewed by an older build and applied by a build with
+/// this encoder simply fails the fingerprint check and must be planned again;
+/// that safe failure is intended.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PlanFingerprint {
     /// SHA-256 of the serialized selection.
@@ -217,11 +234,15 @@ impl PlanFingerprint {
         let mut hasher = Sha256::new();
         hasher.update([u8::from(is_redo)]);
         for (path, action) in file_actions {
+            // Every field is followed by a NUL separator, so concatenating two
+            // different tuples can never produce the same byte stream.
+            let target_mode = target_mode_field(action.target_mode);
             for field in [
                 path.as_str(),
                 action.current_hash.as_deref().unwrap_or("-"),
                 action.target_hash.as_deref().unwrap_or("-"),
                 action.action.as_str(),
+                target_mode.as_str(),
             ] {
                 hasher.update(field.as_bytes());
                 hasher.update([0u8]);
@@ -252,6 +273,21 @@ impl fmt::Display for PlanFingerprint {
             "scope:{},actions:{},redo:{}",
             self.scope_hash, self.action_hash, self.is_redo
         )
+    }
+}
+
+/// Encodes recorded permission bits into a stable fingerprint field.
+///
+/// The value is masked to `0o7777` again here, even though
+/// [`FileAction::target_mode`] is documented as already masked, so a hand-built
+/// plan or a future producer cannot fork the fingerprint by carrying stale
+/// file-type bits. The textual form is fixed-width four-digit octal, so the
+/// encoding depends only on the value and not on how it was written; `None`
+/// uses the same `-` sentinel as a missing hash.
+fn target_mode_field(mode: Option<u32>) -> String {
+    match mode {
+        Some(mode) => format!("{:04o}", mode & 0o7777),
+        None => "-".to_string(),
     }
 }
 
