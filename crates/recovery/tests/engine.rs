@@ -127,6 +127,30 @@ impl Harness {
             .expect("valid deleted change")
     }
 
+    /// Builds a [`FileState`] with real permission bits; `None` keeps the legacy
+    /// record that carries no mode.
+    fn state(&self, bytes: &[u8], executable: bool, mode_bits: Option<u32>) -> FileState {
+        let stored = self
+            .storage
+            .snapshots()
+            .expect("snapshot store")
+            .store_bytes(bytes)
+            .expect("stores snapshot");
+        let state = FileState::new(
+            stored.hash,
+            u64::try_from(bytes.len()).expect("size fits"),
+            executable,
+        );
+        match mode_bits {
+            Some(mode_bits) => state.with_mode(mode_bits),
+            None => state,
+        }
+    }
+
+    fn modified_state(&self, path: &str, before: FileState, after: FileState) -> FileChange {
+        FileChange::modified(path, before, after).expect("valid modified change")
+    }
+
     fn record(&self, changes: Vec<FileChange>, millis: i64) -> ChangeSetId {
         self.record_in(self.session, self.operation, changes, millis)
     }
@@ -230,6 +254,8 @@ fn planning_is_read_only() {
 
 #[test]
 fn undo_and_redo_round_trip_preserves_bytes_and_executable_bit() {
+    // The recorded states are legacy states without explicit bits. The file on
+    // disk is 0o755, so the legacy rule keeps those bits on undo and redo.
     let harness = Harness::new();
     let before = b"line one\r\nline two".to_vec();
     let after = b"line one\r\nLINE TWO\r\nline three".to_vec();
@@ -714,6 +740,7 @@ fn path_escape_is_rejected() {
             target_hash: None,
             expected_hash: None,
             target_executable: false,
+            target_mode: None,
             is_idempotent: false,
         },
     );
@@ -1268,4 +1295,384 @@ fn file_selection_normalizes_the_scope() {
         Selection::file_scope("../outside.txt"),
         Err(RecoveryError::PathEscape { .. })
     ));
+}
+
+// ---------------------------------------------------------------------------
+// M5: the recorded permission bits drive the restore, never a fixed 0o644/0o755.
+// ---------------------------------------------------------------------------
+
+#[cfg(unix)]
+#[test]
+fn recorded_private_mode_is_restored_without_widening() {
+    let harness = Harness::new();
+    let before = harness.state(b"token=before", false, Some(0o600));
+    let after = harness.state(b"token=after", false, Some(0o600));
+    let change = harness.modified_state("config/.env", before, after);
+    let id = harness.record(vec![change], 100);
+    harness.write("config/.env", b"token=after");
+    // The agent (or the user) left the file readable by group/other.
+    set_mode(&harness.root.join("config/.env"), 0o644);
+
+    let plan = harness.plan_undo(&harness.selection(id));
+    let action = plan.get_action("config/.env").expect("action");
+    assert_eq!(action.target_mode, Some(0o600));
+
+    let undo = harness.apply(&plan);
+    assert_eq!(undo.result, ApplyResult::Applied, "{}", undo.message);
+    assert_eq!(harness.read("config/.env"), b"token=before");
+    assert_eq!(mode(&harness.root.join("config/.env")), 0o600);
+
+    // Redo restores the same recorded 0o600 for the after state.
+    let redo = harness.plan_redo(&harness.selection(id));
+    assert_eq!(
+        redo.get_action("config/.env").expect("action").target_mode,
+        Some(0o600)
+    );
+    let redone = harness.apply_redo(&redo);
+    assert_eq!(redone.result, ApplyResult::Applied, "{}", redone.message);
+    assert_eq!(harness.read("config/.env"), b"token=after");
+    assert_eq!(mode(&harness.root.join("config/.env")), 0o600);
+}
+
+#[cfg(unix)]
+#[test]
+fn recorded_executable_mode_is_applied_and_setuid_is_dropped() {
+    let harness = Harness::new();
+    let changes = vec![
+        harness.modified_state(
+            "bin/tool.sh",
+            harness.state(b"#!/bin/sh\nexit 0\n", true, Some(0o755)),
+            harness.state(b"#!/bin/sh\nexit 1\n", true, Some(0o755)),
+        ),
+        harness.modified_state(
+            "bin/privileged.sh",
+            harness.state(b"#!/bin/sh\nprivileged\n", true, Some(0o4755)),
+            harness.state(b"#!/bin/sh\nprivileged v2\n", true, Some(0o4755)),
+        ),
+    ];
+    let id = harness.record(changes, 100);
+    harness.write("bin/tool.sh", b"#!/bin/sh\nexit 1\n");
+    harness.write("bin/privileged.sh", b"#!/bin/sh\nprivileged v2\n");
+    set_mode(&harness.root.join("bin/tool.sh"), 0o644);
+    set_mode(&harness.root.join("bin/privileged.sh"), 0o644);
+
+    let plan = harness.plan_undo(&harness.selection(id));
+    assert_eq!(
+        plan.get_action("bin/tool.sh").expect("action").target_mode,
+        Some(0o755)
+    );
+    assert_eq!(
+        plan.get_action("bin/privileged.sh")
+            .expect("action")
+            .target_mode,
+        Some(0o4755)
+    );
+
+    let outcome = harness.apply(&plan);
+    assert_eq!(outcome.result, ApplyResult::Applied, "{}", outcome.message);
+    assert_eq!(harness.read("bin/tool.sh"), b"#!/bin/sh\nexit 0\n");
+    assert_eq!(mode(&harness.root.join("bin/tool.sh")), 0o755);
+    // A recorded setuid bit is deliberately not re-created.
+    assert_eq!(mode(&harness.root.join("bin/privileged.sh")), 0o755);
+}
+
+#[cfg(unix)]
+#[test]
+fn legacy_record_keeps_the_existing_permission_bits() {
+    let harness = Harness::new();
+    let changes = vec![
+        harness.modified("a/private.txt", b"private before", b"private after", false),
+        harness.modified("a/shared.txt", b"shared before", b"shared after", false),
+    ];
+    let id = harness.record(changes, 100);
+    harness.write("a/private.txt", b"private after");
+    harness.write("a/shared.txt", b"shared after");
+    set_mode(&harness.root.join("a/private.txt"), 0o600);
+    set_mode(&harness.root.join("a/shared.txt"), 0o640);
+
+    let plan = harness.plan_undo(&harness.selection(id));
+    // Both states are legacy records without bits.
+    assert_eq!(
+        plan.get_action("a/private.txt")
+            .expect("action")
+            .target_mode,
+        None
+    );
+    assert_eq!(
+        plan.get_action("a/shared.txt").expect("action").target_mode,
+        None
+    );
+
+    let outcome = harness.apply(&plan);
+    assert_eq!(outcome.result, ApplyResult::Applied, "{}", outcome.message);
+    // Content is restored and the bits are neither widened nor narrowed.
+    assert_eq!(harness.read("a/private.txt"), b"private before");
+    assert_eq!(mode(&harness.root.join("a/private.txt")), 0o600);
+    assert_eq!(harness.read("a/shared.txt"), b"shared before");
+    assert_eq!(mode(&harness.root.join("a/shared.txt")), 0o640);
+}
+
+#[cfg(unix)]
+#[test]
+fn legacy_restore_of_an_absent_path_uses_a_private_default() {
+    let harness = Harness::new();
+    let changes = vec![
+        harness.created("src/plain.txt", b"plain body", false),
+        harness.created("src/tool.sh", b"#!/bin/sh\necho tool\n", true),
+    ];
+    let id = harness.record(changes, 100);
+    harness.write("src/plain.txt", b"plain body");
+    harness.write("src/tool.sh", b"#!/bin/sh\necho tool\n");
+
+    // Undo removes both created files.
+    let undo = harness.plan_undo(&harness.selection(id));
+    assert_eq!(
+        harness.apply(&undo).result,
+        ApplyResult::Applied,
+        "undo must remove the created files"
+    );
+    assert!(!harness.root.join("src/plain.txt").exists());
+    assert!(!harness.root.join("src/tool.sh").exists());
+
+    // Redo recreates them at absent paths from a legacy (bit-less) record.
+    let redo = harness.plan_redo(&harness.selection(id));
+    assert_eq!(
+        redo.get_action("src/plain.txt")
+            .expect("action")
+            .target_mode,
+        None
+    );
+    assert!(
+        !redo
+            .get_action("src/plain.txt")
+            .expect("action")
+            .target_executable
+    );
+    assert!(
+        redo.get_action("src/tool.sh")
+            .expect("action")
+            .target_executable
+    );
+
+    let outcome = harness.apply_redo(&redo);
+    assert_eq!(outcome.result, ApplyResult::Applied, "{}", outcome.message);
+    assert_eq!(harness.read("src/plain.txt"), b"plain body");
+    assert_eq!(mode(&harness.root.join("src/plain.txt")), 0o600);
+    assert_eq!(harness.read("src/tool.sh"), b"#!/bin/sh\necho tool\n");
+    assert_eq!(mode(&harness.root.join("src/tool.sh")), 0o700);
+}
+
+#[cfg(unix)]
+#[test]
+fn rollback_restores_the_previous_permission_bits() {
+    let harness = Harness::new();
+    let changes = vec![
+        harness.modified("a/first.txt", b"first-before", b"first-after", false),
+        harness.modified("b/second.txt", b"second-before", b"second-after", false),
+    ];
+    let id = harness.record(changes, 100);
+    harness.write("a/first.txt", b"first-after");
+    harness.write("b/second.txt", b"second-after");
+    set_mode(&harness.root.join("a/first.txt"), 0o640);
+    set_mode(&harness.root.join("b/second.txt"), 0o600);
+
+    // The same fault injection as `a_journal_write_failure_rolls_the_batch_back`:
+    // the first file is already rewritten when the journal update of the second
+    // file fails, so the rollback must put the pre-operation bits back.
+    harness
+        .storage
+        .database()
+        .with_connection(|connection| {
+            connection.execute_batch(
+                "CREATE TRIGGER injected_journal_failure
+                 BEFORE UPDATE ON recovery_file_actions
+                 WHEN NEW.path = 'b/second.txt'
+                 BEGIN
+                     SELECT RAISE(ABORT, 'injected journal failure');
+                 END;",
+            )?;
+            Ok(())
+        })
+        .expect("installs the fault injection trigger");
+
+    let plan = harness.plan_undo(&harness.selection(id));
+    let outcome = harness.apply(&plan);
+    assert!(
+        matches!(
+            outcome.result,
+            ApplyResult::RolledBack | ApplyResult::Failed
+        ),
+        "{}",
+        outcome.message
+    );
+
+    assert_eq!(harness.read("a/first.txt"), b"first-after");
+    assert_eq!(mode(&harness.root.join("a/first.txt")), 0o640);
+    assert_eq!(harness.read("b/second.txt"), b"second-after");
+    assert_eq!(mode(&harness.root.join("b/second.txt")), 0o600);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_failed_write_leaves_no_temp_file_and_keeps_the_destination_bits() {
+    let harness = Harness::new();
+    let changes = vec![
+        harness.modified("a/first.txt", b"first-before", b"first-after", false),
+        harness.modified("b/second.txt", b"second-before", b"second-after", false),
+    ];
+    let id = harness.record(changes, 100);
+    harness.write("a/first.txt", b"first-after");
+    harness.write("b/second.txt", b"second-after");
+    set_mode(&harness.root.join("a/first.txt"), 0o600);
+    set_mode(&harness.root.join("b/second.txt"), 0o640);
+
+    // A read-only directory makes the atomic write of the second file fail.
+    set_mode(&harness.root.join("b"), 0o500);
+    let plan = harness.plan_undo(&harness.selection(id));
+    let outcome = harness.apply(&plan);
+    set_mode(&harness.root.join("b"), 0o755);
+
+    assert_eq!(
+        outcome.result,
+        ApplyResult::RolledBack,
+        "{}",
+        outcome.message
+    );
+
+    for directory in ["a", "b"] {
+        let leftovers: Vec<String> = fs::read_dir(harness.root.join(directory))
+            .expect("reads the directory")
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".agentundo-tmp-"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "leftover temp files in {directory}: {leftovers:?}"
+        );
+    }
+    // The destination that could not be written keeps its content and bits.
+    assert_eq!(harness.read("b/second.txt"), b"second-after");
+    assert_eq!(mode(&harness.root.join("b/second.txt")), 0o640);
+    // The rolled-back file was restored to its pre-operation bits.
+    assert_eq!(harness.read("a/first.txt"), b"first-after");
+    assert_eq!(mode(&harness.root.join("a/first.txt")), 0o600);
+}
+
+#[cfg(unix)]
+#[test]
+fn undo_and_redo_leave_the_parent_directory_mode_untouched() {
+    let harness = Harness::new();
+    let change = harness.modified_state(
+        "nested/dir/file.txt",
+        harness.state(b"before", false, Some(0o600)),
+        harness.state(b"after", false, Some(0o600)),
+    );
+    let id = harness.record(vec![change], 100);
+    harness.write("nested/dir/file.txt", b"after");
+    set_mode(&harness.root.join("nested/dir/file.txt"), 0o600);
+    set_mode(&harness.root.join("nested/dir"), 0o750);
+
+    let undo = harness.plan_undo(&harness.selection(id));
+    assert_eq!(harness.apply(&undo).result, ApplyResult::Applied);
+    assert_eq!(mode(&harness.root.join("nested/dir")), 0o750);
+    assert_eq!(mode(&harness.root.join("nested/dir/file.txt")), 0o600);
+
+    let redo = harness.plan_redo(&harness.selection(id));
+    assert_eq!(harness.apply_redo(&redo).result, ApplyResult::Applied);
+    assert_eq!(mode(&harness.root.join("nested/dir")), 0o750);
+    assert_eq!(mode(&harness.root.join("nested/dir/file.txt")), 0o600);
+}
+
+#[cfg(unix)]
+#[test]
+fn disabled_permission_preservation_never_widens_the_restored_file() {
+    let harness = Harness::new();
+    let change = harness.modified_state(
+        "src/app.txt",
+        harness.state(b"before", false, Some(0o644)),
+        harness.state(b"after", false, Some(0o644)),
+    );
+    let id = harness.record(vec![change], 100);
+    harness.write("src/app.txt", b"after");
+    set_mode(&harness.root.join("src/app.txt"), 0o644);
+
+    let engine = RecoveryEngine::new(&harness.storage)
+        .expect("engine")
+        .with_config(EngineConfig {
+            preserve_permissions: false,
+            ..EngineConfig::default()
+        });
+
+    let plan = engine
+        .plan_undo(&harness.selection(id), &harness.root)
+        .expect("plans undo");
+    let outcome = engine
+        .apply_undo(&plan, &harness.root, ApplyOptions::default())
+        .expect("applies undo");
+
+    assert_eq!(outcome.result, ApplyResult::Applied, "{}", outcome.message);
+    assert_eq!(harness.read("src/app.txt"), b"before");
+    // The temporary file is created 0o600 and its bits stay untouched.
+    assert_eq!(mode(&harness.root.join("src/app.txt")), 0o600);
+}
+
+// ---------------------------------------------------------------------------
+// MINOR-1: a non-empty override map is authoritative.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn non_empty_overrides_disable_the_global_restore_anyway_fallback() {
+    let harness = Harness::new();
+    let changes = vec![
+        harness.modified("src/listed.txt", b"listed-before", b"listed-after", false),
+        harness.modified(
+            "src/unlisted.txt",
+            b"unlisted-before",
+            b"unlisted-after",
+            false,
+        ),
+    ];
+    let id = harness.record(changes, 100);
+    harness.write("src/listed.txt", b"manual listed edit");
+    harness.write("src/unlisted.txt", b"manual unlisted edit");
+
+    let plan = harness.plan_undo(&harness.selection(id));
+    assert!(plan.has_conflict_for("src/listed.txt"));
+    assert!(plan.has_conflict_for("src/unlisted.txt"));
+
+    let outcome = harness
+        .engine
+        .apply_undo(
+            &plan,
+            &harness.root,
+            ApplyOptions {
+                overrides: BTreeMap::from([(
+                    "src/listed.txt".to_string(),
+                    ConflictOption::RestoreAnyway,
+                )]),
+                allow_restore_anyway: true,
+                ..ApplyOptions::default()
+            },
+        )
+        .expect("applies the plan");
+
+    assert_eq!(outcome.result, ApplyResult::Applied, "{}", outcome.message);
+    // The listed file follows its explicit resolution ...
+    assert_eq!(
+        outcome.file_results.get("src/listed.txt"),
+        Some(&FileApplyResult::Applied)
+    );
+    assert_eq!(harness.read("src/listed.txt"), b"listed-before");
+    // ... while the unlisted file is kept, despite the global fallback.
+    assert_eq!(
+        outcome.file_results.get("src/unlisted.txt"),
+        Some(&FileApplyResult::Skipped)
+    );
+    assert_eq!(harness.read("src/unlisted.txt"), b"manual unlisted edit");
+
+    let history = harness.history();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].file_actions.len(), 1);
+    assert_eq!(history[0].file_actions[0].path, "src/listed.txt");
 }

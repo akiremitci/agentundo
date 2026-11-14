@@ -45,6 +45,13 @@ pub struct FileAction {
     pub expected_hash: Option<String>,
     /// Executable bit that the restored file must have.
     pub target_executable: bool,
+    /// Permission bits recorded for the restored state, masked to `0o7777`.
+    ///
+    /// `None` marks a legacy change whose bits were never recorded. The apply
+    /// step then keeps the current bits of an existing file, and falls back to a
+    /// private default for an absent one.
+    #[serde(default)]
+    pub target_mode: Option<u32>,
     /// Whether the file already is in its target state.
     pub is_idempotent: bool,
 }
