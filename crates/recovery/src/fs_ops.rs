@@ -14,19 +14,24 @@
 //! checked once more against the canonical project root as defence in depth.
 //!
 //! Writes go to a temporary file in the destination directory, are fsynced,
-//! given their final permission bits and then renamed into place, so a crash
-//! never leaves a half-written file.
+//! verified and only then renamed into place, so a crash never leaves a
+//! half-written file.
 //!
-//! The temporary file is always created `0o600`: group and other can never read
-//! a restored file, not even for the moment between write and rename. The final
-//! bits are resolved by [`resolve_restore_mode`], which never widens a legacy
-//! file and never re-creates setuid/setgid/sticky bits.
+//! The temporary file is created `0o600` and keeps exactly those bits for its
+//! whole lifetime: the final mode is applied to the **destination**, after the
+//! rename. A crash can therefore never leave a world-readable temporary file
+//! behind, and a restore never widens permissions at any intermediate step. The
+//! final bits are resolved by [`resolve_restore_mode`], which never widens a
+//! legacy file and never re-creates setuid/setgid/sticky bits.
 
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+
+#[cfg(test)]
+use std::cell::RefCell;
 
 use agentundo_core::ContentHash;
 
@@ -225,22 +230,96 @@ pub(crate) fn resolve_restore_mode(
     }
 }
 
+/// Failure of an atomic write, split by whether the destination was replaced.
+///
+/// The distinction matters to the caller: before the rename the destination
+/// still holds its previous content and bits, so the write can simply be
+/// reported as failed. After the rename the destination already holds the new
+/// content, so the engine must journal the change before reporting the error,
+/// otherwise the batch rollback could not restore the previous state.
+#[derive(Debug)]
+pub(crate) enum AtomicWriteError {
+    /// The write failed before the rename; the destination is untouched.
+    NotPublished(io::Error),
+    /// The rename succeeded but the final permission bits could not be applied:
+    /// the destination holds the new content with the private `0o600` bits.
+    ModeNotApplied(io::Error),
+    /// The rename and the final bits succeeded, but fsyncing them failed: the
+    /// destination holds the new content and bits, their durability is unknown.
+    NotDurable(io::Error),
+}
+
+impl std::fmt::Display for AtomicWriteError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotPublished(source) => write!(formatter, "{source}"),
+            Self::ModeNotApplied(source) => {
+                write!(formatter, "{source} (the destination was already replaced)")
+            }
+            Self::NotDurable(source) => write!(
+                formatter,
+                "{source} (the destination was already replaced and may not be durable)"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for AtomicWriteError {}
+
+impl AtomicWriteError {
+    /// Returns whether the destination already holds the new content.
+    pub(crate) fn is_published(&self) -> bool {
+        !matches!(self, Self::NotPublished(_))
+    }
+
+    /// Returns the underlying I/O error.
+    pub(crate) fn into_io(self) -> io::Error {
+        match self {
+            Self::NotPublished(source)
+            | Self::ModeNotApplied(source)
+            | Self::NotDurable(source) => source,
+        }
+    }
+}
+
 /// Writes `bytes` to `path` atomically.
 ///
-/// The temporary file is created `0o600` in the destination directory and
-/// fsynced. Only when the bytes are safely on disk is the resolved final mode
-/// applied to it and the file renamed over `path`, so group and other can never
-/// read a restored file at any point. `final_mode` of `None` keeps the `0o600`
-/// bits the temporary file was created with; it never widens them.
+/// The sequence is fixed and must not be reordered:
 ///
-/// On any error the temporary file is removed and the destination keeps its own
-/// content and bits. The caller must verify the resulting hash afterwards.
-pub(crate) fn atomic_write(path: &Path, bytes: &[u8], final_mode: Option<u32>) -> io::Result<()> {
+/// 1. The temporary file is created `0o600` in the destination directory, the
+///    bytes are written and the file is fsynced. The temporary file carries
+///    exactly `0o600` for its whole lifetime: nothing ever widens it, so a
+///    crash in any later window cannot leave a readable temporary file behind
+///    (the crash path cannot run the in-process cleanup guard).
+/// 2. The staged file is read back and compared with `expected` (or, when that
+///    is `None`, with the hash of `bytes`). A mismatch aborts here, while the
+///    destination is still untouched: strictly stronger than verifying after
+///    the rename.
+/// 3. The temporary file is renamed over `path`. From this point the
+///    destination is the real file and the cleanup guard must never remove it.
+/// 4. `final_mode` is applied to the destination and fsynced through the handle
+///    opened in step 1, so the bits are durable even when the final mode denies
+///    every later open (for example a recorded `0o000`). The directory is
+///    fsynced last.
+///
+/// `final_mode` of `None` keeps the `0o600` bits the temporary file was created
+/// with; it never widens them.
+///
+/// On [`AtomicWriteError::NotPublished`] the destination keeps its own content
+/// and bits and the temporary file is removed. A post-rename failure is
+/// reported as an error instead of being swallowed, so the caller can roll the
+/// batch back.
+pub(crate) fn atomic_write(
+    path: &Path,
+    bytes: &[u8],
+    expected: Option<&ContentHash>,
+    final_mode: Option<u32>,
+) -> Result<(), AtomicWriteError> {
     let parent = path.parent().ok_or_else(|| {
-        io::Error::new(
+        AtomicWriteError::NotPublished(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("path has no parent directory: {}", path.display()),
-        )
+        ))
     })?;
 
     let temp_path = parent.join(format!(
@@ -257,18 +336,59 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8], final_mode: Option<u32>) -
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let mut file = options.open(&temp_path)?;
-    file.write_all(bytes)?;
-    file.flush()?;
-    file.sync_all()?;
-    drop(file);
+    let mut file = options
+        .open(&temp_path)
+        .map_err(AtomicWriteError::NotPublished)?;
+    file.write_all(bytes)
+        .map_err(AtomicWriteError::NotPublished)?;
+    file.flush().map_err(AtomicWriteError::NotPublished)?;
+    file.sync_all().map_err(AtomicWriteError::NotPublished)?;
 
-    if let Some(mode) = final_mode {
-        apply_mode(&temp_path, mode)?;
+    // Verify the staged bytes while the temporary file is still `0o600` and
+    // therefore readable: the destination is not touched on a mismatch.
+    let staged = fs::read(&temp_path).map_err(AtomicWriteError::NotPublished)?;
+    let expected_hash = match expected {
+        Some(hash) => hash.clone(),
+        None => ContentHash::from_bytes(bytes),
+    };
+    if ContentHash::from_bytes(&staged) != expected_hash {
+        return Err(AtomicWriteError::NotPublished(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "staged content for {} does not match the expected hash",
+                path.display()
+            ),
+        )));
     }
 
-    fs::rename(&temp_path, path)?;
+    // A Windows host cannot rename a file that is still open without delete
+    // sharing, and permission bits are a no-op there anyway.
+    #[cfg(not(unix))]
+    drop(file);
+
+    #[cfg(test)]
+    if !before_rename_hook(&temp_path) {
+        return Err(AtomicWriteError::NotPublished(io::Error::other(
+            "the rename was aborted by the test hook",
+        )));
+    }
+
+    fs::rename(&temp_path, path).map_err(AtomicWriteError::NotPublished)?;
+    // The rename has happened: `path` is the real file now, so the guard must
+    // never delete it, whatever happens next.
     guard.persist();
+
+    #[cfg(unix)]
+    if let Some(mode) = final_mode {
+        apply_mode(path, mode).map_err(AtomicWriteError::ModeNotApplied)?;
+        // The handle was opened before the chmod and still refers to the same
+        // inode, so the new bits can be flushed without reopening a file that
+        // may no longer grant any access.
+        file.sync_all().map_err(AtomicWriteError::NotDurable)?;
+    }
+    #[cfg(not(unix))]
+    let _ = final_mode;
+
     sync_directory(parent);
     Ok(())
 }
@@ -305,6 +425,32 @@ pub(crate) fn sync_directory(path: &Path) {
     }
     #[cfg(not(unix))]
     let _ = path;
+}
+
+#[cfg(test)]
+type BeforeRenameHook = Box<dyn Fn(&Path) -> bool>;
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only hook called with the staged path immediately before the
+    /// rename. Returning `false` aborts the rename, so a test can observe the
+    /// temporary file's bits without publishing anything.
+    static BEFORE_RENAME_HOOK: RefCell<Option<BeforeRenameHook>> = RefCell::new(None);
+}
+
+/// Runs the installed pre-rename hook, defaulting to "proceed".
+#[cfg(test)]
+fn before_rename_hook(path: &Path) -> bool {
+    BEFORE_RENAME_HOOK.with(|slot| match slot.borrow().as_ref() {
+        Some(hook) => hook(path),
+        None => true,
+    })
+}
+
+/// Installs or clears the pre-rename hook of the current thread.
+#[cfg(test)]
+pub(crate) fn set_before_rename_hook(hook: Option<BeforeRenameHook>) {
+    BEFORE_RENAME_HOOK.with(|slot| *slot.borrow_mut() = hook);
 }
 
 #[cfg(unix)]
@@ -399,7 +545,7 @@ mod tests {
         let path = temp.path().join("restored.txt");
         fs::write(&path, b"old").expect("writes the old content");
 
-        atomic_write(&path, b"new", Some(0o640)).expect("writes atomically");
+        atomic_write(&path, b"new", None, Some(0o640)).expect("writes atomically");
 
         assert_eq!(fs::read(&path).expect("reads"), b"new".to_vec());
         assert_eq!(current_mode(&path).expect("mode"), Some(0o640));
@@ -412,9 +558,88 @@ mod tests {
         let path = temp.path().join("restored.txt");
         fs::write(&path, b"old").expect("writes the old content");
 
-        atomic_write(&path, b"new", None).expect("writes atomically");
+        atomic_write(&path, b"new", None, None).expect("writes atomically");
 
         assert_eq!(current_mode(&path).expect("mode"), Some(0o600));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_can_publish_a_file_without_any_access_bit() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().expect("temp dir");
+        let path = temp.path().join("restored.txt");
+        fs::write(&path, b"old").expect("writes the old content");
+
+        // A recorded `0o000` mode must not turn a correct write into a failure:
+        // the durability fsync uses the handle opened before the chmod.
+        let expected = ContentHash::from_bytes(b"new");
+        atomic_write(&path, b"new", Some(&expected), Some(0o000)).expect("writes atomically");
+        assert_eq!(current_mode(&path).expect("mode"), Some(0o000));
+
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("restores access");
+        assert_eq!(fs::read(&path).expect("reads"), b"new".to_vec());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_refuses_to_publish_content_that_does_not_match() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let path = temp.path().join("restored.txt");
+        fs::write(&path, b"old").expect("writes the old content");
+
+        let wrong = ContentHash::from_bytes(b"something else");
+        let error = atomic_write(&path, b"new", Some(&wrong), Some(0o644))
+            .expect_err("the staged content must be verified");
+
+        assert!(!error.is_published(), "the rename must not have happened");
+        assert_eq!(current_mode(&path).expect("mode"), Some(0o644));
+        assert_eq!(fs::read(&path).expect("reads"), b"old".to_vec());
+        assert!(temp_files(temp.path()).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_staged_file_keeps_private_bits_until_the_rename() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().expect("temp dir");
+        let path = temp.path().join("restored.txt");
+        fs::write(&path, b"old").expect("writes the old content");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).expect("sets the old mode");
+
+        // The hook runs at the exact instant of the rename and aborts it, so
+        // the staged file can be inspected without publishing anything. If the
+        // chmod ever moves back before the rename, the observed bits widen and
+        // this test fails.
+        let observed = std::rc::Rc::new(RefCell::new(Vec::new()));
+        let recorder = std::rc::Rc::clone(&observed);
+        set_before_rename_hook(Some(Box::new(move |staged: &Path| {
+            recorder
+                .borrow_mut()
+                .push(current_mode(staged).expect("mode").expect("unix"));
+            false
+        })));
+        let error = atomic_write(&path, b"new", None, Some(0o777));
+        set_before_rename_hook(None);
+
+        assert!(!error
+            .expect_err("the hook aborted the rename")
+            .is_published());
+        let observed = observed.borrow();
+        assert_eq!(observed.len(), 1, "the hook must run exactly once");
+        assert_eq!(
+            observed[0] & 0o777,
+            0o600,
+            "the staged file carried {:#o} before the rename",
+            observed[0]
+        );
+
+        // Nothing was published and no temporary file was left behind.
+        assert_eq!(fs::read(&path).expect("reads"), b"old".to_vec());
+        assert_eq!(current_mode(&path).expect("mode"), Some(0o640));
+        assert!(temp_files(temp.path()).is_empty());
     }
 
     #[cfg(unix)]
@@ -430,16 +655,23 @@ mod tests {
         fs::set_permissions(&destination, fs::Permissions::from_mode(0o750))
             .expect("sets the directory mode");
 
-        atomic_write(&destination, b"bytes", Some(0o600)).expect_err("the rename must fail");
+        let error = atomic_write(&destination, b"bytes", None, Some(0o600))
+            .expect_err("the rename must fail");
+        assert!(!error.is_published());
         assert!(destination.is_dir());
 
-        let leftovers: Vec<_> = fs::read_dir(temp.path())
+        assert!(temp_files(temp.path()).is_empty());
+        assert_eq!(current_mode(&destination).expect("mode"), Some(0o750));
+    }
+
+    /// Names of the leftover temporary files in `directory`.
+    #[cfg(unix)]
+    fn temp_files(directory: &Path) -> Vec<String> {
+        fs::read_dir(directory)
             .expect("reads the directory")
             .filter_map(|entry| entry.ok())
             .map(|entry| entry.file_name().to_string_lossy().into_owned())
             .filter(|name| name.starts_with(".agentundo-tmp-"))
-            .collect();
-        assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
-        assert_eq!(current_mode(&destination).expect("mode"), Some(0o750));
+            .collect()
     }
 }

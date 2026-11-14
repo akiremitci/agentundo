@@ -1514,6 +1514,42 @@ fn rollback_restores_the_previous_permission_bits() {
 
 #[cfg(unix)]
 #[test]
+fn a_recorded_mode_without_owner_read_is_applied_and_still_succeeds() {
+    let harness = Harness::new();
+    // The recorded target mode is `0o000`: the destination becomes unreadable
+    // for its own owner the moment the restore is complete.
+    let change = harness.modified_state(
+        "src/secret.txt",
+        harness.state(b"before", false, Some(0o000)),
+        harness.state(b"after", false, Some(0o600)),
+    );
+    let id = harness.record(vec![change], 100);
+    harness.write("src/secret.txt", b"after");
+    set_mode(&harness.root.join("src/secret.txt"), 0o600);
+
+    let plan = harness.plan_undo(&harness.selection(id));
+    let outcome = harness.apply(&plan);
+
+    // A correct restore must not be reported as a verification failure just
+    // because the destination can no longer be read back.
+    assert_eq!(outcome.result, ApplyResult::Applied, "{}", outcome.message);
+    assert_eq!(
+        outcome.file_results.get("src/secret.txt"),
+        Some(&FileApplyResult::Applied)
+    );
+    assert_eq!(mode(&harness.root.join("src/secret.txt")), 0o000);
+
+    // Restore access only to prove the bytes: the content was verified before
+    // the rename, while the staged file was still `0o600`.
+    set_mode(&harness.root.join("src/secret.txt"), 0o600);
+    assert_eq!(harness.read("src/secret.txt"), b"before");
+
+    let operation = &harness.history()[0];
+    assert_eq!(operation.status, RecoveryOperationStatus::Applied);
+}
+
+#[cfg(unix)]
+#[test]
 fn a_failed_write_leaves_no_temp_file_and_keeps_the_destination_bits() {
     let harness = Harness::new();
     let changes = vec![
