@@ -1145,7 +1145,13 @@ impl From<&ConflictInfo> for RecoveryPlanConflictDto {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use agentundo_core::{ChangeSet, FileChange, FileState, SnapshotStore};
     use agentundo_recovery::FileActionType;
+    use agentundo_storage::DataPaths;
 
     use super::*;
 
@@ -1727,5 +1733,636 @@ mod tests {
             conflict_option_str(ConflictOption::RestoreAnyway),
             "restore_anyway"
         );
+    }
+
+    // --- End-to-end IPC tests -------------------------------------------------
+    //
+    // The tests below drive the real command implementations (`plan_for` and
+    // `apply_for`) against a real SQLite store and a real project directory on
+    // disk, so the whole IPC boundary is exercised: scope resolution, plan
+    // projection, fingerprint round trip, journal writes and file writes.
+    //
+    // `tempfile` is not a dev-dependency of this crate and adding one is out of
+    // scope, so the fixture owns a uniquely named directory below the platform
+    // temp dir and deletes it on drop.
+
+    /// Self-cleaning temporary directory used by the end-to-end tests.
+    struct TestRoot {
+        /// Directory removed when the fixture is dropped.
+        path: PathBuf,
+    }
+
+    impl TestRoot {
+        /// Creates a fresh, uniquely named directory for one test.
+        fn new(label: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "agentundo-ipc-{label}-{}-{}",
+                std::process::id(),
+                COUNTER.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).expect("creates the temporary directory");
+            Self { path }
+        }
+    }
+
+    impl Drop for TestRoot {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    /// Real storage plus a real project directory wired like the desktop app.
+    struct IpcFixture {
+        /// Kept alive so the directory outlives the storage handle.
+        _temp: TestRoot,
+        /// Registered project root that the commands read and write.
+        root: PathBuf,
+        /// Storage opened on a real SQLite database in the temp dir.
+        storage: Storage,
+        /// Identifier of the registered project.
+        project_id: i64,
+        /// Next change set timestamp, so recorded order is deterministic.
+        next_millis: i64,
+    }
+
+    impl IpcFixture {
+        /// Creates the data directory, the project directory and registers it.
+        fn new() -> Self {
+            let temp = TestRoot::new("e2e");
+            let root = temp.path.join("project");
+            fs::create_dir_all(root.join("src")).expect("creates the project directory");
+            let paths = DataPaths::from_root(temp.path.join("data")).expect("data paths");
+            let storage = Storage::open(paths).expect("opens storage");
+            let project = storage.projects().register(&root, None).expect("registers");
+            Self {
+                _temp: temp,
+                root,
+                storage,
+                project_id: project.id.get(),
+                next_millis: 1_000,
+            }
+        }
+
+        /// Returns the registered project identifier.
+        fn project(&self) -> ProjectId {
+            ProjectId::new(self.project_id).expect("project id")
+        }
+
+        /// Writes a project file, creating parent directories as needed.
+        fn write(&self, relative: &str, content: &[u8]) {
+            let path = self.root.join(relative);
+            fs::create_dir_all(path.parent().expect("parent")).expect("creates parent");
+            fs::write(path, content).expect("writes file");
+        }
+
+        /// Reads a project file back.
+        fn read(&self, relative: &str) -> Vec<u8> {
+            fs::read(self.root.join(relative)).expect("reads file")
+        }
+
+        /// Sets the permission bits of a project file.
+        #[cfg(unix)]
+        fn set_mode(&self, relative: &str, mode: u32) {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(self.root.join(relative), fs::Permissions::from_mode(mode))
+                .expect("sets permissions");
+        }
+
+        /// Returns the permission bits of a project file, masked to `0o7777`.
+        #[cfg(unix)]
+        fn mode(&self, relative: &str) -> u32 {
+            use std::os::unix::fs::PermissionsExt;
+            fs::metadata(self.root.join(relative))
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o7777
+        }
+
+        /// Stores the content and builds the recorded state for it.
+        ///
+        /// `mode` of `None` records a legacy state whose permission bits were
+        /// never stored, exactly like a row written before migration 003.
+        fn state(&self, content: &[u8], mode: Option<u32>) -> FileState {
+            let stored = self
+                .storage
+                .snapshots()
+                .expect("opens the snapshot store")
+                .store_bytes(content)
+                .expect("stores the snapshot");
+            let executable = mode.is_some_and(|mode| mode & 0o111 != 0);
+            let state = FileState::new(stored.hash, stored.size, executable);
+            match mode {
+                Some(mode) => state.with_mode(mode),
+                None => state,
+            }
+        }
+
+        /// Records one change set the way the CLI does: snapshots first, then a
+        /// session, an operation and the finalized change set.
+        fn record(&mut self, changes: Vec<FileChange>) -> i64 {
+            let created_at = Timestamp::from_millis(self.next_millis).expect("timestamp");
+            self.next_millis += 1_000;
+            let project = self.project();
+            let changes_repository = self.storage.changes();
+            let session = changes_repository
+                .record_session(project, Some("codex"), None, created_at)
+                .expect("records the session");
+            let operation = changes_repository
+                .record_operation(session, "agent", "agent", None, created_at)
+                .expect("records the operation");
+            let change_set = ChangeSet::new(project, session, operation, created_at, changes)
+                .expect("builds the change set");
+            changes_repository
+                .record_change_set(&change_set)
+                .expect("records the change set")
+                .get()
+        }
+
+        /// Returns the journaled recovery operations, newest first.
+        fn journal_operations(&self) -> Vec<RecoveryOperationRecord> {
+            self.storage
+                .recovery_journal()
+                .list_recent_operations(self.project(), 100)
+                .expect("lists the recovery operations")
+        }
+
+        /// Counts the stored snapshot blobs, so a test can prove no safety
+        /// snapshot was taken.
+        fn blob_files(&self) -> usize {
+            let mut files = Vec::new();
+            collect_files(&self.storage.paths().blobs_dir(), &mut files);
+            files.len()
+        }
+
+        /// Returns every atomic-write temp file left behind in the project.
+        fn temp_leftovers(&self) -> Vec<PathBuf> {
+            let mut files = Vec::new();
+            collect_files(&self.root, &mut files);
+            files
+                .into_iter()
+                .filter(|path| {
+                    path.file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| name.starts_with(".agentundo-tmp-"))
+                })
+                .collect()
+        }
+    }
+
+    /// Collects every regular file below `dir` into `files`.
+    fn collect_files(dir: &Path, files: &mut Vec<PathBuf>) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                collect_files(&path, files);
+            } else {
+                files.push(path);
+            }
+        }
+    }
+
+    /// Builds a project-scoped plan request.
+    fn plan_request(direction: RecoveryDirection) -> RecoveryPlanRequestDto {
+        RecoveryPlanRequestDto {
+            direction,
+            scope: RecoveryScopeRequestDto {
+                kind: "project".to_string(),
+                value: None,
+            },
+        }
+    }
+
+    /// Builds a project-scoped apply request.
+    fn apply_request(
+        direction: RecoveryDirection,
+        fingerprint: Option<&str>,
+        resolutions: &[(&str, RecoveryConflictResolutionKind)],
+        confirm: bool,
+    ) -> RecoveryApplyRequestDto {
+        RecoveryApplyRequestDto {
+            direction,
+            scope: RecoveryScopeRequestDto {
+                kind: "project".to_string(),
+                value: None,
+            },
+            allow_restore_anyway: false,
+            fingerprint: fingerprint.map(str::to_string),
+            resolutions: resolutions
+                .iter()
+                .map(|(path, resolution)| RecoveryConflictResolutionDto {
+                    path: (*path).to_string(),
+                    resolution: *resolution,
+                })
+                .collect(),
+            confirm,
+        }
+    }
+
+    /// Records `src/a.rs` as `0600` -> `0644` modified and leaves v2 on disk.
+    fn undo_fixture() -> IpcFixture {
+        let mut fixture = IpcFixture::new();
+        fixture.write("src/a.rs", b"version one\n");
+        #[cfg(unix)]
+        fixture.set_mode("src/a.rs", 0o600);
+        let before = fixture.state(b"version one\n", Some(0o600));
+        let after = fixture.state(b"version two\n", Some(0o644));
+        fixture.record(vec![
+            FileChange::modified("src/a.rs", before, after).expect("modified change")
+        ]);
+        fixture.write("src/a.rs", b"version two\n");
+        #[cfg(unix)]
+        fixture.set_mode("src/a.rs", 0o644);
+        fixture
+    }
+
+    #[test]
+    fn undo_plan_and_apply_round_trip_through_the_ipc_boundary() {
+        let fixture = undo_fixture();
+
+        let plan = plan_for(
+            &fixture.storage,
+            fixture.project_id,
+            &plan_request(RecoveryDirection::Undo),
+        )
+        .expect("plans the undo");
+
+        assert_eq!(plan.direction, "undo");
+        assert!(!plan.is_redo);
+        assert_eq!(plan.project_id, fixture.project_id);
+        assert_eq!(plan.requested_scope.kind, "project");
+        assert_eq!(plan.resolved_scope.kind, "changeSet");
+        assert_eq!(plan.change_set_ids, vec![1]);
+        assert_eq!(plan.files.len(), 1);
+        let file = &plan.files[0];
+        assert_eq!(file.path, "src/a.rs");
+        assert_eq!(file.action, "restore");
+        assert_eq!(file.target_mode, Some(0o600));
+        assert!(!file.target_executable);
+        assert!(file.target_hash.is_some());
+        assert!(!file.is_idempotent);
+        assert!(plan.conflicts.is_empty());
+        assert_eq!(plan.actionable_count, 1);
+        assert!(plan.fingerprint.starts_with("sha256:"));
+
+        let outcome = apply_for(
+            &fixture.storage,
+            fixture.project_id,
+            &apply_request(RecoveryDirection::Undo, Some(&plan.fingerprint), &[], true),
+        )
+        .expect("applies the undo");
+
+        assert_eq!(outcome.result, "applied");
+        assert_eq!(
+            outcome.file_results.get("src/a.rs").map(String::as_str),
+            Some("applied")
+        );
+        assert!(outcome.operation_id.is_some());
+        assert!(outcome.safety_snapshots.is_empty());
+        assert!(outcome.conflicts.is_empty());
+
+        assert_eq!(fixture.read("src/a.rs"), b"version one\n".to_vec());
+        #[cfg(unix)]
+        assert_eq!(fixture.mode("src/a.rs"), 0o600);
+        let leftovers = fixture.temp_leftovers();
+        assert!(leftovers.is_empty(), "temp leftovers: {leftovers:?}");
+
+        let operations = fixture.journal_operations();
+        assert_eq!(operations.len(), 1);
+        assert_eq!(operations[0].kind, RecoveryOperationKind::Undo);
+        assert_eq!(operations[0].status, RecoveryOperationStatus::Applied);
+        assert_eq!(operations[0].file_actions.len(), 1);
+        assert_eq!(operations[0].file_actions[0].path, "src/a.rs");
+    }
+
+    #[test]
+    fn apply_without_confirmation_is_rejected_and_writes_nothing() {
+        let fixture = undo_fixture();
+        let plan = plan_for(
+            &fixture.storage,
+            fixture.project_id,
+            &plan_request(RecoveryDirection::Undo),
+        )
+        .expect("plans the undo");
+        let blobs = fixture.blob_files();
+
+        let error = apply_for(
+            &fixture.storage,
+            fixture.project_id,
+            &apply_request(RecoveryDirection::Undo, Some(&plan.fingerprint), &[], false),
+        )
+        .expect_err("an unconfirmed apply is rejected");
+
+        assert!(error.contains("explicit confirmation"), "{error}");
+        assert_eq!(fixture.read("src/a.rs"), b"version two\n".to_vec());
+        assert!(fixture.journal_operations().is_empty());
+        assert_eq!(fixture.blob_files(), blobs);
+        assert!(fixture.temp_leftovers().is_empty());
+    }
+
+    #[test]
+    fn apply_with_a_tampered_fingerprint_is_rejected_and_writes_nothing() {
+        let fixture = undo_fixture();
+        let blobs = fixture.blob_files();
+
+        let outcome = apply_for(
+            &fixture.storage,
+            fixture.project_id,
+            &apply_request(RecoveryDirection::Undo, Some("sha256:tampered"), &[], true),
+        )
+        .expect("returns a conflict outcome");
+
+        assert_eq!(outcome.result, "conflict");
+        assert!(outcome.operation_id.is_none());
+        assert!(
+            outcome.message.contains("preview it again"),
+            "{}",
+            outcome.message
+        );
+        assert_eq!(fixture.read("src/a.rs"), b"version two\n".to_vec());
+        assert!(fixture.journal_operations().is_empty());
+        assert_eq!(fixture.blob_files(), blobs);
+    }
+
+    #[test]
+    fn resolution_outside_the_plan_conflicts_is_rejected_before_any_write() {
+        let fixture = undo_fixture();
+        let plan = plan_for(
+            &fixture.storage,
+            fixture.project_id,
+            &plan_request(RecoveryDirection::Undo),
+        )
+        .expect("plans the undo");
+        // The fixture has no conflict, so `src/other.rs` cannot be one of the
+        // plan's conflicted paths.
+        assert!(plan.conflicts.is_empty());
+        let blobs = fixture.blob_files();
+
+        let error = apply_for(
+            &fixture.storage,
+            fixture.project_id,
+            &apply_request(
+                RecoveryDirection::Undo,
+                Some(&plan.fingerprint),
+                &[("src/other.rs", RecoveryConflictResolutionKind::KeepCurrent)],
+                true,
+            ),
+        )
+        .expect_err("a resolution outside the plan is rejected");
+
+        assert_eq!(
+            error,
+            "resolution for \"src/other.rs\" is not one of the plan's conflicted paths \
+             (expected: none)"
+        );
+        assert_eq!(fixture.read("src/a.rs"), b"version two\n".to_vec());
+        assert!(fixture.journal_operations().is_empty());
+        assert_eq!(fixture.blob_files(), blobs);
+        assert!(fixture.temp_leftovers().is_empty());
+    }
+
+    #[test]
+    fn one_restore_anyway_resolution_restores_only_that_file() {
+        let mut fixture = IpcFixture::new();
+        fixture.write("src/a.rs", b"a one\n");
+        fixture.write("src/b.rs", b"b one\n");
+        #[cfg(unix)]
+        {
+            fixture.set_mode("src/a.rs", 0o600);
+            fixture.set_mode("src/b.rs", 0o600);
+        }
+        let a_before = fixture.state(b"a one\n", Some(0o600));
+        let a_after = fixture.state(b"a two\n", Some(0o644));
+        let b_before = fixture.state(b"b one\n", Some(0o600));
+        let b_after = fixture.state(b"b two\n", Some(0o644));
+        fixture.record(vec![
+            FileChange::modified("src/a.rs", a_before, a_after).expect("a modified"),
+            FileChange::modified("src/b.rs", b_before, b_after).expect("b modified"),
+        ]);
+        fixture.write("src/a.rs", b"a two\n");
+        fixture.write("src/b.rs", b"b two\n");
+        // Both files drift after the recording, so both conflict.
+        fixture.write("src/a.rs", b"a tampered\n");
+        fixture.write("src/b.rs", b"b tampered\n");
+
+        let plan = plan_for(
+            &fixture.storage,
+            fixture.project_id,
+            &plan_request(RecoveryDirection::Undo),
+        )
+        .expect("plans the undo");
+        assert_eq!(plan.conflicts.len(), 2);
+
+        let outcome = apply_for(
+            &fixture.storage,
+            fixture.project_id,
+            &apply_request(
+                RecoveryDirection::Undo,
+                Some(&plan.fingerprint),
+                &[("src/a.rs", RecoveryConflictResolutionKind::RestoreAnyway)],
+                true,
+            ),
+        )
+        .expect("applies the resolved undo");
+
+        assert_eq!(outcome.result, "applied");
+        assert_eq!(
+            outcome.file_results.get("src/a.rs").map(String::as_str),
+            Some("applied")
+        );
+        assert_eq!(
+            outcome.file_results.get("src/b.rs").map(String::as_str),
+            Some("skipped")
+        );
+        // The safety snapshot of the overwritten content is journaled.
+        assert_eq!(outcome.safety_snapshot_count, 1);
+        assert!(outcome.safety_snapshots.contains_key("src/a.rs"));
+
+        assert_eq!(fixture.read("src/a.rs"), b"a one\n".to_vec());
+        // The unrivaled file keeps the content the user chose to keep.
+        assert_eq!(fixture.read("src/b.rs"), b"b tampered\n".to_vec());
+
+        let operations = fixture.journal_operations();
+        assert_eq!(operations.len(), 1);
+        assert_eq!(operations[0].file_actions.len(), 1);
+        assert_eq!(operations[0].file_actions[0].path, "src/a.rs");
+        #[cfg(unix)]
+        assert_eq!(fixture.mode("src/a.rs"), 0o600);
+        assert!(fixture.temp_leftovers().is_empty());
+    }
+
+    #[test]
+    fn redo_plan_and_apply_round_trip_through_the_ipc_boundary() {
+        let fixture = undo_fixture();
+        let undo_plan = plan_for(
+            &fixture.storage,
+            fixture.project_id,
+            &plan_request(RecoveryDirection::Undo),
+        )
+        .expect("plans the undo");
+        let undo_outcome = apply_for(
+            &fixture.storage,
+            fixture.project_id,
+            &apply_request(
+                RecoveryDirection::Undo,
+                Some(&undo_plan.fingerprint),
+                &[],
+                true,
+            ),
+        )
+        .expect("applies the undo");
+        assert_eq!(undo_outcome.result, "applied");
+        assert_eq!(fixture.read("src/a.rs"), b"version one\n".to_vec());
+
+        let redo_plan = plan_for(
+            &fixture.storage,
+            fixture.project_id,
+            &plan_request(RecoveryDirection::Redo),
+        )
+        .expect("plans the redo");
+        assert_eq!(redo_plan.direction, "redo");
+        assert!(redo_plan.is_redo);
+        assert_eq!(redo_plan.files.len(), 1);
+        assert_eq!(redo_plan.files[0].path, "src/a.rs");
+        assert_eq!(redo_plan.files[0].action, "restore");
+        assert_eq!(redo_plan.files[0].target_mode, Some(0o644));
+        assert!(redo_plan.fingerprint.starts_with("sha256:"));
+
+        let redo_outcome = apply_for(
+            &fixture.storage,
+            fixture.project_id,
+            &apply_request(
+                RecoveryDirection::Redo,
+                Some(&redo_plan.fingerprint),
+                &[],
+                true,
+            ),
+        )
+        .expect("applies the redo");
+
+        assert_eq!(redo_outcome.result, "applied");
+        assert_eq!(
+            redo_outcome
+                .file_results
+                .get("src/a.rs")
+                .map(String::as_str),
+            Some("applied")
+        );
+        assert_eq!(fixture.read("src/a.rs"), b"version two\n".to_vec());
+        #[cfg(unix)]
+        assert_eq!(fixture.mode("src/a.rs"), 0o644);
+        assert!(fixture.temp_leftovers().is_empty());
+
+        let operations = fixture.journal_operations();
+        assert_eq!(operations.len(), 2);
+        // Newest first: the redo reverts the undo it was planned from.
+        assert_eq!(operations[0].kind, RecoveryOperationKind::Redo);
+        assert_eq!(operations[1].kind, RecoveryOperationKind::Undo);
+        assert_eq!(operations[0].redo_of, Some(operations[1].id));
+    }
+
+    #[test]
+    fn legacy_change_without_recorded_mode_plans_a_null_target_mode() {
+        let mut fixture = IpcFixture::new();
+        // Both sides are recorded without permission bits, like a row written
+        // before migration 003; no raw SQL is needed for that.
+        let before = fixture.state(b"legacy before\n", None);
+        let after = fixture.state(b"legacy after\n", None);
+        assert_eq!(before.recorded_mode(), None);
+        assert_eq!(after.recorded_mode(), None);
+        fixture.record(vec![
+            FileChange::modified("docs/legacy.md", before, after).expect("legacy change")
+        ]);
+        fixture.write("docs/legacy.md", b"legacy after\n");
+
+        let plan = plan_for(
+            &fixture.storage,
+            fixture.project_id,
+            &plan_request(RecoveryDirection::Undo),
+        )
+        .expect("plans the undo");
+
+        assert_eq!(plan.files.len(), 1);
+        assert_eq!(plan.files[0].path, "docs/legacy.md");
+        assert_eq!(plan.files[0].action, "restore");
+        assert_eq!(plan.files[0].target_mode, None);
+        assert!(!plan.files[0].target_executable);
+    }
+
+    #[test]
+    fn plan_json_exposes_target_mode_as_number_and_null_with_camel_case_names() {
+        let mut fixture = IpcFixture::new();
+        let moded_before = fixture.state(b"moded one\n", Some(0o600));
+        let moded_after = fixture.state(b"moded two\n", Some(0o644));
+        let legacy_before = fixture.state(b"legacy one\n", None);
+        let legacy_after = fixture.state(b"legacy two\n", None);
+        fixture.record(vec![
+            FileChange::modified("src/moded.rs", moded_before, moded_after).expect("moded change"),
+            FileChange::modified("docs/legacy.md", legacy_before, legacy_after)
+                .expect("legacy change"),
+        ]);
+        fixture.write("src/moded.rs", b"moded two\n");
+        fixture.write("docs/legacy.md", b"legacy two\n");
+
+        let plan = plan_for(
+            &fixture.storage,
+            fixture.project_id,
+            &plan_request(RecoveryDirection::Undo),
+        )
+        .expect("plans the undo");
+        assert_eq!(plan.files.len(), 2);
+
+        let json = serde_json::to_value(&plan).expect("serialises");
+        assert_eq!(json["direction"], "undo");
+        assert_eq!(json["isRedo"], false);
+        assert_eq!(json["projectId"], fixture.project_id);
+        assert_eq!(json["requestedScope"]["kind"], "project");
+        assert_eq!(json["resolvedScope"]["kind"], "changeSet");
+        assert_eq!(json["changeSetIds"], serde_json::json!([1]));
+        assert_eq!(json["actionableCount"], 2);
+        assert_eq!(json["idempotentCount"], 0);
+        assert!(json["fingerprint"].is_string());
+
+        let files = json["files"].as_array().expect("files array");
+        let moded = files
+            .iter()
+            .find(|file| file["path"] == "src/moded.rs")
+            .expect("moded file in the plan");
+        let legacy = files
+            .iter()
+            .find(|file| file["path"] == "docs/legacy.md")
+            .expect("legacy file in the plan");
+
+        // Recorded bits cross the boundary as a number, legacy bits as an
+        // explicit `null` that the UI can distinguish from mode `0000`.
+        assert_eq!(moded["targetMode"], serde_json::json!(0o600));
+        assert!(legacy["targetMode"].is_null());
+        assert_eq!(moded["targetExecutable"], false);
+        assert!(moded["targetHash"].is_string());
+        assert!(moded["expectedHash"].is_string());
+        assert!(moded["currentHash"].is_string());
+        assert!(moded["diffPreview"].is_string());
+        assert!(moded["conflictOptions"].is_array());
+        assert_eq!(moded["isIdempotent"], false);
+        assert_eq!(moded["hasConflict"], false);
+        assert!(moded["conflictReason"].is_null());
+
+        for snake_case in ["target_mode", "target_hash", "is_idempotent"] {
+            assert!(
+                moded.get(snake_case).is_none(),
+                "unexpected snake_case key {snake_case}"
+            );
+        }
+        for snake_case in ["project_id", "change_set_ids", "actionable_count"] {
+            assert!(
+                json.get(snake_case).is_none(),
+                "unexpected snake_case key {snake_case}"
+            );
+        }
     }
 }
