@@ -5,7 +5,10 @@
 // Author: Ahmet Kiremitci
 // Description: Tauri IPC commands exposed to the React frontend
 
-use agentundo_core::{Project, ProjectRepository};
+use std::path::PathBuf;
+
+use agentundo_core::{CoreError, Project, ProjectId, ProjectName, ProjectRepository};
+use agentundo_storage::Storage;
 use serde::Serialize;
 
 use crate::state::AppState;
@@ -81,13 +84,277 @@ pub fn list_projects(state: tauri::State<'_, AppState>) -> Result<Vec<ProjectSum
     Ok(projects.iter().map(ProjectSummary::from).collect())
 }
 
+/// Confirmation returned by the `remove_project` command.
+///
+/// This is a registry-only operation: the project folder, every file inside it
+/// and all recorded history (sessions, change sets, recovery operations) stay
+/// untouched. The command never calls into the filesystem.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectRemovalSummary {
+    /// Identifier the caller asked to remove.
+    pub id: i64,
+    /// `true` when an active project is now hidden from the registry.
+    ///
+    /// `false` means the identifier is unknown or the project had already been
+    /// removed; in both cases nothing was changed and no file was touched.
+    pub removed: bool,
+}
+
+/// Registers a project folder and returns the stored registry entry.
+///
+/// The storage layer canonicalizes the root, so one directory is registered
+/// exactly once regardless of how the path was spelled. Re-registering a root
+/// that was previously removed reactivates the original row instead of creating
+/// a new project, which is why the returned identifier can be an older one.
+#[tauri::command]
+pub fn register_project(
+    state: tauri::State<'_, AppState>,
+    root: String,
+    name: Option<String>,
+) -> Result<ProjectSummary, String> {
+    register_for(state.storage()?, &root, name.as_deref())
+}
+
+/// Removes a project from the active registry.
+///
+/// The removal is a soft, registry-only step: the user's folder and files are
+/// never deleted or modified and the recorded history is preserved, so adding
+/// the same folder again restores the project with its original identifier.
+#[tauri::command]
+pub fn remove_project(
+    state: tauri::State<'_, AppState>,
+    project_id: i64,
+) -> Result<ProjectRemovalSummary, String> {
+    remove_for(state.storage()?, project_id)
+}
+
+/// Registers a project against an explicit storage handle.
+///
+/// Kept separate from the command so the behaviour can be tested with a real
+/// database without constructing a Tauri application.
+fn register_for(
+    storage: &Storage,
+    root: &str,
+    name: Option<&str>,
+) -> Result<ProjectSummary, String> {
+    let root = root.trim();
+    if root.is_empty() {
+        return Err("cannot register the project: the project folder is required".to_owned());
+    }
+    let path = PathBuf::from(root);
+    if !path.is_absolute() {
+        return Err(format!(
+            "cannot register the project: the project folder must be an absolute path, got {root:?}"
+        ));
+    }
+
+    // An empty or whitespace-only name means "derive one from the folder", which
+    // is exactly what `None` does in the storage contract.
+    let name = name
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(ProjectName::new)
+        .transpose()
+        .map_err(map_registration_error)?;
+
+    let project = storage
+        .projects()
+        .register(&path, name.as_ref())
+        .map_err(map_registration_error)?;
+
+    Ok(ProjectSummary::from(&project))
+}
+
+/// Removes a project from the active registry against an explicit storage handle.
+fn remove_for(storage: &Storage, project_id: i64) -> Result<ProjectRemovalSummary, String> {
+    let id = ProjectId::new(project_id).map_err(|_| {
+        format!("cannot remove the project: {project_id} is not a valid project id")
+    })?;
+    let removed = storage
+        .projects()
+        .remove(id)
+        .map_err(|error| format!("cannot remove the project from the registry: {error}"))?;
+
+    Ok(ProjectRemovalSummary {
+        id: project_id,
+        removed,
+    })
+}
+
+/// Maps a registration failure onto a stable, human readable IPC message.
+///
+/// The wording is what the Projects screen displays verbatim, so the two cases a
+/// user can actually fix — an unusable path and an already registered folder —
+/// stay explicit instead of falling back to a generic backend error.
+fn map_registration_error(error: CoreError) -> String {
+    match error {
+        CoreError::InvalidInput { message } => format!("cannot register the project: {message}"),
+        CoreError::Conflict { message } => format!("cannot register the project: {message}"),
+        other => format!("cannot register the project: {other}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     use agentundo_core::{ProjectId, ProjectName, Timestamp};
+    use agentundo_storage::DataPaths;
 
     use super::*;
+
+    /// Temporary directory that removes itself when the test ends.
+    struct TestRoot {
+        /// Directory removed when the fixture is dropped.
+        path: PathBuf,
+    }
+
+    impl TestRoot {
+        /// Creates a fresh, uniquely named directory for one test.
+        fn new(label: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "agentundo-ipc-projects-{label}-{}-{}",
+                std::process::id(),
+                COUNTER.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).expect("creates the temporary directory");
+            Self { path }
+        }
+    }
+
+    impl Drop for TestRoot {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    /// Real storage in a temporary data directory plus a project folder.
+    fn fixture(label: &str) -> (TestRoot, Storage, PathBuf) {
+        let temp = TestRoot::new(label);
+        let project_root = temp.path.join("project");
+        fs::create_dir_all(&project_root).expect("creates the project directory");
+        let paths = DataPaths::from_root(temp.path.join("data")).expect("data paths");
+        let storage = Storage::open(paths).expect("opens storage");
+        (temp, storage, project_root)
+    }
+
+    #[test]
+    fn register_list_remove_and_reactivate_round_trip() {
+        let (_temp, storage, root) = fixture("round-trip");
+        let root = root.to_str().expect("utf-8 root").to_owned();
+        let name = ProjectName::new("Demo App").expect("valid name");
+
+        let registered = register_for(&storage, &root, Some(name.as_str())).expect("registers");
+        assert_eq!(registered.name, "Demo App");
+        assert_eq!(registered.id, 1);
+
+        assert_eq!(storage.projects().list().expect("lists").len(), 1);
+
+        let removed = remove_for(&storage, registered.id).expect("removes");
+        assert_eq!(
+            removed,
+            ProjectRemovalSummary {
+                id: registered.id,
+                removed: true,
+            }
+        );
+        // A removed project is hidden from the active registry, and a second
+        // removal is an idempotent no-op rather than an error.
+        assert!(storage.projects().list().expect("lists").is_empty());
+        assert!(
+            !remove_for(&storage, registered.id)
+                .expect("second removal is a no-op")
+                .removed
+        );
+
+        // Re-adding the same folder reactivates the original project, so the
+        // identifier and therefore its history are preserved.
+        let reactivated = register_for(&storage, &root, None).expect("re-registers");
+        assert_eq!(reactivated.id, registered.id);
+        assert_eq!(reactivated.name, "Demo App");
+        assert_eq!(storage.projects().list().expect("lists").len(), 1);
+    }
+
+    #[test]
+    fn removal_never_touches_the_project_folder() {
+        let (_temp, storage, root) = fixture("no-touch");
+        let file = root.join("main.rs");
+        fs::write(&file, b"fn main() {}\n").expect("writes a project file");
+
+        let registered =
+            register_for(&storage, root.to_str().expect("utf-8"), None).expect("registers");
+        remove_for(&storage, registered.id).expect("removes");
+
+        assert!(root.is_dir(), "the project folder must still exist");
+        assert_eq!(
+            fs::read(&file).expect("main.rs is still readable"),
+            b"fn main() {}\n"
+        );
+    }
+
+    #[test]
+    fn registration_reports_readable_errors() {
+        let (_temp, storage, root) = fixture("errors");
+        let root = root.to_str().expect("utf-8").to_owned();
+
+        let relative = register_for(&storage, "relative/path", None).expect_err("relative path");
+        assert!(relative.contains("absolute path"), "{relative}");
+
+        let empty = register_for(&storage, "   ", None).expect_err("empty path");
+        assert!(empty.contains("project folder is required"), "{empty}");
+
+        let missing =
+            register_for(&storage, "/does/not/exist/agentundo", None).expect_err("missing path");
+        assert!(missing.contains("does not exist"), "{missing}");
+
+        let file = PathBuf::from(&root).join("README.md");
+        fs::write(&file, b"file").expect("writes a file");
+        let not_a_directory =
+            register_for(&storage, file.to_str().expect("utf-8"), None).expect_err("file path");
+        assert!(
+            not_a_directory.contains("not a directory"),
+            "{not_a_directory}"
+        );
+
+        register_for(&storage, &root, None).expect("registers");
+        let duplicate = register_for(&storage, &root, None).expect_err("active root");
+        assert!(duplicate.contains("already registered"), "{duplicate}");
+        // The message stays a stable, human readable sentence.
+        assert!(duplicate.starts_with("cannot register the project: "));
+    }
+
+    #[test]
+    fn removing_an_unknown_id_is_reported_without_an_error() {
+        let (_temp, storage, _root) = fixture("unknown");
+        assert_eq!(
+            remove_for(&storage, 999).expect("unknown id is not an error"),
+            ProjectRemovalSummary {
+                id: 999,
+                removed: false,
+            }
+        );
+        assert!(remove_for(&storage, 0)
+            .expect_err("a non-positive id is invalid")
+            .contains("not a valid project id"));
+    }
+
+    #[test]
+    fn removal_summary_uses_the_frontend_field_names() {
+        let json = serde_json::to_value(ProjectRemovalSummary {
+            id: 3,
+            removed: true,
+        })
+        .expect("serialises");
+
+        assert_eq!(json["id"], 3);
+        assert_eq!(json["removed"], true);
+        assert!(json.get("project_id").is_none());
+    }
 
     fn project() -> Project {
         Project::new(

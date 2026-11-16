@@ -941,6 +941,96 @@ select {
     white-space: nowrap;
 }
 
+/* ---------- Projects screen ---------- */
+
+.projects-list {
+    display: flex;
+    flex-direction: column;
+    gap: var(--au-space-2);
+    margin: 0;
+    padding: 0;
+    list-style: none;
+}
+
+.projects-list__item {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--au-space-3);
+    padding: var(--au-space-3);
+    background-color: var(--au-surface-muted);
+    border-radius: var(--au-radius-sm);
+}
+
+.projects-list__identity {
+    display: flex;
+    flex-direction: column;
+    gap: var(--au-space-1);
+    min-width: 0;
+}
+
+.projects-list__name {
+    font-size: var(--au-text-sm);
+    font-weight: 600;
+    word-break: break-word;
+}
+
+.projects-list__root {
+    color: var(--au-text-subtle);
+}
+
+.projects-list__meta {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--au-space-3);
+    font-size: var(--au-text-sm);
+}
+
+/* Inline field error: red, but never the loud banner used for load failures. */
+.recovery-field__error {
+    color: var(--au-danger-text);
+    font-size: var(--au-text-sm);
+}
+
+.projects-dialog-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 10;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: var(--au-space-4);
+    background-color: rgb(0 0 0 / 45%);
+}
+
+.projects-dialog {
+    display: flex;
+    flex-direction: column;
+    gap: var(--au-space-4);
+    width: min(34rem, 100%);
+    padding: var(--au-space-5);
+    background-color: var(--au-surface);
+    border: 1px solid var(--au-border-strong);
+    border-radius: var(--au-radius-lg);
+    box-shadow: var(--au-shadow-md);
+}
+
+.projects-dialog__lead {
+    margin-top: var(--au-space-2);
+    font-size: var(--au-text-sm);
+}
+
+.projects-dialog__root {
+    margin-top: var(--au-space-2);
+    color: var(--au-text-subtle);
+}
+
+.projects-dialog__actions {
+    justify-content: flex-end;
+}
+
 @media (max-width: 1100px) {
     .recovery-plan-grid {
         grid-template-columns: minmax(0, 1fr);

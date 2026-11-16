@@ -76,6 +76,50 @@ export const tr: Translations = {
             description: 'Tema, arayüz dili, veri klasörü ve güvenlik tercihlerini düzenleyin.',
         },
     },
+    projects: {
+        eyebrow: 'Projeler',
+        errorTitle: 'Bir sorun oluştu',
+        dismissError: 'Kapat',
+        registerTitle: 'Proje kaydet',
+        registerHint:
+            'Mutlak bir klasör yolu ekleyin. AgentUndo ajanların bu klasörde yaptığı değişiklikleri korur; kayıt işlemi klasörün kendisini hiçbir zaman değiştirmez.',
+        rootLabel: 'Proje klasörü',
+        rootPlaceholder: '/Users/siz/Projeler/uygulama',
+        nameLabel: 'Görünen ad (isteğe bağlı)',
+        namePlaceholder: 'Boş bırakılırsa klasör adından türetilir',
+        rootRequired: 'Proje klasörünün mutlak yolunu girin.',
+        rootNotAbsolute:
+            'Proje klasörü mutlak bir yol olmalıdır, örneğin /Users/siz/Projeler/uygulama.',
+        register: 'Projeyi kaydet',
+        registering: 'Kaydediliyor…',
+        refresh: 'Yenile',
+        listTitle: 'Kayıtlı projeler',
+        listCount: 'kayıtlı',
+        loading: 'Projeler yükleniyor…',
+        loadFailedHint:
+            'Proje kaydı okunamadı, bu nedenle hiçbir proje gösterilmiyor.',
+        emptyTitle: 'Henüz kayıtlı proje yok.',
+        emptyHint:
+            'Korumaya başlamak için yukarıdan bir klasör kaydedin. Kayıt sırasında klasörün içine hiçbir şey yazılmaz.',
+        registeredAt: 'Kayıt',
+        remove: 'Kayıttan kaldır',
+        removeDialogTitle: 'Bu proje kayıttan kaldırılsın mı?',
+        removeDialogLead:
+            'Yalnızca AgentUndo kayıt girdisi kaldırılır. Proje klasörü ve içindeki tüm dosyalar olduğu gibi kalır — hiçbir şey silinmez, taşınmaz veya değiştirilmez.',
+        removeDialogDetail:
+            'Kaydedilmiş geçmiş (oturumlar, değişiklik kümeleri ve geri yükleme işlemleri) korunur. Aynı klasörü yeniden eklediğinizde proje, geçmişiyle birlikte geri gelir.',
+        removeConfirm: 'Kayıttan kaldır',
+        removeCancel: 'Projeyi koru',
+        removing: 'Kaldırılıyor…',
+        noticeRegistered: 'Proje kaydedildi.',
+        noticeRestored: 'Proje, mevcut numarası ve geçmişiyle geri yüklendi.',
+        noticeRemoved:
+            'Proje kayıttan kaldırıldı. Klasörü, dosyaları ve geçmişi olduğu gibi duruyor.',
+        noticeAlreadyRemoved:
+            'Bu proje zaten kayıttan kaldırılmıştı; hiçbir şey değiştirilmedi.',
+        browserPreviewNote:
+            'Masaüstü arka ucu bağlı değil; proje kaydı tarayıcı önizlemesinde okunamaz veya değiştirilemez.',
+    },
     recovery: {
         eyebrow: 'Geri Yükleme',
         controlsTitle: 'Geri yükleme planla',

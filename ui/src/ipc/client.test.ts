@@ -80,6 +80,44 @@ describe('ipc client', () => {
     });
 });
 
+describe('project registry IPC commands', () => {
+    it('refuses registry writes outside the desktop shell', async () => {
+        await expect(ipc.registerProject('/work/demo')).rejects.toMatchObject({
+            command: 'register_project',
+            message: expect.stringContaining('requires the desktop shell'),
+        });
+        await expect(ipc.removeProject(1)).rejects.toMatchObject({
+            command: 'remove_project',
+            message: expect.stringContaining('requires the desktop shell'),
+        });
+        expect(invokeMock).not.toHaveBeenCalled();
+    });
+
+    it('passes camelCase arguments to the registered command names', async () => {
+        enterTauriRuntime();
+        invokeMock.mockResolvedValueOnce({
+            id: 1,
+            name: 'demo',
+            root: '/work/demo',
+            createdAt: '2026-01-01T00:00:00.000Z',
+            updatedAt: '2026-01-01T00:00:00.000Z',
+        });
+
+        await ipc.registerProject('/work/demo', 'Demo');
+        expect(invokeMock).toHaveBeenLastCalledWith('register_project', {
+            root: '/work/demo',
+            name: 'Demo',
+        });
+
+        await ipc.registerProject('/work/demo');
+        expect(invokeMock).toHaveBeenLastCalledWith('register_project', { root: '/work/demo' });
+
+        invokeMock.mockResolvedValueOnce({ id: 1, removed: true });
+        await expect(ipc.removeProject(1)).resolves.toEqual({ id: 1, removed: true });
+        expect(invokeMock).toHaveBeenLastCalledWith('remove_project', { projectId: 1 });
+    });
+});
+
 describe('recovery IPC commands', () => {
     const planRequest = { direction: 'undo' as const, scope: { kind: 'project' as const } };
     const applyRequest = {

@@ -15,6 +15,8 @@
 export const IPC_COMMANDS = {
     appVersion: 'app_version',
     listProjects: 'list_projects',
+    registerProject: 'register_project',
+    removeProject: 'remove_project',
     recoveryStatus: 'recovery_status',
     recoveryHistory: 'recovery_history',
     listSessions: 'list_sessions',
@@ -48,6 +50,20 @@ export interface ProjectSummary {
     createdAt: string;
     /** Last metadata change as an RFC 3339 UTC string. */
     updatedAt: string;
+}
+
+/** Result of the `remove_project` command. */
+export interface ProjectRemovalSummary {
+    /** Identifier the caller asked to remove. */
+    id: number;
+    /**
+     * `true` when an active project is now hidden from the registry.
+     *
+     * `false` means the identifier is unknown or the project had already been
+     * removed. Removal is registry-only: the project folder, its files and all
+     * recorded history are never touched.
+     */
+    removed: boolean;
 }
 
 /** Direction of a recovery request. */
