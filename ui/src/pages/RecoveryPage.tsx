@@ -28,6 +28,7 @@ import type {
     RecoveryStatusDto,
 } from '../ipc/types';
 import {
+    appliesTargetMode,
     canApply,
     collectAgentNames,
     defaultResolutions,
@@ -737,14 +738,28 @@ export function RecoveryPage() {
                                                 const targetMode = formatTargetMode(
                                                     file.targetMode,
                                                 );
-                                                const modeLabel =
-                                                    targetMode.kind === 'legacy'
-                                                        ? t('recovery.modeLegacy')
-                                                        : targetMode.text;
-                                                const modeHint =
-                                                    targetMode.kind === 'legacy'
-                                                        ? t('recovery.modeLegacyHint')
-                                                        : t('recovery.modeHint');
+                                                // A mode is shown only where the apply
+                                                // step writes permission bits: restore
+                                                // rows that are not already at target.
+                                                const modeBadge =
+                                                    appliesTargetMode(
+                                                        file.action,
+                                                        file.isIdempotent,
+                                                    ) && targetMode.kind !== 'none'
+                                                        ? targetMode.kind === 'legacy'
+                                                            ? {
+                                                                  label: t(
+                                                                      'recovery.modeLegacy',
+                                                                  ),
+                                                                  hint: t(
+                                                                      'recovery.modeLegacyHint',
+                                                                  ),
+                                                              }
+                                                            : {
+                                                                  label: targetMode.text,
+                                                                  hint: t('recovery.modeHint'),
+                                                              }
+                                                        : null;
                                                 return (
                                                     <li key={file.path}>
                                                         <button
@@ -769,15 +784,17 @@ export function RecoveryPage() {
                                                             >
                                                                 {t(ACTION_LABEL[file.action])}
                                                             </span>
-                                                            <span
-                                                                className="recovery-badge recovery-badge--mode"
-                                                                title={modeHint}
-                                                                aria-label={`${t(
-                                                                    'recovery.modeLabel',
-                                                                )}: ${modeLabel}`}
-                                                            >
-                                                                {modeLabel}
-                                                            </span>
+                                                            {modeBadge !== null && (
+                                                                <span
+                                                                    className="recovery-badge recovery-badge--mode"
+                                                                    title={modeBadge.hint}
+                                                                    aria-label={`${t(
+                                                                        'recovery.modeLabel',
+                                                                    )}: ${modeBadge.label}`}
+                                                                >
+                                                                    {modeBadge.label}
+                                                                </span>
+                                                            )}
                                                             {file.isIdempotent && (
                                                                 <span className="recovery-badge recovery-badge--idempotent">
                                                                     {t('recovery.fileIdempotent')}

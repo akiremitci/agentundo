@@ -16,6 +16,7 @@ import type {
     ProjectSummary,
     RecoveryApplyOutcomeDto,
     RecoveryPlanDto,
+    RecoveryPlannedFileDto,
     RecoveryStatusDto,
 } from '../ipc/types';
 import { RecoveryPage } from './RecoveryPage';
@@ -73,6 +74,26 @@ function status(overrides: Partial<RecoveryStatusDto> = {}): RecoveryStatusDto {
     };
 }
 
+function plannedFile(
+    overrides: Partial<RecoveryPlannedFileDto> = {},
+): RecoveryPlannedFileDto {
+    return {
+        path: 'src/lib.rs',
+        action: 'restore',
+        isIdempotent: false,
+        hasConflict: true,
+        conflictReason: 'content modified outside AgentUndo',
+        conflictOptions: ['keep_current', 'restore_anyway', 'abort'],
+        diffPreview: '@@ -1,1 +1,1 @@\n-old\n+new\n',
+        currentHash: HASH_A,
+        targetHash: HASH_B,
+        expectedHash: HASH_C,
+        targetExecutable: false,
+        targetMode: 420,
+        ...overrides,
+    };
+}
+
 function plan(targetMode: number | null = 420): RecoveryPlanDto {
     return {
         direction: 'undo',
@@ -83,22 +104,7 @@ function plan(targetMode: number | null = 420): RecoveryPlanDto {
         changeSetIds: [5],
         summary: 'undo plan: 1 change set(s)',
         fingerprint: FINGERPRINT,
-        files: [
-            {
-                path: 'src/lib.rs',
-                action: 'restore',
-                isIdempotent: false,
-                hasConflict: true,
-                conflictReason: 'content modified outside AgentUndo',
-                conflictOptions: ['keep_current', 'restore_anyway', 'abort'],
-                diffPreview: '@@ -1,1 +1,1 @@\n-old\n+new\n',
-                currentHash: HASH_A,
-                targetHash: HASH_B,
-                expectedHash: HASH_C,
-                targetExecutable: false,
-                targetMode,
-            },
-        ],
+        files: [plannedFile({ targetMode })],
         conflicts: [
             {
                 path: 'src/lib.rs',
@@ -109,6 +115,11 @@ function plan(targetMode: number | null = 420): RecoveryPlanDto {
         actionableCount: 1,
         idempotentCount: 0,
     };
+}
+
+/** Builds a plan whose files carry no conflicts (so no resolution UI appears). */
+function planOf(files: RecoveryPlannedFileDto[]): RecoveryPlanDto {
+    return { ...plan(), files, conflicts: [] };
 }
 
 function outcome(overrides: Partial<RecoveryApplyOutcomeDto> = {}): RecoveryApplyOutcomeDto {
@@ -253,6 +264,74 @@ describe('RecoveryPage', () => {
             expect.stringContaining('keeps its current bits'),
         );
         expect(screen.queryByText('0644')).not.toBeInTheDocument();
+    });
+
+    it('shows no mode badge on rows whose action never writes permission bits', async () => {
+        ipcMock.recoveryPlan.mockResolvedValue(
+            planOf([
+                plannedFile({
+                    path: 'gone.rs',
+                    action: 'delete',
+                    hasConflict: false,
+                    conflictReason: null,
+                    conflictOptions: [],
+                    targetMode: 420,
+                }),
+                plannedFile({
+                    path: 'kept.rs',
+                    action: 'keep_current',
+                    targetMode: 384,
+                }),
+                plannedFile({
+                    path: 'same.rs',
+                    action: 'restore',
+                    isIdempotent: true,
+                    hasConflict: false,
+                    conflictReason: null,
+                    conflictOptions: [],
+                    targetMode: 493,
+                }),
+            ]),
+        );
+
+        renderPage();
+        await previewPlan();
+
+        // No mode label and no fabricated octal text for any of those rows.
+        expect(screen.queryByLabelText(/^Mode:/)).not.toBeInTheDocument();
+        expect(screen.queryByText('0644')).not.toBeInTheDocument();
+        expect(screen.queryByText('0600')).not.toBeInTheDocument();
+        expect(screen.queryByText('0755')).not.toBeInTheDocument();
+    });
+
+    it('still shows the mode badge on a real restore row', async () => {
+        ipcMock.recoveryPlan.mockResolvedValue(
+            planOf([
+                plannedFile({
+                    path: 'src/applied.rs',
+                    action: 'restore_anyway',
+                    targetMode: 493,
+                }),
+            ]),
+        );
+
+        renderPage();
+        await previewPlan();
+
+        expect(screen.getByLabelText('Mode: 0755')).toBeInTheDocument();
+    });
+
+    it('renders no fabricated mode when the payload omits targetMode', async () => {
+        const withoutMode = plannedFile();
+        // Simulate a payload from a backend that omits the field entirely.
+        delete (withoutMode as Partial<RecoveryPlannedFileDto>).targetMode;
+        ipcMock.recoveryPlan.mockResolvedValue(planOf([withoutMode]));
+
+        renderPage();
+        await previewPlan();
+
+        expect(screen.queryByLabelText(/^Mode:/)).not.toBeInTheDocument();
+        expect(screen.queryByText('0000')).not.toBeInTheDocument();
     });
 
     it('names the lock holder instead of showing an anonymous lock', async () => {

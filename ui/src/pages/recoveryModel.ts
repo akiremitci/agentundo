@@ -13,6 +13,7 @@ import type {
     RecoveryConflictOption,
     RecoveryConflictResolutionDto,
     RecoveryDirection,
+    RecoveryFileAction,
     RecoveryPlanConflictDto,
     RecoveryPlanDto,
     RecoveryPlanRequestDto,
@@ -230,11 +231,32 @@ export function formatLockAge(ageMs: number | null): string {
  * Display form of a planned file's target permission bits.
  *
  * `octal` carries the already formatted mode, `legacy` marks a record without
- * recorded bits so the caller supplies the locale-specific wording.
+ * recorded bits so the caller supplies the locale-specific wording, and `none`
+ * marks a value that is absent altogether so the caller renders nothing.
  */
 export type TargetModeDisplay =
     | { readonly kind: 'octal'; readonly text: string }
-    | { readonly kind: 'legacy' };
+    | { readonly kind: 'legacy' }
+    | { readonly kind: 'none' };
+
+/**
+ * Returns whether the apply step will actually write permission bits for a row.
+ *
+ * Only a restore writes the file, so `restore` and `restore_anyway` rows that
+ * are not already at the target state carry an effective mode. A `delete` row
+ * removes the file, a `keep_current` row leaves it untouched and an idempotent
+ * restore is skipped by the engine; for all of those a mode badge would claim
+ * an effect that never happens.
+ */
+export function appliesTargetMode(
+    action: RecoveryFileAction,
+    isIdempotent: boolean,
+): boolean {
+    if (isIdempotent) {
+        return false;
+    }
+    return action === 'restore' || action === 'restore_anyway';
+}
 
 /**
  * Formats the permission bits the apply step will give a restored file.
@@ -247,13 +269,20 @@ export type TargetModeDisplay =
  * `null` is not a mode: it marks a legacy record whose bits were never stored,
  * in which case the engine keeps the current bits of an existing file and
  * falls back to a private default for an absent one. It is returned as a
- * distinct result instead of being faked into an octal string, and the helper
- * stays free of locale data. Invalid numbers behave deterministically: the
- * bitwise mask maps `NaN` to `0000` and negative values to their masked bits.
+ * distinct result instead of being faked into an octal string. A missing
+ * (`undefined`) or non-numeric value is reported as `none` so it can never be
+ * fabricated into `0000`, which stays reserved for a genuinely recorded `0`.
+ * The helper stays free of locale data; invalid numbers such as negative
+ * values still render their masked bits deterministically.
  */
-export function formatTargetMode(mode: number | null): TargetModeDisplay {
+export function formatTargetMode(
+    mode: number | null | undefined,
+): TargetModeDisplay {
     if (mode === null) {
         return { kind: 'legacy' };
+    }
+    if (typeof mode !== 'number' || !Number.isFinite(mode)) {
+        return { kind: 'none' };
     }
     const effective = mode & 0o777;
     return { kind: 'octal', text: effective.toString(8).padStart(4, '0') };
