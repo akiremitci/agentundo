@@ -40,6 +40,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "file_permissions",
         sql: include_str!("migrations/003_file_permissions.sql"),
     },
+    Migration {
+        version: 4,
+        name: "project_removal",
+        sql: include_str!("migrations/004_project_removal.sql"),
+    },
 ];
 
 const CREATE_SCHEMA_MIGRATIONS: &str = "
@@ -192,9 +197,10 @@ mod tests {
     #[test]
     fn migrations_are_contiguous_starting_at_one() {
         validate_sequence().expect("valid sequence");
-        // Migration 002 registers the Phase 2 recovery journal, migration 003
-        // adds recorded file permission bits.
-        assert_eq!(latest_version(), 3);
+        // Migration 002 registers the Phase 2 recovery journal, 003 adds
+        // recorded file permission bits and 004 adds the soft project removal
+        // marker.
+        assert_eq!(latest_version(), 4);
     }
 
     #[test]
@@ -431,6 +437,7 @@ mod tests {
                 (1, "initial_schema".to_string()),
                 (2, "recovery_journal".to_string()),
                 (3, "file_permissions".to_string()),
+                (4, "project_removal".to_string()),
             ]
         );
     }
@@ -439,11 +446,11 @@ mod tests {
     fn file_permissions_migration_is_additive_and_adds_nullable_modes() {
         let connection = migrated_connection();
 
-        assert_eq!(latest_version(), 3);
+        assert_eq!(latest_version(), 4);
         assert_eq!(
             current_version(&connection).expect("version"),
-            3,
-            "migration 003 must be the newest applied schema"
+            4,
+            "every migration up to 004 must be applied"
         );
 
         // Both mode columns exist, are nullable and carry no default: NULL means
@@ -506,6 +513,7 @@ mod tests {
                 (1, "initial_schema".to_string()),
                 (2, "recovery_journal".to_string()),
                 (3, "file_permissions".to_string()),
+                (4, "project_removal".to_string()),
             ]
         );
     }
@@ -546,7 +554,7 @@ mod tests {
             )
             .expect("legacy rows");
 
-        assert_eq!(apply(&mut connection).expect("applies 003"), 3);
+        assert_eq!(apply(&mut connection).expect("applies 003 and 004"), 4);
 
         // The legacy row survived and its modes stayed NULL.
         let modes: (Option<i64>, Option<i64>) = connection
@@ -617,6 +625,90 @@ mod tests {
             )
             .expect_err("invalid file status must be rejected");
         assert!(error.to_string().to_lowercase().contains("check"));
+    }
+
+    #[test]
+    fn project_removal_migration_upgrades_a_v3_database_without_rewriting_rows() {
+        // A database written before soft removal: migrations 001-003 are
+        // recorded and projects already exist when `apply` runs 004.
+        let mut connection = Connection::open_in_memory().expect("in-memory database");
+        connection
+            .execute_batch(CREATE_SCHEMA_MIGRATIONS)
+            .expect("schema_migrations");
+        for migration in MIGRATIONS.iter().filter(|migration| migration.version < 4) {
+            connection
+                .execute_batch(migration.sql)
+                .expect("earlier migration");
+            connection
+                .execute(
+                    "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, 0)",
+                    params![i64::from(migration.version), migration.name],
+                )
+                .expect("record earlier migration");
+        }
+        assert_eq!(current_version(&connection).expect("version"), 3);
+
+        connection
+            .execute_batch(
+                "INSERT INTO projects (id, name, root_path, created_at, updated_at)
+                     VALUES (1, 'demo', '/work/demo', 10, 20);
+                 INSERT INTO sessions (id, project_id, started_at) VALUES (1, 1, 10);",
+            )
+            .expect("legacy rows");
+
+        assert_eq!(apply(&mut connection).expect("applies 004"), 4);
+
+        // The existing project row is untouched and starts active: removal is a
+        // marker, not a rewrite of the registry.
+        let row: (String, String, i64, i64, Option<i64>) = connection
+            .query_row(
+                "SELECT name, root_path, created_at, updated_at, removed_at FROM projects WHERE id = 1",
+                [],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )
+            .expect("legacy row is readable after the upgrade");
+        assert_eq!(
+            row,
+            ("demo".to_string(), "/work/demo".to_string(), 10, 20, None)
+        );
+
+        // The child record survived too: soft removal preserves history.
+        let sessions: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM sessions WHERE project_id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .expect("sessions count");
+        assert_eq!(sessions, 1);
+
+        // The marker is nullable and carries no default so that legacy rows read
+        // as active.
+        let specs = table_column_specs(&connection, "projects");
+        let (_, notnull, default) = specs
+            .iter()
+            .find(|(name, _, _)| name == "removed_at")
+            .expect("projects is missing column removed_at");
+        assert_eq!(*notnull, 0, "removed_at must be nullable");
+        assert_eq!(*default, None, "removed_at must have no default");
+
+        // Reapplying is idempotent: no migration row is repeated and the
+        // version stays at 4.
+        assert_eq!(apply(&mut connection).expect("second apply"), 4);
+        let recorded: i64 = connection
+            .query_row("SELECT COUNT(*) FROM schema_migrations", [], |row| {
+                row.get(0)
+            })
+            .expect("count");
+        assert_eq!(recorded, 4);
     }
 
     #[test]

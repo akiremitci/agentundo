@@ -81,6 +81,10 @@ impl ProjectRepository for EmptyProjectRepository {
     fn list(&self) -> agentundo_core::CoreResult<Vec<Project>> {
         Ok(Vec::new())
     }
+
+    fn remove(&self, _id: ProjectId) -> agentundo_core::CoreResult<bool> {
+        Ok(false)
+    }
 }
 
 /// Filesystem-backed tracker that implements the two-phase contract without a
@@ -190,6 +194,9 @@ fn project_repository_is_usable_through_a_trait_object() {
         .get(ProjectId::new(1).unwrap())
         .expect("gets")
         .is_none());
+    assert!(!repository
+        .remove(ProjectId::new(1).unwrap())
+        .expect("removes"));
 }
 
 #[test]
