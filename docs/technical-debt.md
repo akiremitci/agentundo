@@ -192,11 +192,11 @@ risk. They are listed here for traceability only; they are not scheduled work.
 
 ## Fixed and verified debt (closed)
 
-| Id | Item | Closed by |
+| Id | Item | Closed by (implementation commit / merge commit) |
 | --- | --- | --- |
-| F-1 | Parent-directory TOCTOU anchoring (Phase 2 MAJOR, M3): path resolution is anchored so a swapped parent cannot redirect the operation. | `5f9794b` / `f3aaa07` |
-| F-2 | Windows temporary-file content spill: temp creation now uses handle-relative `NtCreateFile` instead of a path-based create. | `bfd964b` / `f6620db` |
-| F-3 | Windows delete verification misclassification: handle drop before the re-check plus explicit 303 classification. | `da33db8` / `8cb21b9` |
+| F-1 | Parent-directory TOCTOU anchoring (Phase 2 MAJOR, M3): path resolution is anchored so a swapped parent cannot redirect the operation. | `5f9794b` (implementation) / `f3aaa07` (merge) |
+| F-2 | Windows temporary-file content spill: temp creation now uses handle-relative `NtCreateFile` instead of a path-based create. | `bfd964b` (implementation) / `f6620db` (merge) |
+| F-3 | Windows delete verification misclassification: handle drop before the re-check plus explicit 303 classification. | `da33db8` (implementation) / `8cb21b9` (merge) |
 
 `F-1` was verified by executing the test suite on macOS/Linux hosts. `F-2` and
 `F-3` are Windows-only code paths; their fixes are compile- and clippy-verified for
