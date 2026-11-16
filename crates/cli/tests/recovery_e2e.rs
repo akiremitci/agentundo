@@ -21,6 +21,7 @@ use agentundo_cli::{execute_in, Cli, CliResult};
 use agentundo_core::{
     ChangeSet, FileChange, FileState, ProjectRepository, SnapshotStore, Timestamp,
 };
+use agentundo_recovery::{ApplyOptions, ApplyResult, RecoveryEngine, Selection};
 use agentundo_storage::{
     DataPaths, NewFileAction, NewRecoveryOperation, RecoveryFileActionKind, RecoveryOperationKind,
     RecoveryOperationStatus, Storage,
@@ -494,6 +495,175 @@ fn status_reports_and_reconciles_an_interrupted_operation() {
     );
     assert!(recovered.contains("applied      1"), "{recovered}");
     assert_eq!(workspace.read("src/a.rs"), "alpha\n");
+}
+
+/// Extracts the `  fingerprint: ...` value of a rendered plan.
+///
+/// The value is always taken from the command output instead of being
+/// recomputed here, so the assertion follows the production encoder rather than
+/// a copy of it.
+fn plan_fingerprint(plan: &str) -> String {
+    plan.lines()
+        .find_map(|line| line.strip_prefix("  fingerprint: "))
+        .unwrap_or_else(|| panic!("plan output has no fingerprint line: {plan}"))
+        .trim()
+        .to_string()
+}
+
+/// Returns a fingerprint that differs from `fingerprint` in its last character.
+fn tampered_fingerprint(fingerprint: &str) -> String {
+    let mut tampered = fingerprint.to_string();
+    let last = tampered.pop().expect("a fingerprint is never empty");
+    tampered.push(if last == '0' { '1' } else { '0' });
+    tampered
+}
+
+/// The confirmation is bound to the reviewed plan, not to any value the caller
+/// can invent.
+///
+/// There is deliberately no CLI flag that accepts a fingerprint: `changes undo`
+/// and `changes redo` plan and confirm in one invocation, and
+/// `crates/cli/src/changes.rs` hands the freshly planned fingerprint to
+/// `ApplyOptions::expected_fingerprint` itself. A tampered fingerprint therefore
+/// has no direct command line surface. What the CLI command drives is the
+/// engine's plan/apply pair, so the binding is asserted there, using the plan
+/// output the CLI itself prints as the reference value: the tampered value is
+/// refused before any file write or journal row, and the value printed by the
+/// command is accepted.
+#[test]
+fn a_tampered_plan_fingerprint_is_refused_before_any_file_or_journal_write() {
+    let workspace = Workspace::new();
+    workspace.write("src/a.rs", "v1\n");
+    workspace.run_ok(&[
+        "changes", "record", "--agent", "codex", "--file", "src/a.rs",
+    ]);
+    workspace.write("src/a.rs", "v2\n");
+    workspace.run_ok(&[
+        "changes", "record", "--agent", "codex", "--file", "src/a.rs",
+    ]);
+
+    // The reviewed plan: exactly what the command prints, including its
+    // fingerprint. Nothing was applied yet.
+    let reviewed = workspace.run_ok(&["changes", "undo"]);
+    assert!(reviewed.contains("restore src/a.rs"), "{reviewed}");
+    let printed = plan_fingerprint(&reviewed);
+    assert!(printed.starts_with("sha256:"), "{printed}");
+
+    // Rebuild the same plan through the engine the command drives and prove the
+    // value the user sees is the value an apply is bound to (no hardcoded hash).
+    let storage = workspace.storage();
+    let project = storage
+        .projects()
+        .find_by_root(&workspace.project)
+        .expect("looks up the project")
+        .expect("project is registered");
+    let latest = storage
+        .changes()
+        .latest_change_set_id(project.id)
+        .expect("reads the newest change set")
+        .expect("a change set is recorded");
+    let latest = u64::try_from(latest.get()).expect("change set id fits in u64");
+    let engine = RecoveryEngine::new(&storage).expect("builds the engine");
+    let plan = engine
+        .plan_undo(&Selection::ChangeSet { id: latest }, &workspace.project)
+        .expect("plans the undo");
+    assert_eq!(plan.fingerprint.as_string(), printed);
+
+    // A tampered fingerprint is refused, and the refusal is an outcome the
+    // command would turn into a non-zero exit with this readable message.
+    let refused = engine
+        .apply_undo(
+            &plan,
+            &workspace.project,
+            ApplyOptions {
+                expected_fingerprint: Some(tampered_fingerprint(&printed)),
+                ..ApplyOptions::default()
+            },
+        )
+        .expect("a fingerprint mismatch is reported as an outcome, not an error");
+    assert_eq!(refused.result, ApplyResult::Conflict);
+    assert!(
+        refused
+            .message
+            .contains("plan changed since it was reviewed"),
+        "{}",
+        refused.message
+    );
+    assert!(refused.operation_id.is_none(), "{refused:?}");
+    assert!(refused.file_results.is_empty(), "{refused:?}");
+
+    // Reject before write: the file bytes are untouched and no journal row was
+    // created, which the database and the `history` command both confirm.
+    assert_eq!(
+        fs::read(workspace.project.join("src/a.rs")).expect("reads the file"),
+        b"v2\n"
+    );
+    assert_eq!(
+        storage
+            .recovery_journal()
+            .list_recent_operations(project.id, 100)
+            .expect("lists journal operations")
+            .len(),
+        0
+    );
+    let history = workspace.history();
+    assert!(history.contains("No recovery operations"), "{history}");
+    assert_no_atomic_temp_files(&workspace);
+
+    // Positive control: the fingerprint printed by the command is accepted, so
+    // the check is bound to the value rather than rejecting everything.
+    let applied = engine
+        .apply_undo(
+            &plan,
+            &workspace.project,
+            ApplyOptions {
+                expected_fingerprint: Some(printed),
+                ..ApplyOptions::default()
+            },
+        )
+        .expect("applies with the reviewed fingerprint");
+    assert_eq!(applied.result, ApplyResult::Applied, "{applied:?}");
+    assert!(applied.operation_id.is_some(), "{applied:?}");
+    assert_eq!(workspace.read("src/a.rs"), "v1\n");
+    drop(engine);
+    drop(storage);
+
+    let history = workspace.history();
+    assert!(!history.contains("No recovery operations"), "{history}");
+    assert!(history.contains("undo"), "{history}");
+    assert!(history.contains("applied"), "{history}");
+    assert_eq!(history.lines().count(), 2, "{history}");
+    assert_no_atomic_temp_files(&workspace);
+}
+
+/// A delete row carries no permission marker: deleting a file has no mode to
+/// restore, so no number may be displayed for it.
+#[test]
+fn the_plan_renders_a_delete_row_without_a_mode_marker() {
+    let workspace = Workspace::new();
+    workspace.write("bin/new.sh", "#!/bin/sh\necho v1\n");
+    #[cfg(unix)]
+    workspace.chmod("bin/new.sh", 0o755);
+    workspace.run_ok(&[
+        "changes",
+        "record",
+        "--agent",
+        "codex",
+        "--file",
+        "bin/new.sh",
+    ]);
+
+    let plan = workspace.run_ok(&["changes", "undo", "--dry-run"]);
+    let row = plan
+        .lines()
+        .find(|line| line.trim_start().starts_with("delete "))
+        .unwrap_or_else(|| panic!("plan has no delete row: {plan}"));
+    assert!(row.contains("bin/new.sh"), "{plan}");
+    assert!(
+        !row.contains("[mode"),
+        "a delete row must not render a mode marker: {row}"
+    );
+    assert_eq!(workspace.read("bin/new.sh"), "#!/bin/sh\necho v1\n");
 }
 
 #[test]
