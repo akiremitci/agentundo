@@ -8,16 +8,28 @@
 //! Filesystem result types and permission rules used by the recovery engine.
 //!
 //! Every filesystem operation of the recovery engine is *anchored*: it is
-//! performed relative to a directory handle opened once for the canonical
-//! project root, never by re-resolving an absolute path by name. See
-//! [`crate::anchor::AnchoredRoot`] for the platform layer (POSIX `*at` calls on
-//! Unix, handle based Win32 calls on Windows) and the validation sequence that
-//! closes the parent-directory TOCTOU window.
+//! performed relative to a directory descriptor or handle opened once for the
+//! canonical project root. See [`crate::anchor::AnchoredRoot`] for the platform
+//! layer and the exact validation sequence. On Unix every step uses the POSIX
+//! `*at` family, so no absolute path is ever re-resolved by name. On Windows a
+//! directory is reached by opening its absolute path, but every content write
+//! and delete is executed relative to the pinned parent handle through
+//! `NtCreateFile(RootDirectory = parent)` and
+//! `SetFileInformationByHandle(...RootDirectory = parent)`, and directory
+//! identities (volume serial + file index) are compared before publishing.
 //!
 //! This module only holds the platform independent pieces: the observable
 //! content state, the inspection errors, the atomic-write failure phases, the
 //! permission resolution rule and the temporary file naming. It never touches
 //! the filesystem itself, so it cannot be the place where a path is followed.
+//!
+//! Every destination read (compare-and-swap validation, delete validation and
+//! rollback verification) is bounded by [`crate::EngineConfig::max_file_size`]:
+//! the size is read from the metadata of the already opened file and a larger
+//! destination is refused *before* its bytes are read. An oversized destination
+//! is therefore a validation failure (a `NotPublished` refusal for a write, a
+//! `NotRemoved` refusal for a delete), never a silent pass and never an
+//! unbounded read.
 //!
 //! The temporary file of an atomic write is always created `0o600` and keeps
 //! exactly those bits for its whole lifetime: the final mode is applied to the
@@ -277,9 +289,74 @@ pub(crate) fn set_before_rename_hook(hook: Option<BeforeRenameHook>) {
 }
 
 #[cfg(test)]
+type AfterRenameHook = Box<dyn Fn(&Path)>;
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only hook called with the published destination's display path
+    /// immediately after the rename succeeded and before the post-publish
+    /// identity check. It cannot abort anything: the change is already
+    /// published. Its only purpose is to let a test replace the destination in
+    /// that window and observe the [`AtomicWriteError::NotStable`] path.
+    ///
+    /// The path is only a display/observation aid: it is never used to perform
+    /// the operation itself.
+    static AFTER_RENAME_HOOK: RefCell<Option<AfterRenameHook>> = RefCell::new(None);
+}
+
+/// Runs the installed post-publish hook, defaulting to "do nothing".
+#[cfg(test)]
+pub(crate) fn after_rename_hook(path: &Path) {
+    AFTER_RENAME_HOOK.with(|slot| {
+        if let Some(hook) = slot.borrow().as_ref() {
+            hook(path);
+        }
+    });
+}
+
+/// Installs or clears the post-publish hook of the current thread.
+#[cfg(test)]
+pub(crate) fn set_after_rename_hook(hook: Option<AfterRenameHook>) {
+    AFTER_RENAME_HOOK.with(|slot| *slot.borrow_mut() = hook);
+}
+
+#[cfg(test)]
+type RootVerifyHook = Box<dyn Fn(&Path)>;
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only hook called with the canonical project root immediately before
+    /// the root identity re-verification of a mutating operation. It lets a test
+    /// swap the root path in that window and observe the refusal.
+    ///
+    /// The path is only a display/observation aid: it is never used to perform
+    /// the operation itself.
+    static ROOT_VERIFY_HOOK: RefCell<Option<RootVerifyHook>> = RefCell::new(None);
+}
+
+/// Runs the installed root-verification hook, defaulting to "do nothing".
+#[cfg(test)]
+pub(crate) fn run_root_verify_hook(root: &Path) {
+    ROOT_VERIFY_HOOK.with(|slot| {
+        if let Some(hook) = slot.borrow().as_ref() {
+            hook(root);
+        }
+    });
+}
+
+/// Installs or clears the root-verification hook of the current thread.
+#[cfg(test)]
+pub(crate) fn set_root_verify_hook(hook: Option<RootVerifyHook>) {
+    ROOT_VERIFY_HOOK.with(|slot| *slot.borrow_mut() = hook);
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    use crate::anchor::{AnchoredRoot, DestinationState};
+    use crate::anchor::{AnchoredRoot, DestinationState, RemoveError};
+
+    /// Limit used by the write tests: large enough for every fixture.
+    const TEST_LIMIT: u64 = 10 * 1024 * 1024;
 
     fn root(path: &Path) -> AnchoredRoot {
         AnchoredRoot::open(path, true).expect("opens the anchored root")
@@ -331,6 +408,7 @@ mod tests {
                 None,
                 DestinationState::Unchecked,
                 Some(0o640),
+                TEST_LIMIT,
             )
             .expect("writes atomically");
 
@@ -353,6 +431,7 @@ mod tests {
                 None,
                 DestinationState::Unchecked,
                 None,
+                TEST_LIMIT,
             )
             .expect("writes atomically");
 
@@ -379,6 +458,7 @@ mod tests {
                 Some(&expected),
                 DestinationState::Unchecked,
                 Some(0o000),
+                TEST_LIMIT,
             )
             .expect("writes atomically");
         assert_eq!(mode_of(&anchor, "restored.txt"), Some(0o000));
@@ -403,6 +483,7 @@ mod tests {
                 Some(&wrong),
                 DestinationState::Unchecked,
                 Some(0o644),
+                TEST_LIMIT,
             )
             .expect_err("the staged content must be verified");
 
@@ -410,6 +491,61 @@ mod tests {
         assert_eq!(mode_of(&anchor, "restored.txt"), Some(0o644));
         assert_eq!(fs::read(&path).expect("reads"), b"old".to_vec());
         assert!(temp_files(temp.path()).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_refuses_a_destination_over_the_size_limit() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let anchor = root(temp.path());
+        let path = temp.path().join("huge.txt");
+        let big = vec![b'x'; 64];
+        fs::write(&path, &big).expect("writes the oversized destination");
+
+        // The compare-and-swap read is bounded: the destination is refused from
+        // its metadata size, before a byte is read and before anything is
+        // published.
+        let expected = ContentHash::from_bytes(&big);
+        let error = anchor
+            .atomic_write(
+                Path::new("huge.txt"),
+                b"new",
+                None,
+                DestinationState::Hash(&expected),
+                Some(0o600),
+                8,
+            )
+            .expect_err("the oversized destination must be refused");
+
+        assert!(!error.is_published(), "the rename must not have happened");
+        assert!(
+            error
+                .to_string()
+                .contains("larger than the configured limit"),
+            "{error}"
+        );
+        assert_eq!(fs::read(&path).expect("reads"), big);
+        assert!(temp_files(temp.path()).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remove_refuses_a_destination_over_the_size_limit() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let anchor = root(temp.path());
+        let path = temp.path().join("huge.txt");
+        let big = vec![b'x'; 64];
+        fs::write(&path, &big).expect("writes the oversized destination");
+
+        let expected = ContentHash::from_bytes(&big);
+        let error = anchor
+            .remove(Path::new("huge.txt"), &expected, 8)
+            .expect_err("the oversized destination must be refused");
+
+        // Nothing was unlinked: an oversized file is never examined and never
+        // deleted.
+        assert!(matches!(error, RemoveError::NotRemoved(_)));
+        assert_eq!(fs::read(&path).expect("reads"), big);
     }
 
     #[cfg(unix)]
@@ -444,6 +580,7 @@ mod tests {
             None,
             DestinationState::Unchecked,
             Some(0o777),
+            TEST_LIMIT,
         );
         set_before_rename_hook(None);
 
@@ -485,6 +622,7 @@ mod tests {
                 None,
                 DestinationState::Unchecked,
                 Some(0o600),
+                TEST_LIMIT,
             )
             .expect_err("the rename must fail");
         assert!(!error.is_published());

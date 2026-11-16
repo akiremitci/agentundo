@@ -58,7 +58,17 @@ pub struct EngineConfig {
     /// ancestor detection is not recommended: it weakens the path-traversal
     /// defence even though the canonical-root check still rejects escapes.
     pub detect_symlinks: bool,
-    /// Maximum size of a file that planning or applying will read (10 MiB).
+    /// Maximum size of a file that planning, applying or rollback will read
+    /// (10 MiB by default).
+    ///
+    /// Every read the engine performs on a project file is bounded by this value:
+    /// planning inspections, compare-and-swap and absence validation before a
+    /// write, the content verification before a delete, and rollback verification
+    /// reads. The size is taken from the metadata of the already opened file, so
+    /// an oversized file is refused *before* its bytes are read: a write is
+    /// refused as `NotPublished` and a delete as `NotRemoved`, and an inspection
+    /// or verification read fails instead of buffering the file. The limit is
+    /// never a silent pass.
     pub max_file_size: u64,
     /// Restore the recorded permission bits after writing a file.
     ///
@@ -1189,7 +1199,7 @@ impl RecoveryEngine {
         }
 
         if let Some(message) = failure {
-            let report = rollback(&anchor, &applied);
+            let report = rollback(&anchor, &applied, self.config.max_file_size);
             let rolled_back = report.is_clean();
             let mut outcome_message = if rolled_back {
                 format!("apply failed and was rolled back: {message}")
@@ -1329,7 +1339,7 @@ impl RecoveryEngine {
                 // Only the file is removed: the parent directory keeps its bits.
                 // The anchored delete re-validates the parent and the content
                 // before it unlinks, so a swapped path is never deleted.
-                let removed = anchor.remove(&file.relative, &current);
+                let removed = anchor.remove(&file.relative, &current, self.config.max_file_size);
                 let record = |applied: &mut Vec<AppliedChange>| {
                     applied.push(AppliedChange::Removed {
                         path: file.path.clone(),
@@ -1401,6 +1411,7 @@ impl RecoveryEngine {
                     Some(target_hash),
                     destination,
                     final_mode,
+                    self.config.max_file_size,
                 ) {
                     Ok(()) => {}
                     Err(error) if !error.is_published() => {
@@ -1436,7 +1447,7 @@ impl RecoveryEngine {
                 // unreadable (a recorded `0o000`/`0o200` target mode is legal
                 // and must stay a success). Every other error still fails the
                 // operation.
-                match anchor.verify_hash(&file.relative, target_hash) {
+                match anchor.verify_hash(&file.relative, target_hash, self.config.max_file_size) {
                     Ok(true) => {}
                     Ok(false) => {
                         return Err(RecoveryError::Failed {
@@ -1733,7 +1744,13 @@ fn parse_hash(value: Option<&str>, path: &str) -> RecoveryResult<Option<ContentH
 /// moved out of the project, was replaced by a symlink, or whose content no
 /// longer matches what this batch wrote is reported and left untouched: a
 /// rollback never overwrites blindly and never writes outside the project root.
-fn rollback(anchor: &AnchoredRoot, applied: &[AppliedChange]) -> RollbackReport {
+/// `max_file_size` bounds every verification read, so an oversized file written
+/// by somebody else is refused instead of being read into memory.
+fn rollback(
+    anchor: &AnchoredRoot,
+    applied: &[AppliedChange],
+    max_file_size: u64,
+) -> RollbackReport {
     let mut report = RollbackReport::default();
 
     for change in applied.iter().rev() {
@@ -1743,7 +1760,7 @@ fn rollback(anchor: &AnchoredRoot, applied: &[AppliedChange]) -> RollbackReport 
                 relative,
                 previous: Some((bytes, mode)),
                 written,
-            } => match anchor.content_hash(relative) {
+            } => match anchor.content_hash(relative, max_file_size) {
                 Ok(Some(current)) if current == *written => {
                     restore_file(
                         anchor,
@@ -1751,6 +1768,7 @@ fn rollback(anchor: &AnchoredRoot, applied: &[AppliedChange]) -> RollbackReport 
                         relative,
                         bytes,
                         rollback_mode(*mode),
+                        max_file_size,
                         &mut report,
                     );
                 }
@@ -1767,10 +1785,10 @@ fn rollback(anchor: &AnchoredRoot, applied: &[AppliedChange]) -> RollbackReport 
                 relative,
                 previous: None,
                 written,
-            } => match anchor.content_hash(relative) {
+            } => match anchor.content_hash(relative, max_file_size) {
                 Ok(None) => {}
                 Ok(Some(current)) if current == *written => {
-                    if let Err(error) = anchor.remove(relative, written) {
+                    if let Err(error) = anchor.remove(relative, written, max_file_size) {
                         let error = error.into_io();
                         if error.kind() != std::io::ErrorKind::NotFound {
                             report.errors.push(format!("cannot remove {path}: {error}"));
@@ -1794,6 +1812,7 @@ fn rollback(anchor: &AnchoredRoot, applied: &[AppliedChange]) -> RollbackReport 
                     relative,
                     previous,
                     rollback_mode(*mode),
+                    max_file_size,
                     &mut report,
                 ),
                 Ok(true) => report.skipped.push(format!(
@@ -1823,12 +1842,13 @@ fn restore_file(
     relative: &Path,
     bytes: &[u8],
     mode: Option<u32>,
+    max_file_size: u64,
     report: &mut RollbackReport,
 ) {
     let expected = ContentHash::from_bytes(bytes);
     // The rollback replaces the state this batch wrote, so the destination must
     // still hold exactly that state when the write publishes.
-    let current = anchor.content_hash(relative);
+    let current = anchor.content_hash(relative, max_file_size);
     let destination = match &current {
         Ok(Some(previous)) => DestinationState::Hash(previous),
         Ok(None) => DestinationState::Absent,
@@ -1838,14 +1858,21 @@ fn restore_file(
             return;
         }
     };
-    if let Err(error) = anchor.atomic_write(relative, bytes, Some(&expected), destination, mode) {
+    if let Err(error) = anchor.atomic_write(
+        relative,
+        bytes,
+        Some(&expected),
+        destination,
+        mode,
+        max_file_size,
+    ) {
         report
             .errors
             .push(format!("cannot restore {path}: {error}"));
         return;
     }
 
-    match anchor.verify_hash(relative, &expected) {
+    match anchor.verify_hash(relative, &expected, max_file_size) {
         Ok(true) => {}
         Ok(false) => report
             .errors
@@ -1931,6 +1958,9 @@ fn to_sql_id(value: u64, entity: &str) -> RecoveryResult<i64> {
 mod tests {
     use super::*;
 
+    /// Upper bound used by the rollback tests for every verification read.
+    const TEST_LIMIT: u64 = 10 * 1024 * 1024;
+
     /// Opens the temporary directory as an anchored root.
     fn anchored(root: &Path) -> AnchoredRoot {
         AnchoredRoot::open(root, true).expect("opens the anchored root")
@@ -1956,7 +1986,7 @@ mod tests {
 
         // The current content cannot be hashed, so it cannot be proven to be
         // what this batch wrote: the file is left untouched and reported.
-        let report = rollback(&anchored(temp.path()), &applied);
+        let report = rollback(&anchored(temp.path()), &applied, TEST_LIMIT);
         assert!(report.errors.is_empty(), "{:?}", report.errors);
         assert_eq!(report.skipped.len(), 1, "{:?}", report.skipped);
         assert!(report.skipped[0].contains("cannot verify"));
@@ -1985,7 +2015,7 @@ mod tests {
 
         // The real previous bits are put back even though they deny reading; the
         // redundant read-back is reported as unverifiable, never as corruption.
-        let report = rollback(&anchored(temp.path()), &applied);
+        let report = rollback(&anchored(temp.path()), &applied, TEST_LIMIT);
         assert!(report.errors.is_empty(), "{:?}", report.errors);
         assert!(
             report
@@ -2061,7 +2091,7 @@ mod tests {
         // A third party edits the file after the batch wrote it: the rollback
         // must not overwrite that edit.
         std::fs::write(&path, b"third-party edit").expect("writes the manual edit");
-        let report = rollback(&anchored(temp.path()), &applied);
+        let report = rollback(&anchored(temp.path()), &applied, TEST_LIMIT);
         assert!(report.errors.is_empty(), "{:?}", report.errors);
         assert_eq!(report.skipped.len(), 1);
         assert!(report.skipped[0].contains("changed again"));
@@ -2073,7 +2103,7 @@ mod tests {
 
         // When nothing else touched the file, the previous bytes are restored.
         std::fs::write(&path, b"after").expect("restores the batch result");
-        let report = rollback(&anchored(temp.path()), &applied);
+        let report = rollback(&anchored(temp.path()), &applied, TEST_LIMIT);
         assert!(report.is_clean(), "{:?}", report.errors);
         assert_eq!(std::fs::read(&path).expect("reads"), b"before".to_vec());
     }

@@ -15,60 +15,112 @@
 //! symlink pointing elsewhere, or swap the target file — and a name based write
 //! would then land wherever the name resolves at that moment.
 //!
-//! [`AnchoredRoot`] resolves the canonical project root **once**, opens it as a
-//! directory handle, and performs every read, write, mode change and delete
-//! relative to handles derived from that root. The project path is never
-//! re-resolved for an operation.
+//! [`AnchoredRoot`] resolves the canonical project root once, opens it as a
+//! directory descriptor or handle, and derives every read, write, mode change
+//! and delete from that root. The rest of the sequence is described below
+//! exactly as it is implemented; it is deliberately not described as a single
+//! syscall or as an atomic transaction.
 //!
-//! ## Validation sequence (Unix)
+//! ## Operation sequence
 //!
-//! A write is published with `renameat(parent_fd, temp, parent_fd, dest)` where
-//! `parent_fd` is the directory handle that was walked from the root with
-//! `O_NOFOLLOW`:
+//! An atomic write performs these steps in order:
 //!
-//! 1. Before publishing, the parent is re-walked from the root handle and its
-//!    `(st_dev, st_ino)` identity is compared with the pinned parent handle. A
-//!    moved, replaced or missing parent therefore fails *before* the rename.
-//! 2. For a restore, the destination is re-read through the anchored walk and
-//!    its hash is compared with the compare-and-swap hash the caller expects.
-//! 3. The rename is performed relative to the pinned parent handle.
-//! 4. After publishing, the destination is re-read through the anchored walk
-//!    and its inode identity is compared with the staged file. A mismatch is
-//!    reported as [`AtomicWriteError::NotStable`], which is a *published*
-//!    failure: the engine journals the change and rolls the batch back.
+//! 1. **Root identity re-verification.** The canonical root path is resolved
+//!    read-only and its identity is compared with the pinned root descriptor
+//!    (Unix: `st_dev` + `st_ino`; Windows: volume serial + file index). A root
+//!    that was renamed and replaced fails here, before anything is created.
+//! 2. **Walk and pin.** The ancestor components are walked from the root
+//!    (Unix: `openat(..., O_NOFOLLOW)`; Windows: path opens plus reparse and
+//!    identity checks) and the parent directory is pinned as a descriptor or
+//!    handle.
+//! 3. **Create the temporary file relative to the pinned parent.** Unix uses
+//!    `openat(parent, temp, O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)`. Windows uses
+//!    `NtCreateFile` with `RootDirectory = parent handle` and a relative
+//!    `UNICODE_STRING` name, so the name is resolved against the pinned handle
+//!    and never against a path again.
+//! 4. **Write, flush and read back the staged bytes through that handle.** The
+//!    staged content is compared with the expected hash before anything is
+//!    published.
+//! 5. **Pre-publish validation.** The parent is re-walked and its identity is
+//!    compared with the pinned parent, and the destination is re-read (bounded
+//!    by `max_file_size`) and compared with the compare-and-swap hash or with
+//!    absence. A failure here removes the temporary file through the pinned
+//!    parent and leaves the destination untouched.
+//! 6. **Publish.** Unix: `renameat(parent, temp, parent, dest)`. Windows:
+//!    `SetFileInformationByHandle(FileRenameInfo)` on the staged handle with
+//!    the pinned parent as `RootDirectory`.
+//! 7. **Post-publish check.** The parent and the destination are re-walked and
+//!    their identities are compared with the pinned parent and the staged file.
+//!    A mismatch is [`AtomicWriteError::NotStable`], a *published* failure: the
+//!    engine journals the change and rolls the batch back.
+//! 8. **Final mode (Unix).** The resolved bits are applied with `fchmod` on the
+//!    handle that was held across the rename, and the destination directory is
+//!    fsynced through its descriptor.
 //!
-//! Deletes follow the same shape (re-walk, identity check, content hash check,
-//! `unlinkat`, post-delete re-check). A failing pre-publish validation removes
-//! the temporary file through the directory handle and leaves the destination
-//! untouched.
+//! Deletes follow the same shape: root verification, walk, parent identity
+//! re-check, bounded content read and hash comparison, delete, post-delete
+//! re-check.
+//!
+//! ## Destination size limit
+//!
+//! Every destination read is bounded by the caller's `max_file_size`: the size
+//! is taken from the metadata of the already opened destination and a larger
+//! destination is refused before its bytes are read. An oversized destination is
+//! a validation failure (a `NotPublished` refusal for a write, `NotRemoved` for
+//! a delete, an inspection error for a verification read), never a silent pass.
+//!
+//! ## Root identity re-verification
+//!
+//! The canonical root is opened once and its identity is recorded. The *path*
+//! is then re-resolved read-only before every mutating anchored operation and
+//! must still name the same directory. Threat model: an attacker who can write
+//! to the directory *outside* the project can rename the project root and put a
+//! different directory at its old path. Without this check the pinned root would
+//! keep pointing at a directory that is no longer what the project path names.
+//! The check is a read-only path resolution (a `canonicalize` plus a re-open and
+//! identity comparison); the actual I/O stays anchored to the pinned root and
+//! never uses the re-resolved path. It covers apply, rollback and the delete
+//! phase of a recovery operation, because every one of them enters through
+//! [`AnchoredRoot::atomic_write`] or [`AnchoredRoot::remove`].
 //!
 //! ## `detect_symlinks = false`
 //!
-//! The opt-out does not fall back to name based operations. When an ancestor
-//! component is a symlink, the validation path is resolved read-only
-//! (`readlinkat`/`canonicalize`), the result must start with the canonical
-//! project root, and the walk **restarts from the root handle** over the
-//! resolved components (still `O_NOFOLLOW`). A symlink that leaves the project
-//! is rejected with the existing "path escapes the canonical project root"
-//! error. A symlinked leaf is always rejected, in both modes.
+//! The opt-out does not fall back to unvalidated name based operations. When an
+//! ancestor component is a symlink, its target is resolved read-only, the result
+//! must stay inside the canonical project root, and the walk **restarts from the
+//! root** over the resolved components (still rejecting a symlinked leaf). A
+//! symlink that leaves the project is rejected with the existing "path escapes
+//! the canonical project root" error. A symlinked leaf is always rejected, in
+//! both modes.
 //!
-//! ## Residual window
+//! ## Residual windows
 //!
-//! A directory can still be moved after the pre-publish identity check and
-//! before the `renameat`/`unlinkat` call. That window is a single syscall wide
-//! and cannot be closed by POSIX (there is no rename relative to a verified
-//! parent identity); the check is placed as late as possible to keep it minimal.
+//! A directory can still be swapped after the last name based check. On Unix the
+//! remaining interval is the sequence of anchored calls that publish the
+//! temporary file: the pre-publish identity check, the destination comparison,
+//! `renameat`/`unlinkat` and the post-publish check are separate syscalls, and
+//! POSIX offers no rename relative to a verified parent identity, so a swap that
+//! wins the race inside that interval is detected by the post-publish check and
+//! reported as `NotStable` rather than prevented. On Windows the parent handle is
+//! obtained by opening a path, so the interval includes that open; the content
+//! write itself is handle relative, and a retargeted destination is likewise
+//! caught by the post-publish identity check.
 //!
 //! ## Windows
 //!
-//! The Windows layer uses handles only: directory and file handles are opened
-//! with `FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT`, reparse
-//! points are rejected through `FILE_ATTRIBUTE_REPARSE_POINT`, identities are
-//! compared through `GetFileInformationByHandle` (volume serial + file index),
-//! publishing uses `SetFileInformationByHandle(FileRenameInfo)` with the pinned
-//! parent as `RootDirectory`, and deletes use `FileDispositionInfo`. If a
-//! required primitive is unavailable the operation is refused before any write;
-//! there is no path based fallback.
+//! Directories and files are opened with
+//! `FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT`; reparse points
+//! are rejected through `FILE_ATTRIBUTE_REPARSE_POINT`; identities are compared
+//! through `GetFileInformationByHandle` (volume serial + file index). The
+//! temporary file is created with `NtCreateFile` relative to the pinned parent
+//! handle (`RootDirectory` + relative `UNICODE_STRING`, `FILE_CREATE`,
+//! `FILE_NON_DIRECTORY_FILE`, `FILE_OPEN_REPARSE_POINT`), the destination is
+//! validated through a relative open of the pinned parent, publishing uses
+//! `SetFileInformationByHandle(FileRenameInfo)` with the pinned parent as
+//! `RootDirectory`, and deletes read and mark the file for deletion through one
+//! relative handle (`FileDispositionInfo`). If a required primitive is
+//! unavailable the operation is refused before any write; there is no path based
+//! fallback.
 
 use std::io;
 use std::path::Path;
@@ -166,6 +218,19 @@ impl AnchoredRoot {
         self.inner.canonical_root()
     }
 
+    /// Re-verifies that the canonical root path still names the pinned root.
+    ///
+    /// The path is resolved read-only and its identity is compared with the
+    /// descriptor/handle recorded at [`AnchoredRoot::open`]. It is called before
+    /// every mutating operation, so a root that was renamed and replaced outside
+    /// the project is refused before any write. See the module documentation for
+    /// the threat model and the residual windows.
+    fn verify_root(&self) -> io::Result<()> {
+        #[cfg(test)]
+        crate::fs_ops::run_root_verify_hook(self.inner.canonical_root());
+        self.inner.verify_root()
+    }
+
     /// Reads the current state of `relative` through the anchored walk.
     pub(crate) fn inspect(
         &self,
@@ -178,12 +243,16 @@ impl AnchoredRoot {
 
     /// Writes `bytes` to `relative` atomically, anchored to the project root.
     ///
-    /// The temporary file is created `0o600` in the destination directory, the
-    /// bytes are written, fsynced and verified through the open handle, the
-    /// destination is validated against `destination`, the file is published
-    /// with a directory-relative rename, the published inode is re-verified,
-    /// `final_mode` is applied to the destination through the held handle and
-    /// the destination directory is fsynced.
+    /// The temporary file is created `0o600` next to the destination relative to
+    /// the pinned parent (never by resolving a path again), the bytes are
+    /// written, fsynced and verified through the open handle, the destination is
+    /// validated against `destination` (bounded by `max_file_size`), the file is
+    /// published, the published inode is re-verified, `final_mode` is applied to
+    /// the destination through the held handle and the destination directory is
+    /// fsynced.
+    ///
+    /// The root identity is re-verified first; a root path that no longer names
+    /// the pinned root is refused as `NotPublished`.
     pub(crate) fn atomic_write(
         &self,
         relative: &Path,
@@ -191,7 +260,9 @@ impl AnchoredRoot {
         staged_expected: Option<&ContentHash>,
         destination: DestinationState<'_>,
         final_mode: Option<u32>,
+        max_file_size: u64,
     ) -> Result<(), AtomicWriteError> {
+        self.verify_root().map_err(AtomicWriteError::NotPublished)?;
         self.inner.atomic_write(
             relative,
             bytes,
@@ -199,23 +270,40 @@ impl AnchoredRoot {
             destination,
             final_mode,
             self.detect_symlink_ancestors,
+            max_file_size,
         )
     }
 
     /// Removes `relative` after verifying that it still holds `expected`.
+    ///
+    /// The content read is bounded by `max_file_size`; an oversized destination
+    /// is refused as `NotRemoved`. The root identity is re-verified first.
     pub(crate) fn remove(
         &self,
         relative: &Path,
         expected: &ContentHash,
+        max_file_size: u64,
     ) -> Result<(), RemoveError> {
-        self.inner
-            .remove(relative, expected, self.detect_symlink_ancestors)
+        self.verify_root().map_err(RemoveError::NotRemoved)?;
+        self.inner.remove(
+            relative,
+            expected,
+            self.detect_symlink_ancestors,
+            max_file_size,
+        )
     }
 
     /// Returns the content hash stored at `relative`, or `None` when absent.
-    pub(crate) fn content_hash(&self, relative: &Path) -> io::Result<Option<ContentHash>> {
+    ///
+    /// The read is bounded by `max_file_size`; an oversized file yields an error
+    /// instead of being read into memory.
+    pub(crate) fn content_hash(
+        &self,
+        relative: &Path,
+        max_file_size: u64,
+    ) -> io::Result<Option<ContentHash>> {
         self.inner
-            .content_hash(relative, self.detect_symlink_ancestors)
+            .content_hash(relative, self.detect_symlink_ancestors, max_file_size)
     }
 
     /// Returns whether `relative` exists, without following a final symlink.
@@ -230,7 +318,14 @@ impl AnchoredRoot {
     }
 
     /// Verifies that `relative` currently holds exactly `expected` content.
-    pub(crate) fn verify_hash(&self, relative: &Path, expected: &ContentHash) -> io::Result<bool> {
-        Ok(self.content_hash(relative)?.as_ref() == Some(expected))
+    ///
+    /// The read is bounded by `max_file_size` like any other destination read.
+    pub(crate) fn verify_hash(
+        &self,
+        relative: &Path,
+        expected: &ContentHash,
+        max_file_size: u64,
+    ) -> io::Result<bool> {
+        Ok(self.content_hash(relative, max_file_size)?.as_ref() == Some(expected))
     }
 }

@@ -45,6 +45,10 @@ impl Root {
         Path::new("")
     }
 
+    pub(crate) fn verify_root(&self) -> io::Result<()> {
+        Err(unsupported())
+    }
+
     pub(crate) fn inspect(
         &self,
         _relative: &Path,
@@ -58,6 +62,8 @@ impl Root {
         ))
     }
 
+    // Same signature as the supported platforms; see the Unix implementation.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn atomic_write(
         &self,
         _relative: &Path,
@@ -66,6 +72,7 @@ impl Root {
         _destination: DestinationState<'_>,
         _final_mode: Option<u32>,
         _detect_symlink_ancestors: bool,
+        _max_file_size: u64,
     ) -> Result<(), AtomicWriteError> {
         Err(AtomicWriteError::NotPublished(unsupported()))
     }
@@ -75,6 +82,7 @@ impl Root {
         _relative: &Path,
         _expected: &ContentHash,
         _detect_symlink_ancestors: bool,
+        _max_file_size: u64,
     ) -> Result<(), RemoveError> {
         Err(RemoveError::NotRemoved(unsupported()))
     }
@@ -83,6 +91,7 @@ impl Root {
         &self,
         _relative: &Path,
         _detect_symlink_ancestors: bool,
+        _max_file_size: u64,
     ) -> io::Result<Option<ContentHash>> {
         Err(unsupported())
     }
