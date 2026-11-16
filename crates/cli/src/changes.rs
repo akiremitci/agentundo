@@ -764,12 +764,20 @@ fn render_plan(plan: &UndoPlan) -> String {
 /// Renders the permission marker shown on a planned file line.
 ///
 /// Only restore-type actions carry bits: a delete removes the file and a
-/// `keep_current` row is not written. The displayed value is the effective one,
+/// `keep_current` row is not written. An idempotent row ("already at target")
+/// is skipped by the apply step before any file is written or any mode is
+/// applied, so it must not advertise bits either; the same `is_idempotent`
+/// signal that produces the `[already at target]` marker gates this one, which
+/// keeps the approval surface honest. The displayed value is the effective one,
 /// so the setuid, setgid and sticky bits are masked away exactly like the apply
 /// step does; the user approves the bits that will really be applied. A legacy
 /// action has no recorded bits (an existing file keeps its current bits, an
 /// absent one gets a private default), so no number is invented for it.
 fn render_mode_marker(action: &FileAction) -> String {
+    if action.is_idempotent {
+        return String::new();
+    }
+
     match action.action {
         FileActionType::Restore | FileActionType::RestoreAnyway => match action.target_mode {
             Some(mode) => format!(" [mode {:04o}]", mode & 0o777),
@@ -1911,6 +1919,16 @@ mod tests {
 
     /// Builds a one-file plan for rendering tests.
     fn plan_with_action(action: FileActionType, target_mode: Option<u32>) -> UndoPlan {
+        plan_with_action_state(action, target_mode, false)
+    }
+
+    /// Builds a one-file plan carrying an explicit idempotence flag, which is
+    /// the signal the engine uses to skip a row entirely.
+    fn plan_with_action_state(
+        action: FileActionType,
+        target_mode: Option<u32>,
+        is_idempotent: bool,
+    ) -> UndoPlan {
         let mut plan = UndoPlan::new(
             Selection::File {
                 path: "src/a.rs".to_string(),
@@ -1932,7 +1950,7 @@ mod tests {
                 expected_hash: None,
                 target_executable: false,
                 target_mode,
-                is_idempotent: false,
+                is_idempotent,
             },
         );
         plan
@@ -2001,6 +2019,43 @@ mod tests {
         let output = render_plan(&plan);
         assert!(output.contains("\n    keep_current src/a.rs"), "{output}");
         assert!(!output.contains("[mode"), "{output}");
+    }
+
+    #[test]
+    fn plan_renders_no_mode_for_an_idempotent_restore() {
+        // The engine skips an idempotent row before writing the file or applying
+        // any bits, so advertising a mode on it would be an untruth. The row
+        // still says it is already at target.
+        let plan = plan_with_action_state(FileActionType::Restore, Some(0o644), true);
+        let output = render_plan(&plan);
+        assert!(
+            output.contains("\n    restore src/a.rs [already at target]"),
+            "{output}"
+        );
+        assert!(
+            !output.contains("[mode"),
+            "an idempotent restore must not render a mode marker: {output}"
+        );
+        assert!(!output.contains("0644"), "{output}");
+
+        // Same for a legacy record: no bits are recorded and none are applied.
+        let plan = plan_with_action_state(FileActionType::Restore, None, true);
+        let output = render_plan(&plan);
+        assert!(output.contains("[already at target]"), "{output}");
+        assert!(
+            !output.contains("legacy: not recorded"),
+            "an idempotent restore must not render the legacy marker: {output}"
+        );
+    }
+
+    #[test]
+    fn plan_does_not_mark_keep_current_as_already_at_target() {
+        // Guards the gating pair: only the idempotence flag suppresses the mode
+        // marker, and only restore-type actions would have carried one anyway.
+        let plan = plan_with_action(FileActionType::KeepCurrent, None);
+        let output = render_plan(&plan);
+        assert!(!output.contains("[mode"), "{output}");
+        assert!(!output.contains("[already at target]"), "{output}");
     }
 
     #[cfg(unix)]

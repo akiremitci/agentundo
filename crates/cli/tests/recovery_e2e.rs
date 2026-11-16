@@ -666,6 +666,55 @@ fn the_plan_renders_a_delete_row_without_a_mode_marker() {
     assert_eq!(workspace.read("bin/new.sh"), "#!/bin/sh\necho v1\n");
 }
 
+/// An idempotent restore row carries no permission marker: the engine skips it
+/// before writing the file or applying any bits, so no mode may be displayed.
+#[cfg(unix)]
+#[test]
+fn the_plan_renders_an_idempotent_restore_row_without_a_mode_marker() {
+    let workspace = Workspace::new();
+    workspace.write("secret.env", "SECRET=v1\n");
+    workspace.chmod("secret.env", 0o600);
+    workspace.run_ok(&[
+        "changes",
+        "record",
+        "--agent",
+        "codex",
+        "--file",
+        "secret.env",
+    ]);
+    workspace.write("secret.env", "SECRET=v2\n");
+    workspace.chmod("secret.env", 0o600);
+    workspace.run_ok(&[
+        "changes",
+        "record",
+        "--agent",
+        "codex",
+        "--file",
+        "secret.env",
+    ]);
+
+    // Put the content back at the undo target while the mode differs, so the
+    // row is idempotent even though its recorded bits are not the current ones.
+    workspace.write("secret.env", "SECRET=v1\n");
+    workspace.chmod("secret.env", 0o644);
+
+    let plan = workspace.run_ok(&["changes", "undo", "--dry-run"]);
+    let row = plan
+        .lines()
+        .find(|line| line.trim_start().starts_with("restore "))
+        .unwrap_or_else(|| panic!("plan has no restore row: {plan}"));
+    assert!(row.contains("secret.env"), "{plan}");
+    assert!(
+        row.contains("[already at target]"),
+        "the row must still say it is already at target: {row}"
+    );
+    assert!(
+        !row.contains("[mode"),
+        "an idempotent restore must not render a mode marker: {row}"
+    );
+    assert_eq!(workspace.read("secret.env"), "SECRET=v1\n");
+}
+
 #[test]
 fn status_reports_a_foreign_stale_lock_file() {
     let workspace = Workspace::new();
