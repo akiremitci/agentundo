@@ -862,6 +862,59 @@ fn fingerprint_binds_the_target_mode() {
     );
 }
 
+/// Returns a copy of a plan with one file's executable bit replaced, recomputing
+/// the fingerprint exactly as the planner does.
+fn plan_with_target_executable(plan: &UndoPlan, path: &str, executable: bool) -> UndoPlan {
+    let mut copy = plan.clone();
+    copy.file_actions
+        .get_mut(path)
+        .expect("planned action")
+        .target_executable = executable;
+    copy.fingerprint = PlanFingerprint::compute(&copy.selection, &copy.file_actions, copy.is_redo);
+    copy
+}
+
+#[test]
+fn fingerprint_binds_the_target_executable_bit() {
+    let harness = Harness::new();
+    let change = harness.modified_state(
+        "bin/tool.sh",
+        harness.state(b"#!/bin/sh\n", true, None),
+        harness.state(b"#!/bin/sh\necho hi\n", true, None),
+    );
+    let id = harness.record(vec![change], 100);
+    harness.write("bin/tool.sh", b"#!/bin/sh\necho hi\n");
+
+    let plan = harness.plan_undo(&harness.selection(id));
+    assert!(
+        plan.get_action("bin/tool.sh")
+            .expect("action")
+            .target_executable,
+        "the recorded target is executable"
+    );
+    let reviewed = plan.fingerprint.clone();
+
+    // A plan that only differs in the executable bit must not share a
+    // fingerprint: the approval binds the reviewed bit as well as the content.
+    let plain = plan_with_target_executable(&plan, "bin/tool.sh", false);
+    assert_ne!(reviewed, plain.fingerprint);
+    assert_ne!(
+        reviewed.as_string(),
+        plain.fingerprint.as_string(),
+        "the truncated display form must change too"
+    );
+
+    // Stability and canonical encoding: the same value computed twice is
+    // identical, and the encoder has exactly one form per value.
+    let stable = plan_with_target_executable(&plan, "bin/tool.sh", true);
+    assert_eq!(reviewed, stable.fingerprint);
+    assert_eq!(reviewed.as_string(), stable.fingerprint.as_string());
+    assert_eq!(
+        plan_with_target_executable(&plan, "bin/tool.sh", false).fingerprint,
+        plain.fingerprint
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn apply_binds_the_confirmation_to_the_target_mode() {
@@ -1576,6 +1629,65 @@ fn legacy_restore_of_an_absent_path_uses_a_private_default() {
     assert_eq!(mode(&harness.root.join("src/plain.txt")), 0o600);
     assert_eq!(harness.read("src/tool.sh"), b"#!/bin/sh\necho tool\n");
     assert_eq!(mode(&harness.root.join("src/tool.sh")), 0o700);
+}
+
+#[cfg(unix)]
+#[test]
+fn legacy_restore_to_an_absent_path_creates_private_defaults() {
+    let harness = Harness::new();
+    // Legacy records: no permission bits, so the absent path fallback decides.
+    let changes = vec![
+        harness.modified_state(
+            "legacy/plain.txt",
+            harness.state(b"plain", false, None),
+            harness.state(b"plain after", false, None),
+        ),
+        harness.modified_state(
+            "legacy/tool.sh",
+            harness.state(b"tool", true, None),
+            harness.state(b"tool after", true, None),
+        ),
+    ];
+    let id = harness.record(changes, 100);
+    // Both files were deleted outside AgentUndo: the undo target is absent while
+    // its parent directory still exists.
+    harness.write("legacy/plain.txt", b"plain after");
+    harness.write("legacy/tool.sh", b"tool after");
+    for path in ["legacy/plain.txt", "legacy/tool.sh"] {
+        fs::remove_file(harness.root.join(path)).expect("deletes the file outside AgentUndo");
+    }
+    let plan = harness.plan_undo(&harness.selection(id));
+    for path in ["legacy/plain.txt", "legacy/tool.sh"] {
+        let action = plan.get_action(path).expect("action");
+        assert_eq!(action.target_mode, None, "{path} stays a legacy record");
+        assert!(action.has_conflict, "{path} must be reported as a conflict");
+    }
+
+    let outcome = harness
+        .engine
+        .apply_undo(
+            &plan,
+            &harness.root,
+            ApplyOptions {
+                overrides: BTreeMap::from([
+                    (
+                        "legacy/plain.txt".to_string(),
+                        ConflictOption::RestoreAnyway,
+                    ),
+                    ("legacy/tool.sh".to_string(), ConflictOption::RestoreAnyway),
+                ]),
+                ..ApplyOptions::default()
+            },
+        )
+        .expect("applies the overridden conflicts");
+    assert_eq!(outcome.result, ApplyResult::Applied, "{}", outcome.message);
+
+    // The real filesystem proves the legacy default: a plain file becomes 0o600
+    // and an executable one 0o700, never a world readable 0o644/0o755.
+    assert_eq!(harness.read("legacy/plain.txt"), b"plain");
+    assert_eq!(mode(&harness.root.join("legacy/plain.txt")), 0o600);
+    assert_eq!(harness.read("legacy/tool.sh"), b"tool");
+    assert_eq!(mode(&harness.root.join("legacy/tool.sh")), 0o700);
 }
 
 #[cfg(unix)]

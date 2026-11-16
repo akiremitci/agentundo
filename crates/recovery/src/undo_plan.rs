@@ -194,15 +194,18 @@ pub enum ConflictOption {
 /// SHA-256 fingerprint of a plan.
 ///
 /// The fingerprint covers the serialized selection and, for every file sorted
-/// by path, `(path, current_hash, target_hash, action, target_mode, is_redo)`.
-/// The target mode is encoded from the *masked* value (`mode & 0o7777`) in a
-/// fixed four-digit octal form, so representation differences cannot fork the
-/// hash: a recorded `0o4755` and a stray unmasked `0o104755` both encode as
-/// `4755`, while `None` uses the same `-` sentinel as missing hashes. A file
-/// scope is normalized first, so `./src/a.rs` and `src/a.rs` produce the same
-/// scope hash. Re-planning against unchanged files therefore yields an
-/// identical fingerprint, while any content, permission or scope change yields
-/// a different one. Apply binds its confirmation to this value through
+/// by path, `(path, current_hash, target_hash, action, target_mode,
+/// target_executable, is_redo)`. The target mode is encoded from the *masked*
+/// value (`mode & 0o7777`) in a fixed four-digit octal form, so representation
+/// differences cannot fork the hash: a recorded `0o4755` and a stray unmasked
+/// `0o104755` both encode as `4755`, while `None` uses the same `-` sentinel as
+/// missing hashes. The executable bit is a fixed `1`/`0`, so a file whose
+/// recorded executable bit changes yields a different fingerprint and cannot
+/// share an encoding with an adjacent field. A file scope is normalized first,
+/// so `./src/a.rs` and `src/a.rs` produce the same scope hash. Re-planning
+/// against unchanged files therefore yields an identical fingerprint, while any
+/// content, permission, executable-bit or scope change yields a different one.
+/// Apply binds its confirmation to this value through
 /// [`ApplyOptions::expected_fingerprint`](crate::ApplyOptions::expected_fingerprint).
 ///
 /// Backward compatibility: fingerprints persisted in
@@ -237,12 +240,14 @@ impl PlanFingerprint {
             // Every field is followed by a NUL separator, so concatenating two
             // different tuples can never produce the same byte stream.
             let target_mode = target_mode_field(action.target_mode);
+            let executable = executable_field(action.target_executable);
             for field in [
                 path.as_str(),
                 action.current_hash.as_deref().unwrap_or("-"),
                 action.target_hash.as_deref().unwrap_or("-"),
                 action.action.as_str(),
                 target_mode.as_str(),
+                executable.as_str(),
             ] {
                 hasher.update(field.as_bytes());
                 hasher.update([0u8]);
@@ -289,6 +294,16 @@ fn target_mode_field(mode: Option<u32>) -> String {
         Some(mode) => format!("{:04o}", mode & 0o7777),
         None => "-".to_string(),
     }
+}
+
+/// Encodes the recorded executable bit into a stable fingerprint field.
+///
+/// [`FileAction::target_executable`] is a mandatory `bool`, so the encoder maps
+/// it to the single characters `1` and `0`. The field is fixed width, so the
+/// encoding depends only on the value, and the NUL field separator keeps it from
+/// colliding with the neighbouring fields.
+fn executable_field(executable: bool) -> String {
+    if executable { "1" } else { "0" }.to_string()
 }
 
 fn sha256_hex(parts: &[&[u8]]) -> String {

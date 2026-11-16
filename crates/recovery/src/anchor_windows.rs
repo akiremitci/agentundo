@@ -18,28 +18,52 @@
 //!   rejected (the leaf always, an ancestor unless `detect_symlinks = false`);
 //! - identities are compared through `GetFileInformationByHandle` (volume serial
 //!   number + file index) instead of `st_dev`/`st_ino`;
+//! - **the temporary file is created with `NtCreateFile` relative to the pinned
+//!   parent handle** (`RootDirectory` plus a relative `UNICODE_STRING` name,
+//!   `FILE_CREATE`, `FILE_NON_DIRECTORY_FILE`, `FILE_OPEN_REPARSE_POINT`). The
+//!   name is resolved against the handle, so no path is consulted and the staged
+//!   content cannot be spilled outside the project even if the parent directory
+//!   was replaced by a junction between the walk and the create;
+//! - the destination is validated through a relative open of the same pinned
+//!   parent handle, so the compare-and-swap read reads the file the publish would
+//!   replace instead of a path that may have been retargeted;
 //! - publishing uses `SetFileInformationByHandle(FileRenameInfo)` with the
 //!   pinned parent handle as `RootDirectory`, so the rename is relative to the
 //!   validated directory handle and not to the path;
-//! - deleting uses `SetFileInformationByHandle(FileDispositionInfo)` on a handle
-//!   that was verified to be the destination, never a name based delete;
+//! - deleting opens the file through the pinned parent handle with read and
+//!   delete access, verifies its content through that handle and sets
+//!   `FileDispositionInfo` on the *same* handle: the verified file and the
+//!   deleted file are one object, never two name resolutions;
 //! - durability uses `FlushFileBuffers` on the staged handle. Windows cannot
 //!   fsync a directory, so there is deliberately no directory fsync here (the
 //!   same behaviour the module had before).
 //!
-//! ## Residual window
+//! ## Root identity re-verification
 //!
-//! Windows exposes no `openat` equivalent in `windows-sys` 0.59 (a relative open
-//! would require `NtCreateFile` with `RootDirectory`, which the crate does not
-//! provide), so a directory handle is obtained by opening its full path. The
-//! guarantees therefore rest on the identity checks rather than on the open
-//! itself: the parent is re-walked and its volume serial + file index are
-//! compared with the pinned handle immediately before publishing, and the
-//! publish itself is handle relative. That closes the case where the path is
-//! retargeted *after* the walk; a window remains in which the walk itself pins a
-//! directory the path no longer names, which is bounded by the same single
-//! syscall shape as on Unix but is not removable without a relative-open
-//! primitive.
+//! The root handle is opened once and its volume serial + file index are
+//! recorded. Before every mutating operation the canonical root path is
+//! re-canonicalized and reopened read-only and its identity is compared with the
+//! pinned handle. A root that was renamed and replaced is therefore refused
+//! before any write. The check is read-only and never performs I/O through the
+//! re-resolved path.
+//!
+//! ## Path based residue
+//!
+//! A directory handle is obtained by opening its full path, because Windows
+//! exposes no path-component-relative directory open that would replace
+//! `CreateFileW` here (`NtCreateFile` is only used with a *file* name relative to
+//! a directory handle). The guarantees therefore do not rest on the directory
+//! open itself (the parent is re-walked and its identity is compared with the
+//! pinned handle immediately before validating and publishing, and a mismatch
+//! refuses the operation), and every content-affecting step — temp creation,
+//! destination validation, publish, delete — is handle relative. The remaining
+//! path based steps are the directory walk, the final mode no-op and the
+//! read-only post-publish re-check; none of them writes a byte, and the
+//! post-publish check reports `NotStable` if the path was retargeted. A window
+//! remains in which the *walk itself* pins a directory the path no longer names;
+//! it is bounded by the same shape as on Unix (separate syscalls between the
+//! re-walk, the identity compare and the relative publish) and is converted into
+//! a detected `NotStable` failure rather than a silent outside write.
 //!
 //! There is no path based fallback for publishing or deleting: the operations
 //! either use the primitives above or the module is not compiled for the
@@ -50,33 +74,93 @@
 //! reports `mode: None`, `final_mode` is ignored and no `chmod` equivalent is
 //! attempted. Content, hashing and compare-and-swap behaviour are identical to
 //! Unix.
+//!
+//! Every destination read is bounded by the caller's `max_file_size`: the size is
+//! read from the opened handle and an oversized destination is refused before
+//! its bytes are read.
 
 #![allow(unsafe_code)]
 
 use std::collections::VecDeque;
-use std::ffi::{OsStr, OsString};
+use std::ffi::{c_void, OsStr, OsString};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::OpenOptionsExt;
-use std::os::windows::io::AsRawHandle;
+use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::{Component, Path, PathBuf};
 
 use agentundo_core::ContentHash;
-use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, HANDLE};
+use windows_sys::Win32::Foundation::{
+    RtlNtStatusToDosError, GENERIC_READ, GENERIC_WRITE, HANDLE, NTSTATUS, UNICODE_STRING,
+};
 use windows_sys::Win32::Storage::FileSystem::{
     FileDispositionInfo, FileRenameInfo, GetFileInformationByHandle, SetFileInformationByHandle,
-    BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
-    FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_RENAME_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_RENAME_INFO,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_DATA, SYNCHRONIZE,
 };
+use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
 use super::{DestinationState, RemoveError};
 use crate::fs_ops::{self, AtomicWriteError, CurrentContent, InspectError};
 
 /// Upper bound for consecutive opt-out reparse-point resolutions in one walk.
 const MAX_SYMLINK_RESOLUTIONS: usize = 8;
+
+// Native create options and dispositions used by the handle-relative opens.
+// They are NT-level values, so they are declared here instead of being imported
+// from the (feature gated) WDK bindings.
+/// `OBJ_CASE_INSENSITIVE`: normal case-insensitive Windows name matching.
+const OBJ_CASE_INSENSITIVE: u32 = 0x40;
+/// `FILE_CREATE`: create a new file, fail if the name already exists.
+const FILE_CREATE: u32 = 2;
+/// `FILE_OPEN`: open the existing file, fail if it does not exist.
+const FILE_OPEN: u32 = 1;
+/// `FILE_NON_DIRECTORY_FILE`: never open a directory.
+const FILE_NON_DIRECTORY_FILE: u32 = 0x40;
+/// `FILE_OPEN_REPARSE_POINT`: never follow a reparse point.
+const FILE_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+/// `FILE_SYNCHRONOUS_IO_NONALERT`: synchronous handle, required by `std::fs`.
+const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x20;
+
+/// Minimal `OBJECT_ATTRIBUTES` for a single relative `NtCreateFile` call.
+///
+/// The layout is the documented Win32 ABI (`ULONG Length`, `HANDLE
+/// RootDirectory`, `PUNICODE_STRING ObjectName`, `ULONG Attributes`, then two
+/// pointers); `#[repr(C)]` inserts the same padding the C declaration has.
+#[repr(C)]
+struct ObjectAttributes {
+    length: u32,
+    root_directory: HANDLE,
+    object_name: *const UNICODE_STRING,
+    attributes: u32,
+    security_descriptor: *const c_void,
+    security_quality_of_service: *const c_void,
+}
+
+#[link(name = "ntdll")]
+extern "system" {
+    /// Creates or opens a file relative to `ObjectAttributes::root_directory`.
+    ///
+    /// Declared here because `windows-sys` 0.59 does not export the native file
+    /// APIs in its `Win32` namespace.
+    fn NtCreateFile(
+        file_handle: *mut HANDLE,
+        desired_access: u32,
+        object_attributes: *const ObjectAttributes,
+        io_status_block: *mut IO_STATUS_BLOCK,
+        allocation_size: *const i64,
+        file_attributes: u32,
+        share_access: u32,
+        create_disposition: u32,
+        create_options: u32,
+        ea_buffer: *const c_void,
+        ea_length: u32,
+    ) -> NTSTATUS;
+}
 
 /// Device/inode equivalent on Windows: volume serial + 64-bit file index.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -137,6 +221,8 @@ impl WalkError {
 pub(crate) struct Root {
     canonical: PathBuf,
     dir: File,
+    /// Identity of the root handle, recorded when it was opened.
+    identity: Identity,
 }
 
 impl Root {
@@ -150,11 +236,49 @@ impl Root {
         if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
             return Err(InspectError::symlink(&canonical));
         }
-        Ok(Self { canonical, dir })
+        let identity = identity(&dir).map_err(|source| {
+            InspectError::io("cannot inspect project root", &canonical, &source)
+        })?;
+        Ok(Self {
+            canonical,
+            dir,
+            identity,
+        })
     }
 
     pub(crate) fn canonical_root(&self) -> &Path {
         &self.canonical
+    }
+
+    /// Re-verifies that the canonical root path still names the pinned root.
+    ///
+    /// The path is re-canonicalized and reopened read-only; both the resolved
+    /// name and the volume serial + file index must match what was recorded at
+    /// `Root::open`. A renamed-and-replaced root is refused before any write, and
+    /// no I/O is ever performed through the re-resolved path.
+    pub(crate) fn verify_root(&self) -> io::Result<()> {
+        let resolved = std::fs::canonicalize(&self.canonical)?;
+        if resolved != self.canonical {
+            return Err(io::Error::other(format!(
+                "the project root path now resolves to {} instead of {}",
+                resolved.display(),
+                self.canonical.display()
+            )));
+        }
+        let fresh = open_directory(&self.canonical)?;
+        let attributes = attributes(&fresh)?;
+        if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(io::Error::other(
+                "the project root path is now a reparse point",
+            ));
+        }
+        if identity(&fresh)? != self.identity {
+            return Err(io::Error::other(format!(
+                "the project root at {} is no longer the directory this operation started with",
+                self.canonical.display()
+            )));
+        }
+        Ok(())
     }
 
     pub(crate) fn inspect(
@@ -202,6 +326,9 @@ impl Root {
         })
     }
 
+    // Every argument is part of the already validated specification of one
+    // atomic write; see the Unix implementation for the shared signature rule.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn atomic_write(
         &self,
         relative: &Path,
@@ -210,6 +337,7 @@ impl Root {
         destination: DestinationState<'_>,
         final_mode: Option<u32>,
         detect_symlink_ancestors: bool,
+        max_file_size: u64,
     ) -> Result<(), AtomicWriteError> {
         let (ancestors, leaf) =
             split_relative(relative).map_err(|e| AtomicWriteError::NotPublished(e.into_io()))?;
@@ -219,11 +347,12 @@ impl Root {
         let parent_identity = identity(&parent).map_err(AtomicWriteError::NotPublished)?;
 
         let temp_name = OsString::from(fs_ops::next_temp_name());
-        let temp_path = self
-            .full(&ancestors, OsStr::new(&temp_name))
-            .into_os_string();
-        let temp_path = PathBuf::from(temp_path);
-        let file = open_temp(&temp_path).map_err(AtomicWriteError::NotPublished)?;
+        // The temporary file is created **relative to the pinned parent handle**:
+        // the name is only resolved against that handle, so replacing the parent
+        // directory with a junction after the walk cannot redirect the staged
+        // content, and no byte is written before this call has succeeded.
+        let file =
+            create_temp_relative(&parent, &temp_name).map_err(AtomicWriteError::NotPublished)?;
         // The guard borrows the handle so the temporary file is always cleaned
         // up through that handle, never by name. `File` implements `Write`,
         // `Read` and `Seek` for `&File`, which keeps the borrow shared.
@@ -231,6 +360,9 @@ impl Root {
             file: &file,
             persisted: false,
         };
+        // Display-only path used by the test hooks; no operation ever resolves it.
+        #[cfg(test)]
+        let temp_path = self.full(&ancestors, OsStr::new(&temp_name));
 
         (&file)
             .write_all(bytes)
@@ -270,7 +402,9 @@ impl Root {
 
         // Pre-publish validation: the pinned parent must still be reachable
         // through the project path and the destination must still hold the
-        // compare-and-swap content.
+        // compare-and-swap content. The destination is read through a relative
+        // open of the pinned parent handle, so the validated file is the file the
+        // publish would replace.
         let fresh = self
             .walk(&ancestors, detect_symlink_ancestors)
             .map_err(|e| AtomicWriteError::NotPublished(e.into_io()))?;
@@ -280,12 +414,18 @@ impl Root {
                 relative.display()
             ))));
         }
-        validate_destination(&self.full(&ancestors, &leaf), &destination)
+        validate_destination(&parent, &leaf, &destination, max_file_size)
             .map_err(AtomicWriteError::NotPublished)?;
 
         let staged_identity = identity(&file).map_err(AtomicWriteError::NotPublished)?;
         rename_into(&file, &parent, &leaf).map_err(AtomicWriteError::NotPublished)?;
         guard.persist();
+
+        // Test-only observation point: it runs after the rename and before the
+        // post-publish check, so a test can replace the published destination and
+        // prove the write reports `NotStable` (a published failure).
+        #[cfg(test)]
+        fs_ops::after_rename_hook(&self.full(&ancestors, &leaf));
 
         // Post-publish validation: the destination must be the file this write
         // renamed into place, still reachable through the anchored walk.
@@ -317,6 +457,7 @@ impl Root {
         relative: &Path,
         expected: &ContentHash,
         detect_symlink_ancestors: bool,
+        max_file_size: u64,
     ) -> Result<(), RemoveError> {
         let (ancestors, leaf) =
             split_relative(relative).map_err(|e| RemoveError::NotRemoved(e.into_io()))?;
@@ -335,8 +476,16 @@ impl Root {
             ))));
         }
 
-        let full = self.full(&ancestors, &leaf);
-        let reader = open_leaf(&full).map_err(RemoveError::NotRemoved)?;
+        // The file is opened through the pinned parent handle with read and delete
+        // access: the content check and the disposition below operate on the same
+        // handle, so what was verified is exactly what is deleted.
+        let reader = open_relative(
+            &parent,
+            &leaf,
+            FILE_READ_DATA | DELETE | SYNCHRONIZE,
+            FILE_OPEN,
+        )
+        .map_err(RemoveError::NotRemoved)?;
         let attributes = attributes(&reader).map_err(RemoveError::NotRemoved)?;
         if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
             return Err(RemoveError::NotRemoved(io::Error::new(
@@ -344,11 +493,13 @@ impl Root {
                 format!("symlink detected at {}", relative.display()),
             )));
         }
-        let mut reader = reader;
-        let mut bytes = Vec::new();
-        reader
-            .read_to_end(&mut bytes)
-            .map_err(RemoveError::NotRemoved)?;
+        if attributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+            return Err(RemoveError::NotRemoved(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("path is not a regular file: {}", relative.display()),
+            )));
+        }
+        let bytes = read_capped(&reader, max_file_size).map_err(RemoveError::NotRemoved)?;
         if ContentHash::from_bytes(&bytes) != *expected {
             return Err(RemoveError::NotRemoved(io::Error::other(format!(
                 "the content of {} changed before deleting",
@@ -356,19 +507,9 @@ impl Root {
             ))));
         }
 
-        // The delete handle is verified to be the same file the content check
-        // read, so a swapped name can never delete something else.
-        let reader_identity = identity(&reader).map_err(RemoveError::NotRemoved)?;
-        let deleter = open_for_delete(&full).map_err(RemoveError::NotRemoved)?;
-        if identity(&deleter).map_err(RemoveError::NotRemoved)? != reader_identity {
-            return Err(RemoveError::NotRemoved(io::Error::other(format!(
-                "the destination {} changed before deleting",
-                relative.display()
-            ))));
-        }
-        delete_file(&deleter).map_err(RemoveError::NotRemoved)?;
+        delete_file(&reader).map_err(RemoveError::NotRemoved)?;
 
-        match open_leaf(&full) {
+        match open_relative(&parent, &leaf, FILE_READ_DATA | SYNCHRONIZE, FILE_OPEN) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
             Ok(_) => Err(RemoveError::RemovedButUnverified(io::Error::other(
                 format!("{} still exists after the delete", relative.display()),
@@ -381,8 +522,9 @@ impl Root {
         &self,
         relative: &Path,
         detect_symlink_ancestors: bool,
+        max_file_size: u64,
     ) -> io::Result<Option<ContentHash>> {
-        match self.read_leaf(relative, detect_symlink_ancestors)? {
+        match self.read_leaf(relative, detect_symlink_ancestors, max_file_size)? {
             Some(bytes) => Ok(Some(ContentHash::from_bytes(&bytes))),
             None => Ok(None),
         }
@@ -413,17 +555,43 @@ impl Root {
     ) -> io::Result<Option<u32>> {
         // Windows has no POSIX permission bits. The leaf is still opened and
         // verified so a symlink or directory is never reported as a file.
-        match self.read_leaf(relative, detect_symlink_ancestors)? {
-            Some(_) => Ok(None),
-            None => Ok(None),
+        let (ancestors, leaf) = split_relative(relative).map_err(WalkError::into_io)?;
+        match self.walk(&ancestors, detect_symlink_ancestors) {
+            Ok(_) => {}
+            Err(WalkError::NotFound) => return Ok(None),
+            Err(error) => return Err(error.into_io()),
+        }
+        match open_leaf(&self.full(&ancestors, &leaf)) {
+            Ok(file) => {
+                let attributes = attributes(&file)?;
+                if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("symlink detected at {}", relative.display()),
+                    ));
+                }
+                if attributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("path is not a regular file: {}", relative.display()),
+                    ));
+                }
+                Ok(None)
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
         }
     }
 
     /// Reads a leaf's bytes, or `None` when it (or an ancestor) is absent.
+    ///
+    /// The size is read from the opened handle and a file larger than
+    /// `max_file_size` is refused before its bytes are read.
     fn read_leaf(
         &self,
         relative: &Path,
         detect_symlink_ancestors: bool,
+        max_file_size: u64,
     ) -> io::Result<Option<Vec<u8>>> {
         let (ancestors, leaf) = split_relative(relative).map_err(WalkError::into_io)?;
         match self.walk(&ancestors, detect_symlink_ancestors) {
@@ -432,7 +600,7 @@ impl Root {
             Err(error) => return Err(error.into_io()),
         }
         match open_leaf(&self.full(&ancestors, &leaf)) {
-            Ok(mut file) => {
+            Ok(file) => {
                 let attributes = attributes(&file)?;
                 if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
                     return Err(io::Error::new(
@@ -440,8 +608,7 @@ impl Root {
                         format!("symlink detected at {}", relative.display()),
                     ));
                 }
-                let mut bytes = Vec::new();
-                file.read_to_end(&mut bytes)?;
+                let bytes = read_capped(&file, max_file_size)?;
                 Ok(Some(bytes))
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -614,25 +781,35 @@ fn push_component(target: &mut Vec<OsString>, component: Component<'_>) -> Optio
 }
 
 /// Validates the destination immediately before publishing.
-fn validate_destination(path: &Path, destination: &DestinationState<'_>) -> io::Result<()> {
+///
+/// The destination is opened **relative to the pinned parent handle**, so the
+/// file that is validated is the file the publish would replace. The read is
+/// bounded by `max_file_size`; an oversized destination is a validation failure.
+fn validate_destination(
+    parent: &File,
+    leaf: &OsStr,
+    destination: &DestinationState<'_>,
+    max_file_size: u64,
+) -> io::Result<()> {
     match destination {
         #[cfg(test)]
         DestinationState::Unchecked => Ok(()),
-        DestinationState::Absent => match open_leaf(path) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-            Ok(_) => Err(io::Error::other(
-                "the destination exists but the operation expected it to be absent",
-            )),
-            Err(error) => Err(error),
-        },
+        DestinationState::Absent => {
+            match open_relative(parent, leaf, FILE_READ_DATA | SYNCHRONIZE, FILE_OPEN) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+                Ok(_) => Err(io::Error::other(
+                    "the destination exists but the operation expected it to be absent",
+                )),
+                Err(error) => Err(error),
+            }
+        }
         DestinationState::Hash(expected) => {
-            let mut file = open_leaf(path)?;
+            let file = open_relative(parent, leaf, FILE_READ_DATA | SYNCHRONIZE, FILE_OPEN)?;
             let attributes = attributes(&file)?;
             if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
                 return Err(io::Error::other("the destination is a symlink"));
             }
-            let mut bytes = Vec::new();
-            file.read_to_end(&mut bytes)?;
+            let bytes = read_capped(&file, max_file_size)?;
             if ContentHash::from_bytes(&bytes) != **expected {
                 return Err(io::Error::other(
                     "the destination content changed before publishing",
@@ -641,6 +818,115 @@ fn validate_destination(path: &Path, destination: &DestinationState<'_>) -> io::
             Ok(())
         }
     }
+}
+
+/// Opens `name` relative to the pinned directory handle `parent`.
+///
+/// This is the primitive that makes the Windows write path handle relative:
+/// `NtCreateFile` receives the parent as `RootDirectory` and a relative
+/// `UNICODE_STRING` name, so the file system resolves the name against that
+/// handle and never against a path. A failure means nothing was created or
+/// opened; the caller decides whether to refuse.
+fn open_relative(
+    parent: &File,
+    name: &OsStr,
+    desired_access: u32,
+    create_disposition: u32,
+) -> io::Result<File> {
+    let mut encoded: Vec<u16> = name.encode_wide().collect();
+    if encoded.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "empty file name",
+        ));
+    }
+    let byte_length = encoded
+        .len()
+        .checked_mul(2)
+        .and_then(|length| u16::try_from(length).ok())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "file name is too long"))?;
+    let object_name = UNICODE_STRING {
+        Length: byte_length,
+        MaximumLength: byte_length,
+        Buffer: encoded.as_mut_ptr(),
+    };
+    let object_attributes = ObjectAttributes {
+        length: size_of::<ObjectAttributes>() as u32,
+        root_directory: parent.as_raw_handle() as HANDLE,
+        object_name: &object_name,
+        attributes: OBJ_CASE_INSENSITIVE,
+        security_descriptor: std::ptr::null(),
+        security_quality_of_service: std::ptr::null(),
+    };
+
+    let mut handle: HANDLE = std::ptr::null_mut();
+    let mut status_block: IO_STATUS_BLOCK = unsafe { std::mem::zeroed() };
+    let status = unsafe {
+        NtCreateFile(
+            &mut handle,
+            desired_access,
+            &object_attributes,
+            &mut status_block,
+            std::ptr::null(),
+            FILE_ATTRIBUTE_NORMAL,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            create_disposition,
+            FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+            std::ptr::null(),
+            0,
+        )
+    };
+    // `encoded` and `object_name` stay alive until the call returns; the borrow
+    // held by `object_attributes` enforces that.
+    if status < 0 {
+        return Err(nt_error(status));
+    }
+    Ok(unsafe { File::from_raw_handle(handle) })
+}
+
+/// Creates the staged temporary file relative to the pinned parent handle.
+///
+/// `FILE_CREATE` makes the create exclusive, so an existing name is never
+/// reused; no byte is written before this call succeeded.
+fn create_temp_relative(parent: &File, name: &OsStr) -> io::Result<File> {
+    open_relative(
+        parent,
+        name,
+        FILE_READ_DATA | FILE_WRITE_DATA | DELETE | SYNCHRONIZE,
+        FILE_CREATE,
+    )
+}
+
+/// Converts an `NTSTATUS` failure into the corresponding Win32 I/O error.
+fn nt_error(status: NTSTATUS) -> io::Error {
+    let code = unsafe { RtlNtStatusToDosError(status) };
+    io::Error::from_raw_os_error(i32::try_from(code).unwrap_or_default())
+}
+
+/// Reads a file through an already opened handle, bounded by `max_file_size`.
+///
+/// The size is taken from the handle metadata first, so an oversized file is
+/// refused before any byte is read into memory.
+fn read_capped(file: &File, max_file_size: u64) -> io::Result<Vec<u8>> {
+    let size = length(file)?;
+    if size > max_file_size {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "file is larger than the configured limit: {size} bytes (max: {max_file_size})"
+            ),
+        ));
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(size).unwrap_or(0));
+    let mut reader = file;
+    reader.read_to_end(&mut bytes)?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > max_file_size {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "file grew past the configured limit while it was read",
+        ));
+    }
+    Ok(bytes)
 }
 
 /// Opens a directory with backup semantics and reparse-point reporting.
@@ -656,27 +942,6 @@ fn open_directory(path: &Path) -> io::Result<File> {
 fn open_leaf(path: &Path) -> io::Result<File> {
     OpenOptions::new()
         .access_mode(GENERIC_READ)
-        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path)
-}
-
-/// Creates the staged file exclusively with read/write/delete access.
-fn open_temp(path: &Path) -> io::Result<File> {
-    OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create_new(true)
-        .access_mode(GENERIC_READ | GENERIC_WRITE | DELETE)
-        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path)
-}
-
-/// Opens a destination with delete access so its disposition can be set.
-fn open_for_delete(path: &Path) -> io::Result<File> {
-    OpenOptions::new()
-        .access_mode(DELETE)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)
@@ -762,4 +1027,191 @@ fn attributes(file: &File) -> io::Result<u32> {
 fn length(file: &File) -> io::Result<u64> {
     let info = file_information(file)?;
     Ok((u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+
+    use super::*;
+    use crate::anchor::AnchoredRoot;
+    use crate::fs_ops::{set_before_rename_hook, set_root_verify_hook};
+
+    /// Size limit used by the tests; every test file is far below it.
+    const TEST_LIMIT: u64 = 10 * 1024 * 1024;
+
+    /// `CREATE_NO_WINDOW`: keeps the `mklink` helper from flashing a console.
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    /// Creates a real directory junction with `mklink /J`.
+    ///
+    /// Junctions are used rather than symbolic links because creating a symlink
+    /// needs developer mode or `SeCreateSymbolicLinkPrivilege`, while a junction
+    /// only needs write access to the parent directory — exactly the attacker
+    /// capability the anchored layer defends against.
+    fn create_junction(link: &Path, target: &Path) {
+        let status = Command::new("cmd")
+            .arg("/C")
+            .arg("mklink")
+            .arg("/J")
+            .arg(link)
+            .arg(target)
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .expect("runs cmd /C mklink /J");
+        assert!(
+            status.success(),
+            "mklink /J {} {} failed",
+            link.display(),
+            target.display()
+        );
+    }
+
+    /// Lists the staged temporary file names present in `directory`.
+    fn temp_entries(directory: &Path) -> Vec<String> {
+        match fs::read_dir(directory) {
+            Ok(entries) => entries
+                .filter_map(|entry| entry.ok())
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .filter(|name| name.starts_with(".agentundo-tmp-"))
+                .collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    /// The pinned parent is renamed away and replaced by a junction after the
+    /// staged bytes were written and before the pre-publish validation.
+    #[test]
+    fn a_parent_replaced_by_a_junction_mid_operation_is_refused() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let project = temp.path().join("project");
+        let src = project.join("src");
+        let outside = temp.path().join("outside");
+        let moved = outside.join("moved-src");
+        let decoy = outside.join("decoy");
+        fs::create_dir_all(&src).expect("creates the source directory");
+        fs::create_dir_all(&decoy).expect("creates the decoy directory");
+        fs::write(decoy.join("app.txt"), b"decoy content").expect("writes the decoy file");
+        let anchor = AnchoredRoot::open(&project, true).expect("opens the root");
+
+        let hook_src = src.clone();
+        let hook_moved = moved.clone();
+        let hook_decoy = decoy.clone();
+        set_before_rename_hook(Some(Box::new(move |_staged: &Path| {
+            fs::rename(&hook_src, &hook_moved).expect("moves the pinned parent out of the project");
+            create_junction(&hook_src, &hook_decoy);
+            true
+        })));
+        let result = anchor.atomic_write(
+            Path::new("src/app.txt"),
+            b"restored",
+            None,
+            DestinationState::Absent,
+            None,
+            TEST_LIMIT,
+        );
+        set_before_rename_hook(None);
+
+        let error = result.expect_err("a retargeted parent must refuse the write");
+        assert!(
+            matches!(error, AtomicWriteError::NotPublished(_)),
+            "the write must fail before publishing: {error}"
+        );
+        assert!(error.to_string().contains("symlink"), "{error}");
+
+        // Nothing was written through the junction and the staged file was
+        // removed through the pinned handle, not by the retargeted name.
+        assert_eq!(
+            fs::read(decoy.join("app.txt")).expect("reads the decoy file"),
+            b"decoy content".to_vec()
+        );
+        assert!(temp_entries(&decoy).is_empty());
+        assert!(temp_entries(&moved).is_empty());
+        assert!(!moved.join("app.txt").exists());
+    }
+
+    /// The project root itself is renamed away and replaced by a junction in the
+    /// window between the root verification and the anchored operations.
+    #[test]
+    fn a_root_replaced_by_a_junction_is_refused_before_writing() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let project = temp.path().join("project");
+        let src = project.join("src");
+        let outside = temp.path().join("outside");
+        let moved = outside.join("moved-root");
+        let decoy = outside.join("decoy-root");
+        fs::create_dir_all(&src).expect("creates the source directory");
+        fs::create_dir_all(&decoy).expect("creates the decoy root");
+        let anchor = AnchoredRoot::open(&project, true).expect("opens the root");
+
+        let hook_project = project.clone();
+        let hook_moved = moved.clone();
+        let hook_decoy = decoy.clone();
+        set_root_verify_hook(Some(Box::new(move |_canonical_root: &Path| {
+            fs::rename(&hook_project, &hook_moved).expect("moves the project root out");
+            create_junction(&hook_project, &hook_decoy);
+        })));
+        let result = anchor.atomic_write(
+            Path::new("src/app.txt"),
+            b"restored",
+            None,
+            DestinationState::Absent,
+            None,
+            TEST_LIMIT,
+        );
+        set_root_verify_hook(None);
+
+        let error = result.expect_err("a retargeted root must refuse the write");
+        assert!(
+            matches!(error, AtomicWriteError::NotPublished(_)),
+            "the write must fail before publishing: {error}"
+        );
+        assert!(error.to_string().contains("now resolves to"), "{error}");
+
+        // Neither the replacement root nor the moved root received anything.
+        assert!(!decoy.join("src").exists());
+        assert!(!moved.join("src/app.txt").exists());
+        assert!(temp_entries(&moved.join("src")).is_empty());
+        assert!(temp_entries(&decoy).is_empty());
+    }
+
+    /// The staged file is created relative to the pinned parent *handle*, so a
+    /// name that was retargeted after the walk cannot redirect it.
+    #[test]
+    fn a_staged_file_is_created_beneath_the_pinned_parent_handle() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let project = temp.path().join("project");
+        let src = project.join("src");
+        let outside = temp.path().join("outside");
+        let moved = outside.join("moved-src");
+        let decoy = outside.join("decoy");
+        fs::create_dir_all(&src).expect("creates the source directory");
+        fs::create_dir_all(&outside).expect("creates the outside directory");
+        fs::create_dir_all(&decoy).expect("creates the decoy directory");
+
+        let root = Root::open(&project).expect("opens the root");
+        let parent = root
+            .walk(&[OsString::from("src")], true)
+            .unwrap_or_else(|_| panic!("pins the parent directory"));
+
+        // Retarget the parent's name after the handle was pinned. The handle
+        // still names the original directory object, so the create must land
+        // there and never in the junction target.
+        fs::rename(&src, &moved).expect("moves the pinned parent out of the project");
+        create_junction(&src, &decoy);
+
+        let staged = create_temp_relative(&parent, OsStr::new("staged.tmp"))
+            .expect("creates the staged file relative to the pinned handle");
+        drop(staged);
+
+        assert!(moved.join("staged.tmp").exists());
+        assert!(!decoy.join("staged.tmp").exists());
+
+        // `FILE_CREATE` is exclusive: an existing staged name is never reused.
+        let error = create_temp_relative(&parent, OsStr::new("staged.tmp"))
+            .expect_err("the staged name must never be reused");
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+    }
 }

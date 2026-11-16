@@ -38,7 +38,7 @@ use agentundo_storage::{
 use crate::anchor::{AnchoredRoot, DestinationState};
 use crate::apply_result::{ApplyOptions, ApplyOutcome, ApplyResult};
 use crate::engine::{EngineConfig, RecoveryEngine};
-use crate::fs_ops::set_before_rename_hook;
+use crate::fs_ops::{set_after_rename_hook, set_before_rename_hook, set_root_verify_hook};
 use crate::selection::Selection;
 use crate::undo_plan::UndoPlan;
 
@@ -551,6 +551,7 @@ fn opt_out_rejects_an_outside_symlinked_ancestor_on_read_and_write() {
             None,
             DestinationState::Absent,
             None,
+            10 * 1024 * 1024,
         )
         .expect_err("the escaping ancestor must be rejected");
     assert!(!error.is_published());
@@ -575,4 +576,116 @@ fn opt_out_rejects_an_outside_symlinked_ancestor_on_read_and_write() {
         .inspect(Path::new("src/leaf.txt"), 10 * 1024 * 1024)
         .expect_err("a symlinked leaf is always rejected");
     assert!(inspected.message.contains("symlink"), "{:?}", inspected);
+}
+
+// ---------------------------------------------------------------------------
+// 7. The destination is replaced after the publish.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_destination_swapped_after_publish_is_reported_and_journaled() {
+    let harness = Harness::new();
+    let change = harness.modified("src/app.txt", b"before", b"after");
+    let id = harness.record(vec![change]);
+    harness.write("src/app.txt", b"after");
+    let plan = harness.plan_undo(id);
+
+    // The post-publish hook runs after the rename and before the identity
+    // re-check: replacing the destination there must surface `NotStable`.
+    set_after_rename_hook(Some(Box::new(move |published: &Path| {
+        fs::remove_file(published).expect("removes the published file");
+        fs::write(published, b"attacker content").expect("writes a replacement file");
+    })));
+    let outcome = harness.apply(&plan);
+    set_after_rename_hook(None);
+
+    // The write is reported as a published failure, the batch is not `Applied`
+    // and the destination is not silently adopted as the restored file.
+    assert_eq!(outcome.result, ApplyResult::Failed, "{}", outcome.message);
+    assert!(
+        outcome
+            .message
+            .contains("is no longer the file that was written"),
+        "{}",
+        outcome.message
+    );
+
+    // The engine journaled the operation: the row exists and records the
+    // failure, so the batch rollback path ran.
+    let history = harness
+        .engine
+        .history(harness.project_id, 10)
+        .expect("reads history");
+    assert_eq!(history.len(), 1, "the operation must be journaled");
+    assert_eq!(history[0].status, RecoveryOperationStatus::Failed);
+    assert_eq!(
+        history[0].file_actions[0].status,
+        RecoveryFileActionStatus::Failed
+    );
+
+    // The rollback refused to overwrite the file somebody else replaced, and
+    // nothing outside the project was written.
+    assert_eq!(harness.read("src/app.txt"), b"attacker content");
+    assert!(temp_files(&harness.root.join("src")).is_empty());
+    assert!(temp_files(&harness.outside).is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// 8. The project root is swapped mid-operation.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_root_swapped_mid_operation_is_refused_before_writing() {
+    let harness = Harness::new();
+    let change = harness.modified("src/app.txt", b"before", b"after");
+    let id = harness.record(vec![change]);
+    harness.write("src/app.txt", b"after");
+    let plan = harness.plan_undo(id);
+
+    let root = harness.root.clone();
+    let moved = harness.outside.join("moved-root");
+    let hook_root = root.clone();
+    let hook_moved = moved.clone();
+    set_root_verify_hook(Some(Box::new(move |_canonical_root: &Path| {
+        // The attacker controls the root's parent: rename the real root away and
+        // put a different directory at its original path.
+        fs::rename(&hook_root, &hook_moved).expect("moves the project root out");
+        fs::create_dir_all(&hook_root).expect("creates a replacement root");
+    })));
+    let outcome = harness.apply(&plan);
+    set_root_verify_hook(None);
+
+    // The write is refused before anything is created or written.
+    assert_ne!(outcome.result, ApplyResult::Applied, "{}", outcome.message);
+    assert!(
+        outcome
+            .message
+            .contains("is no longer the directory this operation started with")
+            || outcome.message.contains("project root"),
+        "{}",
+        outcome.message
+    );
+
+    // The real root keeps the post-change content; the replacement root received
+    // nothing.
+    assert_eq!(
+        fs::read(moved.join("src/app.txt")).expect("moved file"),
+        b"after".to_vec()
+    );
+    assert!(!root.join("src").exists());
+    assert!(temp_files(&moved.join("src")).is_empty());
+    assert!(temp_files(&root).is_empty());
+
+    // The operation is journaled as a rolled back batch whose only file action
+    // never reached the destination, so nothing has to be restored.
+    let history = harness
+        .engine
+        .history(harness.project_id, 10)
+        .expect("reads history");
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].status, RecoveryOperationStatus::RolledBack);
+    assert_eq!(
+        history[0].file_actions[0].status,
+        RecoveryFileActionStatus::Failed
+    );
 }

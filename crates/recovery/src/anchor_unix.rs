@@ -20,6 +20,11 @@
 //! calls are thin wrappers around descriptor-returning syscalls and every
 //! descriptor is immediately owned by `std::os::fd::OwnedFd`, so ownership and
 //! closing stay with the standard library.
+//!
+//! The root identity check performed before a mutating operation is the one
+//! read-only, path based lookup of the layer: the canonical root path is
+//! resolved and re-opened only to prove it still names the pinned descriptor.
+//! The path is never used to perform the operation itself.
 
 #![allow(unsafe_code)]
 
@@ -115,6 +120,8 @@ impl WalkError {
 pub(crate) struct Root {
     canonical: PathBuf,
     dir: OwnedFd,
+    /// Identity of the root descriptor, recorded when it was opened.
+    identity: Identity,
 }
 
 impl Root {
@@ -134,14 +141,58 @@ impl Root {
                 &io::Error::last_os_error(),
             ));
         }
+        let dir = unsafe { OwnedFd::from_raw_fd(fd) };
+        let identity = fstat(dir.as_fd())
+            .map(|stat| identity(&stat))
+            .map_err(|source| {
+                InspectError::io("cannot inspect project root", &canonical, &source)
+            })?;
         Ok(Self {
             canonical,
-            dir: unsafe { OwnedFd::from_raw_fd(fd) },
+            dir,
+            identity,
         })
     }
 
     pub(crate) fn canonical_root(&self) -> &Path {
         &self.canonical
+    }
+
+    /// Re-verifies that the canonical root path still names the pinned root.
+    ///
+    /// This is a read-only path resolution: the path must canonicalize to the
+    /// same string and the directory it names must have the same `(st_dev,
+    /// st_ino)` as the descriptor opened at `Root::open`. A root that was renamed
+    /// and replaced (or is now a symlink) is refused. The operation itself never
+    /// uses the resolved path.
+    pub(crate) fn verify_root(&self) -> io::Result<()> {
+        let resolved = std::fs::canonicalize(&self.canonical)?;
+        if resolved != self.canonical {
+            return Err(io::Error::other(format!(
+                "the project root path now resolves to {} instead of {}",
+                resolved.display(),
+                self.canonical.display()
+            )));
+        }
+        let name = CString::new(self.canonical.as_os_str().as_bytes()).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "project root contains a NUL byte",
+            )
+        })?;
+        let fd = unsafe { libc::open(name.as_ptr(), DIRECTORY_FLAGS | libc::O_CLOEXEC) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let fresh = unsafe { OwnedFd::from_raw_fd(fd) };
+        let identity = fstat(fresh.as_fd()).map(|stat| identity(&stat))?;
+        if identity != self.identity {
+            return Err(io::Error::other(format!(
+                "the project root at {} is no longer the directory this operation started with",
+                self.canonical.display()
+            )));
+        }
+        Ok(())
     }
 
     pub(crate) fn inspect(
@@ -182,6 +233,10 @@ impl Root {
         Ok(CurrentContent::Present { bytes, hash, mode })
     }
 
+    // Every argument is part of the already validated specification of one
+    // atomic write, and all three platform implementations must keep the same
+    // signature so the anchored layer cannot diverge per target.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn atomic_write(
         &self,
         relative: &Path,
@@ -190,6 +245,7 @@ impl Root {
         destination: DestinationState<'_>,
         final_mode: Option<u32>,
         detect_symlink_ancestors: bool,
+        max_file_size: u64,
     ) -> Result<(), AtomicWriteError> {
         let (ancestors, leaf) =
             split_relative(relative).map_err(|e| AtomicWriteError::NotPublished(e.into_io()))?;
@@ -246,8 +302,7 @@ impl Root {
         // pre-publish validation, so a test can move the parent directory or
         // swap the destination and prove the operation refuses to write.
         #[cfg(test)]
-        if !fs_ops::before_rename_hook(&display_temp_path(&self.canonical, &ancestors, &temp_name))
-        {
+        if !fs_ops::before_rename_hook(&display_path(&self.canonical, &ancestors, &temp_name)) {
             return Err(AtomicWriteError::NotPublished(io::Error::other(
                 "the rename was aborted by the test hook",
             )));
@@ -269,7 +324,7 @@ impl Root {
                 relative.display()
             ))));
         }
-        validate_destination(fresh.as_fd(), &leaf, &destination)
+        validate_destination(fresh.as_fd(), &leaf, &destination, max_file_size)
             .map_err(AtomicWriteError::NotPublished)?;
 
         let staged_identity = fstat(file.as_fd())
@@ -279,6 +334,12 @@ impl Root {
             .map_err(AtomicWriteError::NotPublished)?;
         // The rename has happened: the guard must never remove the destination.
         guard.persist();
+
+        // Test-only observation point: it runs after the rename and before the
+        // post-publish check, so a test can replace the published destination and
+        // prove the write reports `NotStable` (a published failure).
+        #[cfg(test)]
+        fs_ops::after_rename_hook(&display_path(&self.canonical, &ancestors, &leaf));
 
         // Post-publish validation: the destination must be the inode this write
         // renamed into place, still reachable through the anchored walk.
@@ -308,6 +369,7 @@ impl Root {
         relative: &Path,
         expected: &ContentHash,
         detect_symlink_ancestors: bool,
+        max_file_size: u64,
     ) -> Result<(), RemoveError> {
         let (ancestors, leaf) =
             split_relative(relative).map_err(|e| RemoveError::NotRemoved(e.into_io()))?;
@@ -332,7 +394,8 @@ impl Root {
                 relative.display()
             ))));
         }
-        let bytes = read_leaf(fresh.as_fd(), &leaf).map_err(RemoveError::NotRemoved)?;
+        let bytes =
+            read_leaf(fresh.as_fd(), &leaf, max_file_size).map_err(RemoveError::NotRemoved)?;
         if ContentHash::from_bytes(&bytes) != *expected {
             return Err(RemoveError::NotRemoved(io::Error::other(format!(
                 "the content of {} changed before deleting",
@@ -359,6 +422,7 @@ impl Root {
         &self,
         relative: &Path,
         detect_symlink_ancestors: bool,
+        max_file_size: u64,
     ) -> io::Result<Option<ContentHash>> {
         let (ancestors, leaf) = split_relative(relative).map_err(WalkError::into_io)?;
         let dir = match self.walk(&ancestors, detect_symlink_ancestors) {
@@ -366,7 +430,7 @@ impl Root {
             Err(WalkError::NotFound) => return Ok(None),
             Err(error) => return Err(error.into_io()),
         };
-        match read_leaf(dir.as_fd(), &leaf) {
+        match read_leaf(dir.as_fd(), &leaf, max_file_size) {
             Ok(bytes) => Ok(Some(ContentHash::from_bytes(&bytes))),
             Err(error) if is_missing(&error) => Ok(None),
             Err(error) => Err(error),
@@ -578,14 +642,16 @@ fn split_relative(relative: &Path) -> Result<(Vec<OsString>, OsString), WalkErro
     }
 }
 
-/// Renders the display path of the staged file for the test hook only.
+/// Renders the display path of a staged or published file for the test hooks.
+///
+/// The path is only an observation aid; no operation ever uses it.
 #[cfg(test)]
-fn display_temp_path(canonical: &Path, ancestors: &[OsString], temp_name: &OsStr) -> PathBuf {
+fn display_path(canonical: &Path, ancestors: &[OsString], name: &OsStr) -> PathBuf {
     let mut path = canonical.to_path_buf();
     for part in ancestors {
         path.push(part);
     }
-    path.push(temp_name);
+    path.push(name);
     path
 }
 
@@ -600,10 +666,15 @@ fn joined(walked: &[OsString], name: &OsStr) -> PathBuf {
 }
 
 /// Validates the destination immediately before publishing.
+///
+/// The compare-and-swap read is bounded by `max_file_size`: a destination larger
+/// than the configured limit is a validation failure, so the write is refused as
+/// `NotPublished` instead of being published over unexamined content.
 fn validate_destination(
     dir: BorrowedFd<'_>,
     leaf: &OsStr,
     destination: &DestinationState<'_>,
+    max_file_size: u64,
 ) -> io::Result<()> {
     match destination {
         #[cfg(test)]
@@ -616,7 +687,7 @@ fn validate_destination(
             Err(error) => Err(error),
         },
         DestinationState::Hash(expected) => {
-            let bytes = read_leaf(dir, leaf)?;
+            let bytes = read_leaf(dir, leaf, max_file_size)?;
             if ContentHash::from_bytes(&bytes) != **expected {
                 return Err(io::Error::other(
                     "the destination content changed before publishing",
@@ -633,7 +704,10 @@ fn open_leaf(dir: BorrowedFd<'_>, leaf: &OsStr) -> io::Result<OwnedFd> {
 }
 
 /// Reads a leaf's bytes relative to `dir`, requiring a regular file.
-fn read_leaf(dir: BorrowedFd<'_>, leaf: &OsStr) -> io::Result<Vec<u8>> {
+///
+/// The size is taken from the metadata of the opened descriptor and a file
+/// larger than `max_file_size` is refused before a single byte is read.
+fn read_leaf(dir: BorrowedFd<'_>, leaf: &OsStr, max_file_size: u64) -> io::Result<Vec<u8>> {
     let fd = open_leaf(dir, leaf)?;
     let stat = fstat(fd.as_fd())?;
     if !is_regular_mode(stat_mode(&stat)) {
@@ -642,9 +716,26 @@ fn read_leaf(dir: BorrowedFd<'_>, leaf: &OsStr) -> io::Result<Vec<u8>> {
             "path is not a regular file",
         ));
     }
+    let size = stat_size(&stat);
+    if size > max_file_size {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "file is larger than the configured limit: {size} bytes (max: {max_file_size})"
+            ),
+        ));
+    }
     let mut file = File::from(fd);
-    let mut bytes = Vec::new();
+    // The descriptor read stays authoritative: the size check above only bounds
+    // the buffer, it does not replace reading the opened file.
+    let mut bytes = Vec::with_capacity(usize::try_from(size).unwrap_or(0));
     file.read_to_end(&mut bytes)?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > max_file_size {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "file grew past the configured limit while it was read",
+        ));
+    }
     Ok(bytes)
 }
 
