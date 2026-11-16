@@ -12,6 +12,8 @@ use agentundo_cli::{
     execute, execute_in, ChangesArgs, ChangesCommand, Cli, CliCommand, HistoryArgs, InitArgs,
     OperationSource, PlanScopeArgs, RecordArgs, RecoveryArgs, StatusArgs,
 };
+use agentundo_core::ProjectRepository;
+use agentundo_storage::{DataPaths, Storage};
 use clap::{CommandFactory, Parser};
 
 fn project_directory(temp: &tempfile::TempDir) -> PathBuf {
@@ -375,4 +377,114 @@ fn changes_commands_require_a_registered_project() {
     )
     .expect_err("unregistered project");
     assert!(error.to_string().contains("agentundo init"), "{error}");
+}
+
+/// Opens the CLI data directory directly so a test can soft-remove a project,
+/// which the CLI has no command for yet.
+fn storage_for(data_dir: &Path) -> Storage {
+    let paths = DataPaths::from_root(data_dir.to_path_buf()).expect("data paths");
+    Storage::open(paths).expect("opens storage")
+}
+
+#[test]
+fn init_reactivates_a_removed_project_with_its_original_identity() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let data_dir = data_directory(&temp);
+    let project = project_directory(&temp);
+
+    execute(&init_cli(&data_dir, &project, Some("Demo App"))).expect("first init");
+    let original = storage_for(&data_dir)
+        .projects()
+        .find_by_root(&project)
+        .expect("looks up")
+        .expect("registered");
+
+    assert!(storage_for(&data_dir)
+        .projects()
+        .remove(original.id)
+        .expect("soft-removes"));
+
+    // A removed project disappears from the registry listing.
+    let listed = execute(&Cli {
+        data_dir: Some(data_dir.clone()),
+        command: CliCommand::Projects,
+    })
+    .expect("projects runs");
+    assert!(listed.contains("No projects registered"), "{listed}");
+
+    // `init` finds no active project for the root and re-registers it, which
+    // reactivates the original row instead of creating a second identity.
+    let output = execute(&init_cli(&data_dir, &project, None)).expect("init after removal");
+    assert!(output.contains("Registered project."), "{output}");
+    assert!(
+        output.contains(&format!("id: {}", original.id)),
+        "reactivation must keep the id: {output}"
+    );
+    assert!(
+        output.contains("name: Demo App"),
+        "a nameless re-add keeps the stored name: {output}"
+    );
+
+    let reactivated = storage_for(&data_dir)
+        .projects()
+        .find_by_root(&project)
+        .expect("looks up")
+        .expect("active again");
+    assert_eq!(reactivated.id, original.id);
+    assert_eq!(reactivated.name, original.name);
+}
+
+#[test]
+fn changes_do_not_resolve_a_removed_project_and_survive_reactivation() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let data_dir = data_directory(&temp);
+    let project = project_directory(&temp);
+
+    execute(&init_cli(&data_dir, &project, None)).expect("init");
+    fs::write(project.join("tracked.txt"), b"tracked content\n").expect("writes file");
+    let recorded = execute_in(
+        &data_dir_cli(&data_dir, record_command("codex", &["tracked.txt"])),
+        &project,
+    )
+    .expect("records");
+    assert!(recorded.contains("Recorded change set 1."), "{recorded}");
+
+    let registered = storage_for(&data_dir)
+        .projects()
+        .find_by_root(&project)
+        .expect("looks up")
+        .expect("registered");
+    assert!(storage_for(&data_dir)
+        .projects()
+        .remove(registered.id)
+        .expect("soft-removes"));
+
+    // Project resolution goes through `find_by_root`, so a removed project is
+    // no longer resolvable and `changes` refuses to run.
+    let error = execute_in(
+        &data_dir_cli(&data_dir, record_command("codex", &["tracked.txt"])),
+        &project,
+    )
+    .expect_err("removed project must not resolve");
+    assert!(
+        error
+            .to_string()
+            .contains("no AgentUndo project is registered"),
+        "{error}"
+    );
+
+    // Re-adding the root restores resolution, and the previously recorded
+    // revision is still found: history survived the removal.
+    execute(&init_cli(&data_dir, &project, None)).expect("re-adds");
+    let error = execute_in(
+        &data_dir_cli(&data_dir, record_command("codex", &["tracked.txt"])),
+        &project,
+    )
+    .expect_err("unchanged since the recorded revision");
+    let message = error.to_string();
+    assert!(message.contains("nothing to record"), "{message}");
+    assert!(
+        message.contains("1 path(s) were considered"),
+        "the earlier change set must still be visible: {message}"
+    );
 }
