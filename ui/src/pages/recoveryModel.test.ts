@@ -12,6 +12,7 @@ import { describe, expect, it } from 'vitest';
 import type { RecoveryPlanConflictDto, RecoverySessionDto } from '../ipc/types';
 import {
     ApplyRequestError,
+    appliesTargetMode,
     buildApplyRequest,
     buildPlanRequest,
     canApply,
@@ -327,6 +328,31 @@ describe('formatTargetMode', () => {
 
     it('keeps a legacy record distinct from any octal mode', () => {
         expect(formatTargetMode(null)).toEqual({ kind: 'legacy' });
+    });
+
+    it('never fabricates a mode when the value is missing or not a number', () => {
+        // A payload without `targetMode` must not render as `0000`.
+        expect(formatTargetMode(undefined)).toEqual({ kind: 'none' });
+        expect(formatTargetMode(Number.NaN)).toEqual({ kind: 'none' });
+        expect(formatTargetMode(Number.POSITIVE_INFINITY)).toEqual({ kind: 'none' });
+        // A genuinely recorded zero is still a real mode.
+        expect(formatTargetMode(0)).toEqual({ kind: 'octal', text: '0000' });
+    });
+});
+
+describe('appliesTargetMode', () => {
+    it('reports permission application only for real restore rows', () => {
+        expect(appliesTargetMode('restore', false)).toBe(true);
+        expect(appliesTargetMode('restore_anyway', false)).toBe(true);
+    });
+
+    it('excludes rows whose action never writes permission bits', () => {
+        // Delete removes the file, keep-current leaves it untouched and an
+        // idempotent restore is skipped by the engine.
+        expect(appliesTargetMode('delete', false)).toBe(false);
+        expect(appliesTargetMode('keep_current', false)).toBe(false);
+        expect(appliesTargetMode('restore', true)).toBe(false);
+        expect(appliesTargetMode('restore_anyway', true)).toBe(false);
     });
 });
 

@@ -1232,6 +1232,10 @@ mod tests {
         // tell "no recorded mode" from "mode 0000".
         assert_eq!(json["files"][0]["targetMode"], 0o644);
         assert_eq!(json["files"][1]["targetMode"], serde_json::Value::Null);
+        // The key is always emitted, even for `null`, so the wire contract
+        // stays `targetMode: number | null` and only the value is nullable.
+        assert!(json["files"][0].get("targetMode").is_some());
+        assert!(json["files"][1].get("targetMode").is_some());
         assert!(json["files"][0].get("target_mode").is_none());
         assert_eq!(json["conflicts"][0]["options"][1], "restore_anyway");
         assert!(json.get("requested_scope").is_none());
@@ -2267,6 +2271,38 @@ mod tests {
     }
 
     #[test]
+    fn plan_dto_exposes_idempotent_rows_so_the_ui_can_hide_the_mode() {
+        let mut fixture = IpcFixture::new();
+        let before = fixture.state(b"same content\n", Some(0o644));
+        let after = fixture.state(b"changed content\n", Some(0o644));
+        fixture.record(vec![
+            FileChange::modified("src/same.rs", before, after).expect("recorded change")
+        ]);
+        // The file already matches the undo target, so the engine skips it and
+        // never applies the recorded mode.
+        fixture.write("src/same.rs", b"same content\n");
+
+        let plan = plan_for(
+            &fixture.storage,
+            fixture.project_id,
+            &plan_request(RecoveryDirection::Undo),
+        )
+        .expect("plans the undo");
+
+        assert_eq!(plan.files.len(), 1);
+        assert_eq!(plan.files[0].action, "restore");
+        assert!(plan.files[0].is_idempotent);
+        assert_eq!(plan.idempotent_count, 1);
+
+        // The row keeps its recorded mode; the explicit idempotent flag is what
+        // lets the UI know the bits will not be written.
+        let json = serde_json::to_value(&plan).expect("serialises");
+        assert_eq!(json["files"][0]["isIdempotent"], true);
+        assert!(json["files"][0].get("targetMode").is_some());
+        assert_eq!(json["files"][0]["targetMode"], 0o644);
+    }
+
+    #[test]
     fn legacy_change_without_recorded_mode_plans_a_null_target_mode() {
         let mut fixture = IpcFixture::new();
         // Both sides are recorded without permission bits, like a row written
@@ -2342,6 +2378,8 @@ mod tests {
         // explicit `null` that the UI can distinguish from mode `0000`.
         assert_eq!(moded["targetMode"], serde_json::json!(0o600));
         assert!(legacy["targetMode"].is_null());
+        assert!(moded.get("targetMode").is_some());
+        assert!(legacy.get("targetMode").is_some());
         assert_eq!(moded["targetExecutable"], false);
         assert!(moded["targetHash"].is_string());
         assert!(moded["expectedHash"].is_string());
