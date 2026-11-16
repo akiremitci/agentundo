@@ -225,9 +225,20 @@ impl Root {
             return Err(InspectError::too_large(size, max_file_size));
         }
         let mut file = File::from(fd);
+        // The metadata size only reserves the buffer; the read itself is
+        // bounded, so a file that grows while it is read is refused instead of
+        // being buffered without limit. Reaching the limit plus one byte means
+        // the file outgrew `max_file_size` during the read, which is the same
+        // refusal as an oversized file (never a silent truncation).
         let mut bytes = Vec::with_capacity(usize::try_from(size).unwrap_or(0));
-        file.read_to_end(&mut bytes)
+        (&mut file)
+            .take(max_file_size.saturating_add(1))
+            .read_to_end(&mut bytes)
             .map_err(|source| InspectError::io("cannot read file", relative, &source))?;
+        let read = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        if read > max_file_size {
+            return Err(InspectError::too_large(read, max_file_size));
+        }
         let hash = ContentHash::from_bytes(&bytes);
         let mode = Some(stat_mode(&stat) & 0o7777);
         Ok(CurrentContent::Present { bytes, hash, mode })
@@ -706,7 +717,9 @@ fn open_leaf(dir: BorrowedFd<'_>, leaf: &OsStr) -> io::Result<OwnedFd> {
 /// Reads a leaf's bytes relative to `dir`, requiring a regular file.
 ///
 /// The size is taken from the metadata of the opened descriptor and a file
-/// larger than `max_file_size` is refused before a single byte is read.
+/// larger than `max_file_size` is refused before a single byte is read. The read
+/// is limited to `max_file_size + 1` bytes, so a file that grows during the read
+/// is refused by the post-read check instead of being buffered without bound.
 fn read_leaf(dir: BorrowedFd<'_>, leaf: &OsStr, max_file_size: u64) -> io::Result<Vec<u8>> {
     let fd = open_leaf(dir, leaf)?;
     let stat = fstat(fd.as_fd())?;
@@ -727,9 +740,13 @@ fn read_leaf(dir: BorrowedFd<'_>, leaf: &OsStr, max_file_size: u64) -> io::Resul
     }
     let mut file = File::from(fd);
     // The descriptor read stays authoritative: the size check above only bounds
-    // the buffer, it does not replace reading the opened file.
+    // the buffer, it does not replace reading the opened file. The read is
+    // limited to the limit plus one byte, so a file that grows while it is read
+    // cannot be buffered without bound and is refused by the post-read check.
     let mut bytes = Vec::with_capacity(usize::try_from(size).unwrap_or(0));
-    file.read_to_end(&mut bytes)?;
+    (&mut file)
+        .take(max_file_size.saturating_add(1))
+        .read_to_end(&mut bytes)?;
     if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > max_file_size {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,

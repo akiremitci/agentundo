@@ -31,9 +31,15 @@
 //!   pinned parent handle as `RootDirectory`, so the rename is relative to the
 //!   validated directory handle and not to the path;
 //! - deleting opens the file through the pinned parent handle with read and
-//!   delete access, verifies its content through that handle and sets
-//!   `FileDispositionInfo` on the *same* handle: the verified file and the
-//!   deleted file are one object, never two name resolutions;
+//!   delete access, verifies its content through that handle, sets
+//!   `FileDispositionInfo` on the *same* handle — so the verified file and the
+//!   deleted file are one object, never two name resolutions — and then closes
+//!   that handle before re-opening the name relative to the pinned parent. The
+//!   name is unlinked when the last handle closes, so the re-check observes the
+//!   result instead of the delete-pending state the verified handle would keep
+//!   alive; a missing name **or** `STATUS_DELETE_PENDING` (another handle still
+//!   holds the file) proves the delete is in effect, while a successful open is
+//!   a `RemovedButUnverified` failure;
 //! - durability uses `FlushFileBuffers` on the staged handle. Windows cannot
 //!   fsync a directory, so there is deliberately no directory fsync here (the
 //!   same behaviour the module had before).
@@ -77,7 +83,9 @@
 //!
 //! Every destination read is bounded by the caller's `max_file_size`: the size is
 //! read from the opened handle and an oversized destination is refused before
-//! its bytes are read.
+//! its bytes are read. The reads are additionally limited to `max_file_size + 1`
+//! bytes, so a file that grows while it is read is refused by the post-read
+//! length check instead of being buffered without limit.
 
 #![allow(unsafe_code)]
 
@@ -93,18 +101,18 @@ use std::path::{Component, Path, PathBuf};
 
 use agentundo_core::ContentHash;
 use windows_sys::Win32::Foundation::{
-    RtlNtStatusToDosError, GENERIC_READ, GENERIC_WRITE, HANDLE, NTSTATUS, UNICODE_STRING,
+    RtlNtStatusToDosError, GENERIC_READ, HANDLE, NTSTATUS, UNICODE_STRING,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     FileDispositionInfo, FileRenameInfo, GetFileInformationByHandle, SetFileInformationByHandle,
     BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_RENAME_INFO,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_DATA, SYNCHRONIZE,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_DATA, FILE_RENAME_INFO, FILE_SHARE_DELETE,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_DATA, SYNCHRONIZE,
 };
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
-use super::{DestinationState, RemoveError};
+use super::{classify_delete_recheck, DeleteVerification, DestinationState, RemoveError};
 use crate::fs_ops::{self, AtomicWriteError, CurrentContent, InspectError};
 
 /// Upper bound for consecutive opt-out reparse-point resolutions in one walk.
@@ -315,9 +323,20 @@ impl Root {
             return Err(InspectError::too_large(size, max_file_size));
         }
         let mut file = file;
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)
+        // The metadata size only reserves the buffer; the read itself is
+        // bounded, so a file that grows while it is read is refused instead of
+        // being buffered without limit. A read that reaches the limit plus one
+        // byte means the file outgrew `max_file_size` during the read, which is
+        // the same refusal as an oversized file (never a silent truncation).
+        let mut bytes = Vec::with_capacity(usize::try_from(size).unwrap_or(0));
+        (&mut file)
+            .take(max_file_size.saturating_add(1))
+            .read_to_end(&mut bytes)
             .map_err(|source| InspectError::io("cannot read file", relative, &source))?;
+        let read = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        if read > max_file_size {
+            return Err(InspectError::too_large(read, max_file_size));
+        }
         let hash = ContentHash::from_bytes(&bytes);
         Ok(CurrentContent::Present {
             bytes,
@@ -508,13 +527,28 @@ impl Root {
         }
 
         delete_file(&reader).map_err(RemoveError::NotRemoved)?;
+        // The disposition only marks the file: the name is unlinked when the
+        // last handle closes. The verified handle is therefore closed *before*
+        // the re-check, so the fresh open below observes the unlinked name
+        // instead of the delete-pending state this very handle keeps alive.
+        drop(reader);
 
-        match open_relative(&parent, &leaf, FILE_READ_DATA | SYNCHRONIZE, FILE_OPEN) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-            Ok(_) => Err(RemoveError::RemovedButUnverified(io::Error::other(
-                format!("{} still exists after the delete", relative.display()),
-            ))),
-            Err(error) => Err(RemoveError::RemovedButUnverified(error)),
+        // The re-check must still prove that the delete is in effect: a missing
+        // name, or a delete-pending name that another handle keeps alive, both
+        // mean the file can no longer be opened or read. A successful open or
+        // an unrelated error is never turned into a success.
+        let recheck =
+            open_relative(&parent, &leaf, FILE_READ_DATA | SYNCHRONIZE, FILE_OPEN).map(|_| ());
+        match classify_delete_recheck(&recheck) {
+            DeleteVerification::Removed => Ok(()),
+            DeleteVerification::StillPresent => {
+                Err(RemoveError::RemovedButUnverified(io::Error::other(
+                    format!("{} still exists after the delete", relative.display()),
+                )))
+            }
+            DeleteVerification::Unverified => Err(RemoveError::RemovedButUnverified(
+                recheck.expect_err("an unverified re-check carries the I/O error"),
+            )),
         }
     }
 
@@ -906,7 +940,9 @@ fn nt_error(status: NTSTATUS) -> io::Error {
 /// Reads a file through an already opened handle, bounded by `max_file_size`.
 ///
 /// The size is taken from the handle metadata first, so an oversized file is
-/// refused before any byte is read into memory.
+/// refused before any byte is read into memory. The read is limited to
+/// `max_file_size + 1` bytes as well, so a file that grows during the read can
+/// never be buffered without bound: it is refused by the post-read check.
 fn read_capped(file: &File, max_file_size: u64) -> io::Result<Vec<u8>> {
     let size = length(file)?;
     if size > max_file_size {
@@ -918,8 +954,8 @@ fn read_capped(file: &File, max_file_size: u64) -> io::Result<Vec<u8>> {
         ));
     }
     let mut bytes = Vec::with_capacity(usize::try_from(size).unwrap_or(0));
-    let mut reader = file;
-    reader.read_to_end(&mut bytes)?;
+    let mut bounded = file.take(max_file_size.saturating_add(1));
+    bounded.read_to_end(&mut bytes)?;
     if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > max_file_size {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -1213,5 +1249,165 @@ mod tests {
         let error = create_temp_relative(&parent, OsStr::new("staged.tmp"))
             .expect_err("the staged name must never be reused");
         assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+    }
+
+    /// Creates `project/src/app.txt` with `bytes` and opens the anchored root.
+    fn delete_fixture(temp: &Path, bytes: &[u8]) -> (AnchoredRoot, PathBuf) {
+        let project = temp.join("project");
+        let src = project.join("src");
+        fs::create_dir_all(&src).expect("creates the source directory");
+        let path = src.join("app.txt");
+        fs::write(&path, bytes).expect("writes the file to delete");
+        (
+            AnchoredRoot::open(&project, true).expect("opens the root"),
+            path,
+        )
+    }
+
+    /// A verified delete of an ordinary file reports **success**.
+    ///
+    /// Regression: the existence re-check used to run while the
+    /// disposition-setting handle was still open, so the fresh open failed with
+    /// `STATUS_DELETE_PENDING`, the `Ok`/`NotFound` success arm was unreachable
+    /// and *every* successful delete was reported as `RemovedButUnverified`.
+    #[test]
+    fn removing_a_verified_file_reports_success() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let (anchor, path) = delete_fixture(temp.path(), b"created by the agent");
+
+        let expected = ContentHash::from_bytes(b"created by the agent");
+        anchor
+            .remove(Path::new("src/app.txt"), &expected, TEST_LIMIT)
+            .expect("a verified delete must report success");
+        assert!(!path.exists(), "the name must be gone after the delete");
+    }
+
+    /// A file that another handle keeps open *without* sharing delete access
+    /// blocks the delete: the anchored open with `DELETE` access fails, nothing
+    /// is removed and the outcome is an error, never a success.
+    #[test]
+    fn removing_a_file_with_an_unshared_open_handle_is_reported_as_an_error() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let (anchor, path) = delete_fixture(temp.path(), b"created by the agent");
+        let blocker = OpenOptions::new()
+            .access_mode(GENERIC_READ)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(&path)
+            .expect("opens the blocking handle");
+
+        let expected = ContentHash::from_bytes(b"created by the agent");
+        let error = anchor
+            .remove(Path::new("src/app.txt"), &expected, TEST_LIMIT)
+            .expect_err("a blocked delete must never report success");
+        // The delete never took effect: the file still holds its content, so
+        // the engine must not record it for the batch rollback.
+        assert!(
+            matches!(error, RemoveError::NotRemoved(_)),
+            "a blocked delete is NotRemoved: {error}"
+        );
+        assert_eq!(
+            fs::read(&path).expect("reads the blocked file"),
+            b"created by the agent".to_vec()
+        );
+
+        // Once the blocker is gone the delete succeeds, which proves the
+        // failure above came from the sharing handle and not from the fixture.
+        drop(blocker);
+        anchor
+            .remove(Path::new("src/app.txt"), &expected, TEST_LIMIT)
+            .expect("the delete succeeds after the blocker closed");
+        assert!(!path.exists());
+    }
+
+    /// A file that another handle keeps open *with* delete sharing is deleted
+    /// successfully: the disposition takes effect immediately, the name stays
+    /// delete-pending until that handle closes, and the re-check must classify
+    /// `STATUS_DELETE_PENDING` as removed instead of reporting a failure.
+    #[test]
+    fn removing_a_file_kept_open_with_delete_sharing_reports_removed() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let (anchor, path) = delete_fixture(temp.path(), b"created by the agent");
+        let blocker = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .open(&path)
+            .expect("opens the sharing handle");
+
+        let expected = ContentHash::from_bytes(b"created by the agent");
+        anchor
+            .remove(Path::new("src/app.txt"), &expected, TEST_LIMIT)
+            .expect("a delete-pending name is a completed delete");
+
+        // The delete is in effect: the file can no longer be opened, and the
+        // name disappears as soon as the last handle closes.
+        assert!(
+            fs::read(&path).is_err(),
+            "a delete-pending file must not be readable"
+        );
+        drop(blocker);
+        assert!(
+            !path.exists(),
+            "the name must be unlinked on the last close"
+        );
+    }
+
+    /// A read-only file cannot be dispositioned: the delete fails after the
+    /// content was verified, so it is reported as `NotRemoved` and the file is
+    /// left exactly as it was.
+    #[test]
+    fn removing_a_read_only_file_is_reported_as_not_removed() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let (anchor, path) = delete_fixture(temp.path(), b"created by the agent");
+        let mut permissions = fs::metadata(&path).expect("reads metadata").permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&path, permissions).expect("marks the file read-only");
+
+        let expected = ContentHash::from_bytes(b"created by the agent");
+        let error = anchor
+            .remove(Path::new("src/app.txt"), &expected, TEST_LIMIT)
+            .expect_err("a read-only file must not be deleted");
+        assert!(
+            matches!(error, RemoveError::NotRemoved(_)),
+            "a refused disposition is NotRemoved: {error}"
+        );
+        assert_eq!(
+            fs::read(&path).expect("reads the read-only file"),
+            b"created by the agent".to_vec()
+        );
+
+        // The fixture is restorable, so a later successful delete proves the
+        // failure came from the read-only attribute. The lint below warns about
+        // POSIX world-writable semantics; this test only clears
+        // `FILE_ATTRIBUTE_READONLY` on Windows.
+        #[allow(clippy::permissions_set_readonly_false)]
+        {
+            let mut permissions = fs::metadata(&path).expect("reads metadata").permissions();
+            permissions.set_readonly(false);
+            fs::set_permissions(&path, permissions).expect("clears the read-only bit");
+        }
+        anchor
+            .remove(Path::new("src/app.txt"), &expected, TEST_LIMIT)
+            .expect("the delete succeeds once the attribute is cleared");
+    }
+
+    /// The compare-and-swap check runs before the disposition: content that no
+    /// longer matches the verified hash is refused without deleting anything.
+    #[test]
+    fn removing_a_file_whose_content_changed_is_refused_without_deleting() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let (anchor, path) = delete_fixture(temp.path(), b"changed by someone else");
+
+        let expected = ContentHash::from_bytes(b"the content the caller verified");
+        let error = anchor
+            .remove(Path::new("src/app.txt"), &expected, TEST_LIMIT)
+            .expect_err("a content mismatch must refuse the delete");
+        assert!(
+            matches!(error, RemoveError::NotRemoved(_)),
+            "a compare-and-swap mismatch is NotRemoved: {error}"
+        );
+        assert_eq!(
+            fs::read(&path).expect("reads the file"),
+            b"changed by someone else".to_vec()
+        );
     }
 }
