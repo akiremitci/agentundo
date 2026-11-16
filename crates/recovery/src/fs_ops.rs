@@ -353,11 +353,17 @@ pub(crate) fn set_root_verify_hook(hook: Option<RootVerifyHook>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // The anchored write/delete fixtures are Unix only: the Windows layer is
+    // covered by the `cfg(windows)` tests of `anchor_windows.rs`, and these
+    // imports would be unused in a Windows test build.
+    #[cfg(unix)]
     use crate::anchor::{AnchoredRoot, DestinationState, RemoveError};
 
     /// Limit used by the write tests: large enough for every fixture.
+    #[cfg(unix)]
     const TEST_LIMIT: u64 = 10 * 1024 * 1024;
 
+    #[cfg(unix)]
     fn root(path: &Path) -> AnchoredRoot {
         AnchoredRoot::open(path, true).expect("opens the anchored root")
     }

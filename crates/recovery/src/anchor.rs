@@ -65,9 +65,14 @@
 //!
 //! Every destination read is bounded by the caller's `max_file_size`: the size
 //! is taken from the metadata of the already opened destination and a larger
-//! destination is refused before its bytes are read. An oversized destination is
-//! a validation failure (a `NotPublished` refusal for a write, `NotRemoved` for
-//! a delete, an inspection error for a verification read), never a silent pass.
+//! destination is refused before its bytes are read. The reads are additionally
+//! limited to `max_file_size + 1` bytes, so a file that grows while it is read
+//! is refused by the post-read check instead of being buffered without bound —
+//! this also covers [`AnchoredRoot::inspect`], which is the planning and
+//! pre-write path. An oversized destination is a validation failure (a
+//! `NotPublished` refusal for a write, `NotRemoved` for a delete, an inspection
+//! error for a verification read), never a silent pass and never a silent
+//! truncation.
 //!
 //! ## Root identity re-verification
 //!
@@ -187,6 +192,49 @@ impl std::fmt::Display for RemoveError {
 }
 
 impl std::error::Error for RemoveError {}
+
+/// How the post-delete existence re-check is interpreted.
+///
+/// Windows cannot observe the absence of the name directly after
+/// `FileDispositionInfo`: the name is unlinked when the last handle closes, and
+/// while any other handle is still open a fresh open fails with
+/// `STATUS_DELETE_PENDING` instead of `STATUS_OBJECT_NAME_NOT_FOUND`. The
+/// decision is therefore kept platform neutral and unit tested on every host,
+/// not only where the handle based delete runs.
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DeleteVerification {
+    /// The name is gone or delete-pending: the delete took effect.
+    Removed,
+    /// The name is still resolvable: the delete did not take effect.
+    StillPresent,
+    /// The re-check failed for an unrelated reason, so the state is unknown.
+    Unverified,
+}
+
+/// `ERROR_DELETE_PENDING` (`STATUS_DELETE_PENDING`): the name is still present
+/// only because another handle keeps the file open. It cannot be opened for any
+/// access and disappears when that handle closes, so the delete is in effect.
+#[cfg(any(windows, test))]
+const ERROR_DELETE_PENDING: i32 = 303;
+
+/// Classifies a fresh relative open performed after the disposition was set.
+///
+/// Only a missing name or a delete-pending name prove that the delete took
+/// effect: a successful open means the file is still there, and any other error
+/// leaves the state unknown. The mapping never turns an unknown outcome into a
+/// success, so a silently failed delete can never be reported as removed.
+#[cfg(any(windows, test))]
+pub(crate) fn classify_delete_recheck(recheck: &io::Result<()>) -> DeleteVerification {
+    match recheck {
+        Ok(()) => DeleteVerification::StillPresent,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => DeleteVerification::Removed,
+        Err(error) if error.raw_os_error() == Some(ERROR_DELETE_PENDING) => {
+            DeleteVerification::Removed
+        }
+        Err(_) => DeleteVerification::Unverified,
+    }
+}
 
 /// A project root opened once, relative to which every operation is anchored.
 ///
@@ -327,5 +375,62 @@ impl AnchoredRoot {
         max_file_size: u64,
     ) -> io::Result<bool> {
         Ok(self.content_hash(relative, max_file_size)?.as_ref() == Some(expected))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A successful re-open means the name still exists: the delete did not
+    /// take effect and must never be reported as removed.
+    #[test]
+    fn a_successful_post_delete_open_is_still_present() {
+        assert_eq!(
+            classify_delete_recheck(&Ok(())),
+            DeleteVerification::StillPresent
+        );
+    }
+
+    /// A missing name is the normal evidence of a completed delete.
+    #[test]
+    fn a_missing_post_delete_name_is_removed() {
+        let missing = Err(io::Error::from(io::ErrorKind::NotFound));
+        assert_eq!(
+            classify_delete_recheck(&missing),
+            DeleteVerification::Removed
+        );
+    }
+
+    /// `ERROR_DELETE_PENDING` (303) is the Windows evidence that the disposition
+    /// took effect while another handle keeps the name alive; Rust does not map
+    /// it to `NotFound`, so it needs its own arm.
+    #[test]
+    fn a_delete_pending_post_delete_open_is_removed() {
+        let pending = Err(io::Error::from_raw_os_error(ERROR_DELETE_PENDING));
+        assert_eq!(
+            classify_delete_recheck(&pending),
+            DeleteVerification::Removed
+        );
+    }
+
+    /// Any other error leaves the outcome unknown: it must stay a
+    /// `RemovedButUnverified` failure, never a success.
+    #[test]
+    fn an_unrelated_post_delete_error_is_unverified() {
+        // 32 = ERROR_SHARING_VIOLATION, 5 = ERROR_ACCESS_DENIED.
+        for raw in [32, 5] {
+            let error = Err(io::Error::from_raw_os_error(raw));
+            assert_eq!(
+                classify_delete_recheck(&error),
+                DeleteVerification::Unverified,
+                "raw OS error {raw} must not be classified as removed"
+            );
+        }
+        let denied = Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        assert_eq!(
+            classify_delete_recheck(&denied),
+            DeleteVerification::Unverified
+        );
     }
 }
