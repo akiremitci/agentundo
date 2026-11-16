@@ -75,6 +75,50 @@ export const en = {
                 'Adjust the theme, the interface language, the data directory and the safety preferences.',
         },
     },
+    projects: {
+        eyebrow: 'Projects',
+        errorTitle: 'Something went wrong',
+        dismissError: 'Dismiss',
+        registerTitle: 'Register a project',
+        registerHint:
+            'Add an absolute folder path. AgentUndo protects the changes agents make inside it; the folder itself is never modified by registration.',
+        rootLabel: 'Project folder',
+        rootPlaceholder: '/Users/you/Projects/app',
+        nameLabel: 'Display name (optional)',
+        namePlaceholder: 'Derived from the folder name when left empty',
+        rootRequired: 'Enter the absolute path of the project folder.',
+        rootNotAbsolute:
+            'The project folder must be an absolute path, for example /Users/you/Projects/app.',
+        register: 'Register project',
+        registering: 'Registering…',
+        refresh: 'Refresh',
+        listTitle: 'Registered projects',
+        listCount: 'registered',
+        loading: 'Loading projects…',
+        loadFailedHint:
+            'The project registry could not be read, so no projects are shown.',
+        emptyTitle: 'No projects are registered yet.',
+        emptyHint:
+            'Register a folder above to start protecting it. Nothing is written into the folder when you register it.',
+        registeredAt: 'Registered',
+        remove: 'Remove from registry',
+        removeDialogTitle: 'Remove this project from the registry?',
+        removeDialogLead:
+            'Only the AgentUndo registry entry is removed. The project folder and all of its files stay exactly as they are — nothing is deleted, moved or changed.',
+        removeDialogDetail:
+            'The recorded history (sessions, change sets and recovery operations) is preserved. Adding the same folder again restores this project together with its history.',
+        removeConfirm: 'Remove from registry',
+        removeCancel: 'Keep project',
+        removing: 'Removing…',
+        noticeRegistered: 'Project registered.',
+        noticeRestored: 'Project restored with its existing identifier and history.',
+        noticeRemoved:
+            'Project removed from the registry. Its folder, files and history are untouched.',
+        noticeAlreadyRemoved:
+            'This project was already removed from the registry; nothing was changed.',
+        browserPreviewNote:
+            'The desktop backend is not attached; the project registry cannot be read or changed from a browser preview.',
+    },
     recovery: {
         eyebrow: 'Recovery',
         controlsTitle: 'Plan a recovery',

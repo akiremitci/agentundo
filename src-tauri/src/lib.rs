@@ -16,7 +16,10 @@ mod commands;
 mod recovery;
 mod state;
 
-pub use commands::{app_version, list_projects, AppVersionInfo, ProjectSummary};
+pub use commands::{
+    app_version, list_projects, register_project, remove_project, AppVersionInfo,
+    ProjectRemovalSummary, ProjectSummary,
+};
 pub use recovery::{
     list_sessions, recovery_apply, recovery_crash_recover, recovery_history, recovery_plan,
     recovery_status, RecoveryApplyOutcomeDto, RecoveryApplyRequestDto, RecoveryDirection,
@@ -34,6 +37,8 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::app_version,
             commands::list_projects,
+            commands::register_project,
+            commands::remove_project,
             recovery::recovery_status,
             recovery::recovery_history,
             recovery::list_sessions,

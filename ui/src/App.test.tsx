@@ -48,7 +48,9 @@ describe('application shell', () => {
         for (const label of SECTION_LABELS) {
             await user.click(screen.getByRole('link', { name: label }));
             expect(screen.getByRole('heading', { level: 1, name: label })).toBeInTheDocument();
-            if (label === 'Recovery') {
+            if (label === 'Recovery' || label === 'Projects') {
+                // Both real screens read the registry, which is empty in the
+                // browser preview, so both show their empty state.
                 expect(
                     await screen.findByText(/No projects are registered yet/),
                 ).toBeInTheDocument();

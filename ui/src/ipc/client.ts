@@ -13,6 +13,7 @@ import {
     IPC_COMMANDS,
     type AppVersionInfo,
     type IpcCommand,
+    type ProjectRemovalSummary,
     type ProjectSummary,
     type RecoveryApplyOutcomeDto,
     type RecoveryApplyRequestDto,
@@ -134,6 +135,20 @@ export const BROWSER_PREVIEW_APPLY_OUTCOME: RecoveryApplyOutcomeDto = {
 
 type CommandArgs = Record<string, unknown> | undefined;
 
+/**
+ * Refuses a registry write outside the desktop shell.
+ *
+ * Registering or removing a project changes persistent state, so the browser
+ * preview deliberately fails with a clear message instead of inventing a
+ * result the real registry would never contain.
+ */
+function refuseRegistryWrite(command: IpcCommand): never {
+    throw new IpcError(
+        command,
+        'This action requires the desktop shell; the project registry was not changed.',
+    );
+}
+
 async function invokeCommand<T>(
     command: IpcCommand,
     fallback: () => T,
@@ -157,14 +172,38 @@ export const ipc = {
         return invokeCommand(IPC_COMMANDS.appVersion, () => BROWSER_PREVIEW_VERSION);
     },
 
-    /**
-     * Lists registered projects.
-     *
-     * Storage wiring lands with the project screens in a later phase; until then
-     * the browser preview returns an empty registry.
-     */
+    /** Lists the active projects of the registry. */
     listProjects(): Promise<readonly ProjectSummary[]> {
         return invokeCommand<readonly ProjectSummary[]>(IPC_COMMANDS.listProjects, () => []);
+    },
+
+    /**
+     * Registers a project folder and returns the stored registry entry.
+     *
+     * Re-registering a folder that was previously removed reactivates the
+     * original project, so the returned identifier and its history survive.
+     */
+    registerProject(root: string, name?: string): Promise<ProjectSummary> {
+        const args: CommandArgs = name === undefined ? { root } : { root, name };
+        return invokeCommand(
+            IPC_COMMANDS.registerProject,
+            () => refuseRegistryWrite(IPC_COMMANDS.registerProject),
+            args,
+        );
+    },
+
+    /**
+     * Removes a project from the active registry.
+     *
+     * Registry-only: the project folder, its files and all recorded history are
+     * preserved. `removed: false` means the id was unknown or already removed.
+     */
+    removeProject(projectId: number): Promise<ProjectRemovalSummary> {
+        return invokeCommand(
+            IPC_COMMANDS.removeProject,
+            () => refuseRegistryWrite(IPC_COMMANDS.removeProject),
+            { projectId },
+        );
     },
 
     /** Reads the recovery journal summary of a project. */
