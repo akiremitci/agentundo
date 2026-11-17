@@ -30,10 +30,13 @@ use std::path::Path;
 
 use agentundo_core::path::{normalize_relative, to_portable_string};
 use agentundo_core::{
-    ChangeKind, ChangeSet, ChangeSetId, ContentHash, FileChange, FileState, OperationId, ProjectId,
-    SessionId, Timestamp,
+    ActivityEntry, ActivityPage, ActivityQuery, ChangeKind, ChangeSet, ChangeSetId, ContentHash,
+    FileChange, FileState, OperationId, ProjectId, SessionId, Timestamp,
 };
-use rusqlite::{params, Connection, OptionalExtension, Row, Transaction, TransactionBehavior};
+use rusqlite::types::Value;
+use rusqlite::{
+    params, params_from_iter, Connection, OptionalExtension, Row, Transaction, TransactionBehavior,
+};
 
 use crate::database::Database;
 use crate::error::{StorageError, StorageResult};
@@ -44,6 +47,38 @@ const CHANGE_SET_COLUMNS: &str =
 const FILE_CHANGE_COLUMNS: &str = "SELECT path, change_kind, before_hash, after_hash, \
      before_size, after_size, before_executable, after_executable, \
      before_mode, after_mode FROM file_changes";
+
+/// Tables one activity entry is built from.
+///
+/// `sessions` is joined with a left join on purpose: the foreign key guarantees
+/// a session row, but a history listing must still show a change set whose
+/// session row is missing from an older or damaged database instead of silently
+/// hiding it. A missing session yields no agent name.
+const ACTIVITY_FROM: &str = " FROM change_sets cs LEFT JOIN sessions s ON s.id = cs.session_id";
+
+/// Selected columns of one activity entry.
+///
+/// File counts are correlated subqueries over `file_changes` instead of a
+/// `GROUP BY` join: the outer query stays one row per change set, so filtering,
+/// ordering, `LIMIT` and the total count can all reuse the same `WHERE` clause
+/// without a `DISTINCT` over the joined rows. Counts are derived from the
+/// before/after hash nullability, which is the stored encoding of a change kind:
+///
+/// - `before_hash IS NULL AND after_hash IS NOT NULL` → created
+/// - `before_hash IS NOT NULL AND after_hash IS NOT NULL` → modified
+/// - `before_hash IS NOT NULL AND after_hash IS NULL` → deleted
+///
+/// The repository never writes a row with both hashes NULL (see
+/// [`file_change_values`]), so such a row only counts towards the file total.
+const ACTIVITY_COLUMNS: &str = "SELECT cs.id, cs.project_id, cs.session_id, cs.operation_id, \
+     s.agent_name, cs.created_at, \
+     (SELECT COUNT(*) FROM file_changes fc WHERE fc.change_set_id = cs.id), \
+     (SELECT COUNT(*) FROM file_changes fc WHERE fc.change_set_id = cs.id \
+        AND fc.before_hash IS NULL AND fc.after_hash IS NOT NULL), \
+     (SELECT COUNT(*) FROM file_changes fc WHERE fc.change_set_id = cs.id \
+        AND fc.before_hash IS NOT NULL AND fc.after_hash IS NOT NULL), \
+     (SELECT COUNT(*) FROM file_changes fc WHERE fc.change_set_id = cs.id \
+        AND fc.before_hash IS NOT NULL AND fc.after_hash IS NULL)";
 
 /// Highest permission bit combination a file state may record (`0o7777`).
 ///
@@ -320,6 +355,85 @@ impl SqliteChangeRepository {
         )
     }
 
+    /// Loads one page of the activity history, newest first.
+    ///
+    /// The query's filters are combined with `AND`; the entries are ordered by
+    /// `created_at DESC, id DESC`, the same deterministic order every other
+    /// listing uses, so paging can never repeat or skip a row. `offset` skips
+    /// that many matches and an offset at or past the end returns an empty page.
+    ///
+    /// File counts are computed in SQL from the stored before/after hashes, so
+    /// the history screen gets created/modified/deleted totals without loading
+    /// the file changes themselves. The page carries the total match count so
+    /// "showing 21-40 of 312" never needs a second, possibly inconsistent query.
+    ///
+    /// Both statements read the same connection handle, so the page and its
+    /// total always describe the same state of the database. Nothing is written.
+    pub fn list_activity(&self, query: &ActivityQuery) -> StorageResult<ActivityPage> {
+        let filter = ActivityFilter::compile(query)?;
+        let limit = sql_limit(query.limit);
+        let offset = sql_offset(query.offset);
+
+        self.database.with_connection(|connection| {
+            let total: i64 = connection.query_row(
+                &format!("SELECT COUNT(*){ACTIVITY_FROM}{}", filter.where_clause),
+                params_from_iter(filter.params.iter()),
+                |row| row.get(0),
+            )?;
+            let total = u64::try_from(total).map_err(|_| StorageError::Corrupted {
+                message: format!("activity total count is negative: {total}"),
+            })?;
+
+            // `limit == 0` mirrors the other bounded listings: a valid request
+            // that returns no rows, while still reporting the real total.
+            let mut entries = Vec::new();
+            if limit > 0 {
+                let mut page_params = filter.params.clone();
+                page_params.push(Value::Integer(limit));
+                page_params.push(Value::Integer(offset));
+
+                let sql = format!(
+                    "{ACTIVITY_COLUMNS}{ACTIVITY_FROM}{} \
+                     ORDER BY cs.created_at DESC, cs.id DESC LIMIT ? OFFSET ?",
+                    filter.where_clause
+                );
+                let mut statement = connection.prepare(&sql)?;
+                let rows =
+                    statement.query_map(params_from_iter(page_params.iter()), ActivityRow::read)?;
+                for row in rows {
+                    entries.push(activity_entry_from_row(row?)?);
+                }
+            }
+
+            Ok(ActivityPage::new(entries, total)?)
+        })
+    }
+
+    /// Lists the agent names recorded on sessions, for filter options.
+    ///
+    /// `project_id` scopes the list to one project; `None` covers every project.
+    /// Names are trimmed, blank names (and sessions without an agent) are
+    /// omitted, and the result is deduplicated and ordered case-insensitively,
+    /// with the raw name as a deterministic tiebreak for names that differ only
+    /// in case.
+    pub fn distinct_agent_names(
+        &self,
+        project_id: Option<ProjectId>,
+    ) -> StorageResult<Vec<String>> {
+        self.database.with_connection(|connection| {
+            let mut statement = connection.prepare(
+                "SELECT DISTINCT TRIM(agent_name) AS agent FROM sessions
+                 WHERE agent_name IS NOT NULL AND TRIM(agent_name) <> ''
+                   AND (?1 IS NULL OR project_id = ?1)
+                 ORDER BY agent COLLATE NOCASE ASC, agent ASC",
+            )?;
+            let rows = statement.query_map([project_id.map(ProjectId::get)], |row| {
+                row.get::<_, String>(0)
+            })?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        })
+    }
+
     /// Returns the newest recorded change set of a project, when any.
     pub fn latest_change_set_id(
         &self,
@@ -443,6 +557,134 @@ impl FileChangeRow {
             after_mode: row.get(9)?,
         })
     }
+}
+
+/// Compiled `WHERE` clause and bound values of one activity query.
+struct ActivityFilter {
+    /// Empty, or `" WHERE ..."` ready to append to [`ACTIVITY_FROM`].
+    where_clause: String,
+    /// Values for the `?` placeholders of the clause, in order.
+    params: Vec<Value>,
+}
+
+impl ActivityFilter {
+    /// Validates the filter values and compiles them into one SQL fragment.
+    ///
+    /// Every condition is appended with `AND`, so an entry must match all of
+    /// them. The same fragment serves the page query and the total count.
+    fn compile(query: &ActivityQuery) -> StorageResult<Self> {
+        let mut conditions = Vec::new();
+        let mut params = Vec::new();
+
+        if let Some(project_id) = query.project_id {
+            conditions.push("cs.project_id = ?".to_string());
+            params.push(Value::Integer(project_id.get()));
+        }
+
+        if let Some(agent) = &query.agent {
+            validate_non_empty(agent, "agent filter")?;
+            // [`SqliteChangeRepository::distinct_agent_names`] trims the values
+            // it lists, so the filter trims its input too and compares exactly.
+            conditions.push("s.agent_name = ?".to_string());
+            params.push(Value::Text(agent.trim().to_string()));
+        }
+
+        if let Some(path) = &query.file_path {
+            // `instr` is an exact, case-sensitive substring test. SQLite's
+            // default `LIKE` is case-insensitive for ASCII, its case behaviour
+            // depends on the connection's `case_sensitive_like` pragma, and a
+            // `%` or `_` typed by the user would silently act as a wildcard.
+            conditions.push(
+                "EXISTS (SELECT 1 FROM file_changes fc WHERE fc.change_set_id = cs.id \
+                 AND instr(fc.path, ?) > 0)"
+                    .to_string(),
+            );
+            params.push(Value::Text(path_fragment(path)?));
+        }
+
+        let where_clause = if conditions.is_empty() {
+            String::new()
+        } else {
+            format!(" WHERE {}", conditions.join(" AND "))
+        };
+
+        Ok(Self {
+            where_clause,
+            params,
+        })
+    }
+}
+
+/// Raw column values of one activity row, before domain validation.
+struct ActivityRow {
+    id: i64,
+    project_id: i64,
+    session_id: i64,
+    operation_id: i64,
+    agent_name: Option<String>,
+    created_at: i64,
+    file_count: i64,
+    created_count: i64,
+    modified_count: i64,
+    deleted_count: i64,
+}
+
+impl ActivityRow {
+    fn read(row: &Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: row.get(0)?,
+            project_id: row.get(1)?,
+            session_id: row.get(2)?,
+            operation_id: row.get(3)?,
+            agent_name: row.get(4)?,
+            created_at: row.get(5)?,
+            file_count: row.get(6)?,
+            created_count: row.get(7)?,
+            modified_count: row.get(8)?,
+            deleted_count: row.get(9)?,
+        })
+    }
+}
+
+/// Rebuilds one activity entry from a stored row.
+fn activity_entry_from_row(row: ActivityRow) -> StorageResult<ActivityEntry> {
+    let change_set_id = ChangeSetId::new(row.id).map_err(|error| StorageError::Corrupted {
+        message: format!("stored activity change set id is invalid: {error}"),
+    })?;
+    let project_id = ProjectId::new(row.project_id).map_err(|error| StorageError::Corrupted {
+        message: format!("stored activity project id is invalid: {error}"),
+    })?;
+    let session_id = SessionId::new(row.session_id).map_err(|error| StorageError::Corrupted {
+        message: format!("stored activity session id is invalid: {error}"),
+    })?;
+    let operation_id =
+        OperationId::new(row.operation_id).map_err(|error| StorageError::Corrupted {
+            message: format!("stored activity operation id is invalid: {error}"),
+        })?;
+    let created_at =
+        Timestamp::from_millis(row.created_at).map_err(|error| StorageError::Corrupted {
+            message: format!("stored activity created_at is invalid: {error}"),
+        })?;
+
+    Ok(ActivityEntry::new(
+        change_set_id,
+        project_id,
+        session_id,
+        operation_id,
+        row.agent_name,
+        created_at,
+        row_count(row.file_count, "file")?,
+        row_count(row.created_count, "created")?,
+        row_count(row.modified_count, "modified")?,
+        row_count(row.deleted_count, "deleted")?,
+    )?)
+}
+
+/// Converts a `COUNT(*)` value into a usable row count.
+fn row_count(value: i64, field: &str) -> StorageResult<usize> {
+    usize::try_from(value).map_err(|_| StorageError::Corrupted {
+        message: format!("stored activity {field} count is negative: {value}"),
+    })
 }
 
 /// Values ready to be inserted into `file_changes`.
@@ -824,6 +1066,34 @@ fn sql_limit(limit: usize) -> i64 {
     i64::try_from(limit).unwrap_or(i64::MAX)
 }
 
+/// Converts a `u64` offset into its SQLite representation.
+///
+/// An offset that does not fit is clamped to the largest representable value,
+/// which selects no rows: pagination past the end is an empty page, not an
+/// error.
+fn sql_offset(offset: u64) -> i64 {
+    i64::try_from(offset).unwrap_or(i64::MAX)
+}
+
+/// Normalizes a user-typed file filter into the portable stored form.
+///
+/// The value is a fragment, not a full path, so it is only made comparable with
+/// the stored paths: `\` separators are accepted on every platform (the UI may
+/// run on Windows while the project was recorded elsewhere) and redundant `.`
+/// components are dropped. An empty or component-less filter is rejected rather
+/// than treated as "no filter", because silently listing everything after the
+/// user asked to narrow the list would be misleading.
+fn path_fragment(path: &Path) -> StorageResult<String> {
+    let raw = path.to_string_lossy();
+    if raw.trim().is_empty() {
+        return Err(StorageError::InvalidInput {
+            message: "file filter must not be empty".to_string(),
+        });
+    }
+
+    portable_path(Path::new(&raw.replace('\\', "/")))
+}
+
 fn validate_non_empty(value: &str, field: &str) -> StorageResult<()> {
     if value.trim().is_empty() {
         return Err(StorageError::InvalidInput {
@@ -867,6 +1137,7 @@ fn map_constraint(error: rusqlite::Error, context: &str) -> StorageError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     const PROJECT_ROW: i64 = 1;
 
@@ -1642,5 +1913,527 @@ mod tests {
             .expect_err("operation belongs to another session");
         assert!(matches!(error, StorageError::Conflict { .. }));
         assert!(error.to_string().contains("does not belong"));
+    }
+
+    /// Registers a second project, so cross-project listings can be tested.
+    fn add_project(database: &Database, id: i64, root: &str) {
+        database
+            .with_connection(|connection| {
+                connection.execute(
+                    "INSERT INTO projects (id, name, root_path, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, 0, 0)",
+                    params![id, format!("project {id}"), root],
+                )?;
+                Ok(())
+            })
+            .expect("project");
+    }
+
+    /// Records a session and one operation inside `project`.
+    fn session_in(
+        repository: &SqliteChangeRepository,
+        project: ProjectId,
+        agent: Option<&str>,
+    ) -> (SessionId, OperationId) {
+        let session = repository
+            .record_session(project, agent, Some("run-1"), timestamp(10))
+            .expect("records session");
+        let operation = repository
+            .record_operation(session, "agent", "agent", None, timestamp(11))
+            .expect("records operation");
+        (session, operation)
+    }
+
+    /// Records a change set that creates every path with content derived from it.
+    fn record_creates(
+        database: &Database,
+        repository: &SqliteChangeRepository,
+        project: ProjectId,
+        session: SessionId,
+        operation: OperationId,
+        created_at: i64,
+        paths: &[&str],
+    ) -> ChangeSetId {
+        let changes = paths
+            .iter()
+            .map(|path| {
+                let content = path.as_bytes();
+                store_snapshot(database, content);
+                FileChange::created(*path, state(content, false)).expect("valid change")
+            })
+            .collect();
+        let change_set =
+            ChangeSet::new(project, session, operation, timestamp(created_at), changes)
+                .expect("valid change set");
+        repository
+            .record_change_set(&change_set)
+            .expect("records change set")
+    }
+
+    /// Reads the ordered change set ids of one activity page.
+    fn activity_ids(page: &ActivityPage) -> Vec<ChangeSetId> {
+        page.entries()
+            .iter()
+            .map(ActivityEntry::change_set_id)
+            .collect()
+    }
+
+    fn activity_query(limit: usize) -> ActivityQuery {
+        ActivityQuery {
+            limit,
+            ..ActivityQuery::default()
+        }
+    }
+
+    #[test]
+    fn activity_is_newest_first_with_stable_id_tiebreak_and_file_counts() {
+        let (database, repository) = repository();
+        let (session, operation) = session_in(&repository, project_id(), Some("codex"));
+
+        // One change set holding one file of each kind.
+        store_snapshot(&database, b"new");
+        store_snapshot(&database, b"old");
+        store_snapshot(&database, b"gone");
+        let mixed = ChangeSet::new(
+            project_id(),
+            session,
+            operation,
+            timestamp(100),
+            vec![
+                FileChange::created("src/new.rs", state(b"new", false)).expect("created"),
+                FileChange::modified("src/old.rs", state(b"old", false), state(b"new", false))
+                    .expect("modified"),
+                FileChange::deleted("src/gone.rs", state(b"gone", false)).expect("deleted"),
+            ],
+        )
+        .expect("valid change set");
+        let mixed = repository.record_change_set(&mixed).expect("records");
+
+        let newer = record_creates(
+            &database,
+            &repository,
+            project_id(),
+            session,
+            operation,
+            200,
+            &["src/only.rs"],
+        );
+        // Two change sets recorded at the same millisecond must stay ordered by
+        // their descending identifier, otherwise paging could repeat a row.
+        let tie_first = record_creates(
+            &database,
+            &repository,
+            project_id(),
+            session,
+            operation,
+            300,
+            &["src/tie_first.rs"],
+        );
+        let tie_second = record_creates(
+            &database,
+            &repository,
+            project_id(),
+            session,
+            operation,
+            300,
+            &["src/tie_second.rs"],
+        );
+        assert!(tie_second.get() > tie_first.get());
+
+        let page = repository
+            .list_activity(&activity_query(10))
+            .expect("lists activity");
+        assert_eq!(page.total(), 4);
+        assert_eq!(
+            activity_ids(&page),
+            vec![tie_second, tie_first, newer, mixed]
+        );
+
+        let newest = &page.entries()[0];
+        assert_eq!(newest.project_id(), project_id());
+        assert_eq!(newest.session_id(), session);
+        assert_eq!(newest.operation_id(), operation);
+        assert_eq!(newest.agent_name(), Some("codex"));
+        assert_eq!(newest.created_at(), timestamp(300));
+        assert_eq!(newest.file_count(), 1);
+        assert_eq!(newest.created_count(), 1);
+        assert_eq!(newest.modified_count(), 0);
+        assert_eq!(newest.deleted_count(), 0);
+
+        let mixed_entry = page
+            .entries()
+            .iter()
+            .find(|entry| entry.change_set_id() == mixed)
+            .expect("mixed entry");
+        assert_eq!(mixed_entry.created_at(), timestamp(100));
+        assert_eq!(mixed_entry.file_count(), 3);
+        assert_eq!(mixed_entry.created_count(), 1);
+        assert_eq!(mixed_entry.modified_count(), 1);
+        assert_eq!(mixed_entry.deleted_count(), 1);
+    }
+
+    #[test]
+    fn activity_filters_combine_project_agent_and_file() {
+        let (database, repository) = repository();
+        add_project(&database, 2, "/work/other");
+        let project_two = ProjectId::new(2).expect("valid project id");
+
+        let (codex_one, codex_one_op) = session_in(&repository, project_id(), Some("codex"));
+        let (codex_two, codex_two_op) = session_in(&repository, project_id(), Some("codex"));
+        let (claude, claude_op) = session_in(&repository, project_id(), Some("claude"));
+        let (anonymous, anonymous_op) = session_in(&repository, project_id(), None);
+        let (other_codex, other_codex_op) = session_in(&repository, project_two, Some("codex"));
+
+        let handler = record_creates(
+            &database,
+            &repository,
+            project_id(),
+            codex_one,
+            codex_one_op,
+            100,
+            &["src/api/handler.rs"],
+        );
+        let ui = record_creates(
+            &database,
+            &repository,
+            project_id(),
+            codex_two,
+            codex_two_op,
+            200,
+            &["src/ui.rs"],
+        );
+        let client = record_creates(
+            &database,
+            &repository,
+            project_id(),
+            claude,
+            claude_op,
+            300,
+            &["src/api/client.rs"],
+        );
+        let server = record_creates(
+            &database,
+            &repository,
+            project_two,
+            other_codex,
+            other_codex_op,
+            400,
+            &["src/api/server.rs"],
+        );
+        let anonymous_api = record_creates(
+            &database,
+            &repository,
+            project_id(),
+            anonymous,
+            anonymous_op,
+            500,
+            &["src/api/anon.rs"],
+        );
+
+        // Project filter alone.
+        let page = repository
+            .list_activity(&ActivityQuery {
+                project_id: Some(project_id()),
+                limit: 10,
+                ..ActivityQuery::default()
+            })
+            .expect("lists project history");
+        assert_eq!(
+            activity_ids(&page),
+            vec![anonymous_api, client, ui, handler]
+        );
+        assert_eq!(page.total(), 4);
+
+        // Agent filter alone spans every project.
+        let page = repository
+            .list_activity(&ActivityQuery {
+                agent: Some("codex".to_string()),
+                limit: 10,
+                ..ActivityQuery::default()
+            })
+            .expect("lists agent history");
+        assert_eq!(activity_ids(&page), vec![server, ui, handler]);
+        assert_eq!(page.total(), 3);
+
+        // File filter alone matches the fragment in any project.
+        let page = repository
+            .list_activity(&ActivityQuery {
+                file_path: Some(PathBuf::from("api")),
+                limit: 10,
+                ..ActivityQuery::default()
+            })
+            .expect("lists file history");
+        assert_eq!(
+            activity_ids(&page),
+            vec![anonymous_api, server, client, handler]
+        );
+        assert_eq!(page.total(), 4);
+
+        // Project + agent.
+        let page = repository
+            .list_activity(&ActivityQuery {
+                project_id: Some(project_id()),
+                agent: Some("codex".to_string()),
+                limit: 10,
+                ..ActivityQuery::default()
+            })
+            .expect("lists project agent history");
+        assert_eq!(activity_ids(&page), vec![ui, handler]);
+        assert_eq!(page.total(), 2);
+
+        // Agent + file.
+        let page = repository
+            .list_activity(&ActivityQuery {
+                agent: Some("codex".to_string()),
+                file_path: Some(PathBuf::from("api/handl")),
+                limit: 10,
+                ..ActivityQuery::default()
+            })
+            .expect("lists agent file history");
+        assert_eq!(activity_ids(&page), vec![handler]);
+        assert_eq!(page.total(), 1);
+
+        // All three filters.
+        let page = repository
+            .list_activity(&ActivityQuery {
+                project_id: Some(project_id()),
+                agent: Some("codex".to_string()),
+                file_path: Some(PathBuf::from("api")),
+                limit: 10,
+                ..ActivityQuery::default()
+            })
+            .expect("lists fully filtered history");
+        assert_eq!(activity_ids(&page), vec![handler]);
+        assert_eq!(page.total(), 1);
+
+        // A filter combination that no entry satisfies is an empty page.
+        let page = repository
+            .list_activity(&ActivityQuery {
+                project_id: Some(project_two),
+                agent: Some("claude".to_string()),
+                limit: 10,
+                ..ActivityQuery::default()
+            })
+            .expect("lists nothing");
+        assert!(page.is_empty());
+        assert_eq!(page.total(), 0);
+
+        // A session without an agent never matches an agent filter.
+        let page = repository
+            .list_activity(&ActivityQuery {
+                agent: Some("claude".to_string()),
+                limit: 10,
+                ..ActivityQuery::default()
+            })
+            .expect("lists claude history");
+        assert_eq!(activity_ids(&page), vec![client]);
+    }
+
+    #[test]
+    fn activity_file_filter_is_a_case_sensitive_literal_substring() {
+        let (database, repository) = repository();
+        let (session, operation) = session_in(&repository, project_id(), Some("codex"));
+
+        let nested = record_creates(
+            &database,
+            &repository,
+            project_id(),
+            session,
+            operation,
+            100,
+            &["ui/components/button.tsx"],
+        );
+        let top = record_creates(
+            &database,
+            &repository,
+            project_id(),
+            session,
+            operation,
+            200,
+            &["src/api/client.rs"],
+        );
+        let percent = record_creates(
+            &database,
+            &repository,
+            project_id(),
+            session,
+            operation,
+            300,
+            &["src/100%.rs"],
+        );
+
+        let filter = |path: &str| {
+            repository
+                .list_activity(&ActivityQuery {
+                    file_path: Some(PathBuf::from(path)),
+                    limit: 10,
+                    ..ActivityQuery::default()
+                })
+                .expect("lists file history")
+        };
+
+        // A nested fragment and a directory fragment both match.
+        assert_eq!(activity_ids(&filter("components/button")), vec![nested]);
+        assert_eq!(activity_ids(&filter("components")), vec![nested]);
+
+        // Calls carry `./` or Windows separators; both normalize to the stored
+        // portable form.
+        assert_eq!(activity_ids(&filter("./src/api")), vec![top]);
+        assert_eq!(activity_ids(&filter("src\\api")), vec![top]);
+        assert_eq!(activity_ids(&filter("./src\\api")), vec![top]);
+
+        // Matching is exact-case: only the stored spelling matches.
+        assert!(filter("SRC/API").is_empty());
+        assert!(filter("src/never").is_empty());
+
+        // A `%` typed by the user is literal text, not a wildcard.
+        assert_eq!(activity_ids(&filter("%")), vec![percent]);
+
+        // An explicit empty filter is invalid input, never "no filter".
+        let error = repository
+            .list_activity(&ActivityQuery {
+                file_path: Some(PathBuf::from("")),
+                limit: 10,
+                ..ActivityQuery::default()
+            })
+            .expect_err("empty file filter must be rejected");
+        assert!(
+            matches!(error, StorageError::InvalidInput { .. }),
+            "{error:?}"
+        );
+        assert!(error.to_string().contains("file filter"));
+
+        let error = repository
+            .list_activity(&ActivityQuery {
+                file_path: Some(PathBuf::from("   ")),
+                limit: 10,
+                ..ActivityQuery::default()
+            })
+            .expect_err("blank file filter must be rejected");
+        assert!(
+            matches!(error, StorageError::InvalidInput { .. }),
+            "{error:?}"
+        );
+
+        let error = repository
+            .list_activity(&ActivityQuery {
+                agent: Some("  ".to_string()),
+                limit: 10,
+                ..ActivityQuery::default()
+            })
+            .expect_err("blank agent filter must be rejected");
+        assert!(
+            matches!(error, StorageError::InvalidInput { .. }),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn activity_pages_are_disjoint_complete_and_bounded() {
+        let (database, repository) = repository();
+        let (session, operation) = session_in(&repository, project_id(), Some("codex"));
+
+        let mut newest_first = Vec::new();
+        for index in 0..5 {
+            let path = format!("src/file{index}.rs");
+            newest_first.push(record_creates(
+                &database,
+                &repository,
+                project_id(),
+                session,
+                operation,
+                100 + i64::from(index),
+                &[path.as_str()],
+            ));
+        }
+        newest_first.reverse();
+
+        let page = |offset: u64, limit: usize| {
+            repository
+                .list_activity(&ActivityQuery {
+                    offset,
+                    limit,
+                    ..ActivityQuery::default()
+                })
+                .expect("lists activity page")
+        };
+
+        let first = page(0, 2);
+        let second = page(2, 2);
+        let third = page(4, 2);
+        assert_eq!(activity_ids(&first), newest_first[0..2].to_vec());
+        assert_eq!(activity_ids(&second), newest_first[2..4].to_vec());
+        assert_eq!(activity_ids(&third), vec![newest_first[4]]);
+
+        // Pages are disjoint and together reproduce the full order.
+        let mut collected = activity_ids(&first);
+        collected.extend(activity_ids(&second));
+        collected.extend(activity_ids(&third));
+        assert_eq!(collected, newest_first);
+
+        // The total describes the filters, not the window.
+        for page in [&first, &second, &third] {
+            assert_eq!(page.total(), 5);
+        }
+
+        // Past the end, and an offset too large for SQLite: empty, not an error.
+        let past_end = page(5, 2);
+        assert!(past_end.is_empty());
+        assert_eq!(past_end.total(), 5);
+        let huge = page(u64::MAX, 2);
+        assert!(huge.is_empty());
+        assert_eq!(huge.total(), 5);
+
+        // `limit == 0` returns nothing but still reports the total.
+        let none = page(0, 0);
+        assert!(none.is_empty());
+        assert_eq!(none.total(), 5);
+
+        // A page smaller than the remaining rows keeps the offset semantics.
+        let tail = page(3, 10);
+        assert_eq!(activity_ids(&tail), newest_first[3..].to_vec());
+    }
+
+    #[test]
+    fn distinct_agent_names_are_trimmed_unique_and_ordered() {
+        let (database, repository) = repository();
+        add_project(&database, 2, "/work/other");
+        let project_two = ProjectId::new(2).expect("valid project id");
+
+        assert!(repository
+            .distinct_agent_names(None)
+            .expect("lists names")
+            .is_empty());
+
+        let _ = session_in(&repository, project_id(), Some("codex"));
+        let _ = session_in(&repository, project_id(), Some("codex"));
+        let _ = session_in(&repository, project_id(), Some("Beta"));
+        let _ = session_in(&repository, project_id(), Some("  spaced  "));
+        let _ = session_in(&repository, project_id(), None);
+        let _ = session_in(&repository, project_two, Some("zeta"));
+
+        assert_eq!(
+            repository.distinct_agent_names(None).expect("lists names"),
+            vec![
+                "Beta".to_string(),
+                "codex".to_string(),
+                "spaced".to_string(),
+                "zeta".to_string()
+            ]
+        );
+        assert_eq!(
+            repository
+                .distinct_agent_names(Some(project_id()))
+                .expect("lists project names"),
+            vec![
+                "Beta".to_string(),
+                "codex".to_string(),
+                "spaced".to_string()
+            ]
+        );
+        assert!(repository
+            .distinct_agent_names(Some(ProjectId::new(99).expect("valid id")))
+            .expect("lists nothing")
+            .is_empty());
     }
 }

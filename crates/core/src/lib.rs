@@ -14,12 +14,15 @@
 //! - [`ProjectRepository`] registers and lists monitored projects.
 //! - [`SnapshotStore`] stores content-addressed file snapshots.
 //! - [`ChangeTracker`] records before/after states of changed files.
+//! - [`ActivityQuery`] and [`ActivityPage`] describe the paginated activity
+//!   history that history screens browse.
 //!
 //! Modules such as recovery and AI review depend on these contracts rather than
 //! on a concrete database, which keeps the storage engine replaceable.
 
 #![forbid(unsafe_code)]
 
+pub mod activity;
 pub mod change;
 pub mod clock;
 pub mod error;
@@ -31,6 +34,7 @@ pub mod repository;
 pub mod snapshot;
 pub mod tracker;
 
+pub use activity::{ActivityEntry, ActivityPage, ActivityQuery};
 pub use change::{ChangeKind, ChangeSet, DraftChangeSet, FileChange, FileState, PathState};
 pub use clock::Timestamp;
 pub use error::{CoreError, CoreResult};
