@@ -121,6 +121,15 @@ export function ProjectsPage() {
 
     const dialogRef = useRef<HTMLDivElement>(null);
     const cancelButtonRef = useRef<HTMLButtonElement>(null);
+    /**
+     * Whether a removal is pending, readable from the key handler.
+     *
+     * The dialog effect must not re-run when the pending flag flips: re-running
+     * it would move focus and restore it mid-removal. A ref carries the current
+     * value into the already installed handler instead.
+     */
+    const removePendingRef = useRef(removePending);
+    removePendingRef.current = removePending;
 
     const loadProjects = useCallback(async () => {
         setLoading(true);
@@ -195,7 +204,13 @@ export function ProjectsPage() {
         const handleKeyDown = (event: KeyboardEvent) => {
             if (event.key === 'Escape') {
                 event.preventDefault();
-                setRemoving(null);
+                // Closing the dialog while the request is in flight would hide
+                // the result of a removal the user already started, including a
+                // late rejection. The cancel button is disabled for the same
+                // reason; Escape must behave like it.
+                if (!removePendingRef.current) {
+                    setRemoving(null);
+                }
                 return;
             }
             if (event.key !== 'Tab') {

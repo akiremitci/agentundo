@@ -11,6 +11,9 @@ import { invoke } from '@tauri-apps/api/core';
 
 import {
     IPC_COMMANDS,
+    type ActivityChangeSetDto,
+    type ActivityPageDto,
+    type ActivityRequestDto,
     type AppVersionInfo,
     type IpcCommand,
     type ProjectRemovalSummary,
@@ -72,6 +75,9 @@ export const BROWSER_PREVIEW_VERSION = {
 
 /** Number of recovery history rows requested by the browser preview. */
 export const DEFAULT_RECOVERY_HISTORY_LIMIT = 50;
+
+/** Deterministic empty activity page served outside the desktop shell. */
+export const BROWSER_PREVIEW_ACTIVITY_PAGE: ActivityPageDto = { entries: [], total: 0 };
 
 /** Deterministic status served outside the desktop shell. */
 export function browserPreviewStatus(projectId: number): RecoveryStatusDto {
@@ -149,6 +155,16 @@ function refuseRegistryWrite(command: IpcCommand): never {
     );
 }
 
+/**
+ * Refuses a read that only the desktop shell can answer honestly.
+ *
+ * Returning a fabricated record would let the browser preview show data the
+ * real backend never stored, so the call fails with a clear message instead.
+ */
+function refusePreviewRead(command: IpcCommand, message: string): never {
+    throw new IpcError(command, message);
+}
+
 async function invokeCommand<T>(
     command: IpcCommand,
     fallback: () => T,
@@ -202,6 +218,47 @@ export const ipc = {
         return invokeCommand(
             IPC_COMMANDS.removeProject,
             () => refuseRegistryWrite(IPC_COMMANDS.removeProject),
+            { projectId },
+        );
+    },
+
+    /**
+     * Reads one page of the recorded activity history, newest first.
+     *
+     * The backend applies every filter and the pagination window; the total
+     * count always describes the filters, not the page.
+     */
+    activityPage(request: ActivityRequestDto): Promise<ActivityPageDto> {
+        return invokeCommand(
+            IPC_COMMANDS.activityPage,
+            () => BROWSER_PREVIEW_ACTIVITY_PAGE,
+            { request },
+        );
+    },
+
+    /**
+     * Reads the context and changed files of one recorded change set.
+     *
+     * A detail read only follows a listed entry, which a browser preview never
+     * provides, so the preview refuses instead of inventing a change set.
+     */
+    activityDetail(changeSetId: number): Promise<ActivityChangeSetDto> {
+        return invokeCommand(
+            IPC_COMMANDS.activityDetail,
+            () =>
+                refusePreviewRead(
+                    IPC_COMMANDS.activityDetail,
+                    'Reopen the screen in the desktop shell to read a change set.',
+                ),
+            { changeSetId },
+        );
+    },
+
+    /** Lists the agent names recorded on sessions, for the filter dropdown. */
+    activityAgents(projectId: number | null): Promise<readonly string[]> {
+        return invokeCommand<readonly string[]>(
+            IPC_COMMANDS.activityAgents,
+            () => [],
             { projectId },
         );
     },

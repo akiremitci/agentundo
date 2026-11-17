@@ -12,10 +12,15 @@
 //! It contains no business rules and no SQL: persistence stays in the storage
 //! crate and recovery planning stays in the recovery crate.
 
+mod activity;
 mod commands;
 mod recovery;
 mod state;
 
+pub use activity::{
+    activity_agents, activity_detail, activity_page, ActivityChangeSetDto, ActivityEntryDto,
+    ActivityFileDto, ActivityPageDto, ActivityRequestDto,
+};
 pub use commands::{
     app_version, list_projects, register_project, remove_project, AppVersionInfo,
     ProjectRemovalSummary, ProjectSummary,
@@ -39,6 +44,9 @@ pub fn run() {
             commands::list_projects,
             commands::register_project,
             commands::remove_project,
+            activity::activity_page,
+            activity::activity_detail,
+            activity::activity_agents,
             recovery::recovery_status,
             recovery::recovery_history,
             recovery::list_sessions,
