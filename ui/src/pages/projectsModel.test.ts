@@ -12,6 +12,8 @@ import { describe, expect, it } from 'vitest';
 import {
     formatRegisteredAt,
     isAbsoluteProjectRoot,
+    isSelectedProjectAvailable,
+    PROJECT_HISTORY_LIMIT,
     projectRootProblem,
 } from './projectsModel';
 
@@ -54,5 +56,28 @@ describe('formatRegisteredAt', () => {
     it('keeps an unparseable value visible instead of showing a wrong date', () => {
         expect(formatRegisteredAt('not-a-date', 'en')).toBe('not-a-date');
         expect(formatRegisteredAt('', 'en')).toBe('—');
+    });
+});
+
+describe('isSelectedProjectAvailable', () => {
+    const projects = [
+        { id: 1, name: 'demo', root: '/work/demo', createdAt: '', updatedAt: '' },
+    ];
+
+    it('keeps a selection whose project is still listed', () => {
+        expect(isSelectedProjectAvailable(projects, 1)).toBe(true);
+    });
+
+    it('drops a selection whose project disappeared or was never selected', () => {
+        expect(isSelectedProjectAvailable(projects, 2)).toBe(false);
+        expect(isSelectedProjectAvailable([], 1)).toBe(false);
+        expect(isSelectedProjectAvailable(projects, null)).toBe(false);
+    });
+});
+
+describe('PROJECT_HISTORY_LIMIT', () => {
+    it('stays a small inspection window', () => {
+        // The panel shows a compact list, not the full history table.
+        expect(PROJECT_HISTORY_LIMIT).toBe(5);
     });
 });

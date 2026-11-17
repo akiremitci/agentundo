@@ -118,6 +118,23 @@ export const en = {
             'This project was already removed from the registry; nothing was changed.',
         browserPreviewNote:
             'The desktop backend is not attached; the project registry cannot be read or changed from a browser preview.',
+        selectedBadge: 'Selected',
+        detailTitle: 'Project details',
+        detailHint:
+            'Select a project in the list to inspect its registry entry and recovery readiness.',
+        detailRegistryTitle: 'Registry',
+        detailName: 'Name',
+        detailRoot: 'Root folder',
+        detailUpdatedAt: 'Updated',
+        detailRecoveryTitle: 'Recovery readiness',
+        detailLatest: 'Latest operation',
+        detailEmpty: 'No recovery operations have been recorded for this project yet.',
+        detailHistoryTitle: 'Recent recovery operations',
+        detailLoading: 'Loading recovery readiness…',
+        detailErrorTitle: 'Recovery readiness could not be read',
+        detailRetry: 'Retry',
+        detailLockWarning:
+            'Another recovery run holds this project lock. The figures and history below may change until it finishes.',
     },
     recovery: {
         eyebrow: 'Recovery',

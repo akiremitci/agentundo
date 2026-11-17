@@ -119,6 +119,23 @@ export const tr: Translations = {
             'Bu proje zaten kayıttan kaldırılmıştı; hiçbir şey değiştirilmedi.',
         browserPreviewNote:
             'Masaüstü arka ucu bağlı değil; proje kaydı tarayıcı önizlemesinde okunamaz veya değiştirilemez.',
+        selectedBadge: 'Seçili',
+        detailTitle: 'Proje ayrıntıları',
+        detailHint:
+            'Kayıt bilgisini ve geri yükleme hazırlığını incelemek için listeden bir proje seçin.',
+        detailRegistryTitle: 'Kayıt bilgisi',
+        detailName: 'Ad',
+        detailRoot: 'Kök klasör',
+        detailUpdatedAt: 'Güncellendi',
+        detailRecoveryTitle: 'Geri yükleme hazırlığı',
+        detailLatest: 'Son işlem',
+        detailEmpty: 'Bu proje için henüz geri yükleme işlemi kaydedilmedi.',
+        detailHistoryTitle: 'Son geri yükleme işlemleri',
+        detailLoading: 'Geri yükleme hazırlığı yükleniyor…',
+        detailErrorTitle: 'Geri yükleme hazırlığı okunamadı',
+        detailRetry: 'Yeniden dene',
+        detailLockWarning:
+            'Bu proje kilidini başka bir geri yükleme çalışması tutuyor. Çalışma bitene kadar aşağıdaki sayılar ve geçmiş değişebilir.',
     },
     recovery: {
         eyebrow: 'Geri Yükleme',

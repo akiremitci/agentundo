@@ -957,10 +957,44 @@ select {
     flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
-    gap: var(--au-space-3);
-    padding: var(--au-space-3);
+    gap: var(--au-space-2);
+    padding: var(--au-space-2) var(--au-space-3);
     background-color: var(--au-surface-muted);
     border-radius: var(--au-radius-sm);
+}
+
+/*
+ * The selected row is marked with an inset ring rather than a border so that
+ * selecting it does not shift the layout by a pixel.
+ */
+.projects-list__item--selected {
+    background-color: var(--au-accent-soft);
+    box-shadow: inset 0 0 0 1px var(--au-accent-soft-border);
+}
+
+/* Row selection is a real button, so Enter and Space work without extra code. */
+.projects-list__select {
+    display: flex;
+    flex: 1 1 16rem;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--au-space-3);
+    min-width: 0;
+    padding: var(--au-space-1) var(--au-space-2);
+    background-color: transparent;
+    border: 1px solid transparent;
+    border-radius: var(--au-radius-sm);
+    text-align: left;
+    cursor: pointer;
+}
+
+.projects-list__select:hover {
+    background-color: var(--au-surface);
+}
+
+.projects-list__item--selected .projects-list__select:hover {
+    background-color: var(--au-accent-soft);
 }
 
 .projects-list__identity {
@@ -986,6 +1020,69 @@ select {
     align-items: center;
     gap: var(--au-space-3);
     font-size: var(--au-text-sm);
+}
+
+.recovery-badge--selected {
+    background-color: var(--au-accent-soft);
+    border-color: var(--au-accent-soft-border);
+    color: var(--au-accent-text);
+}
+
+.projects-detail__section {
+    display: flex;
+    flex-direction: column;
+    gap: var(--au-space-3);
+}
+
+/* A held lock is a warning, not a failure: loud enough to be read at a glance. */
+.projects-detail__warning {
+    display: flex;
+    flex-direction: column;
+    gap: var(--au-space-1);
+    padding: var(--au-space-3);
+    background-color: var(--au-danger-bg);
+    border: 1px solid var(--au-danger-text);
+    border-radius: var(--au-radius-md);
+    color: var(--au-danger-text);
+    font-size: var(--au-text-sm);
+}
+
+.projects-detail__warning .recovery-panel__hint {
+    color: inherit;
+}
+
+.projects-detail__latest {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--au-space-2);
+    font-size: var(--au-text-sm);
+}
+
+.projects-history {
+    display: flex;
+    flex-direction: column;
+    gap: var(--au-space-1);
+    margin: 0;
+    padding: 0;
+    list-style: none;
+}
+
+.projects-history li {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--au-space-3);
+    padding: var(--au-space-2) var(--au-space-3);
+    background-color: var(--au-surface-muted);
+    border-radius: var(--au-radius-sm);
+    font-size: var(--au-text-sm);
+}
+
+.projects-history__time {
+    margin-left: auto;
+    color: var(--au-text-subtle);
+    font-size: var(--au-text-xs);
 }
 
 /* Inline field error: red, but never the loud banner used for load failures. */

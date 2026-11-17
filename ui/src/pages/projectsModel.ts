@@ -4,10 +4,19 @@
  *
  * File: projectsModel.ts
  * Author: Ahmet Kiremitci
- * Description: Pure projects screen helpers: root validation and date formatting
+ * Description: Pure projects screen helpers: root validation, selection and date formatting
  */
 
+import type { ProjectSummary } from '../ipc/types';
 import { formatTimestamp } from './recoveryModel';
+
+/**
+ * Number of recovery operations shown in the project detail panel.
+ *
+ * The panel is a compact inspection view, not the full history table of the
+ * Recovery screen, so it reads only the newest rows it can show.
+ */
+export const PROJECT_HISTORY_LIMIT = 5;
 
 /** Why an entered project folder cannot be submitted. */
 export type ProjectRootProblem = 'empty' | 'not_absolute';
@@ -50,4 +59,21 @@ export function projectRootProblem(root: string): ProjectRootProblem | null {
 /** Formats a project's registration time for the active locale. */
 export function formatRegisteredAt(createdAt: string, locale: string): string {
     return formatTimestamp(createdAt, locale);
+}
+
+/**
+ * Returns whether the selected project still exists in a freshly read registry.
+ *
+ * A selection is kept by identifier across refreshes, so a project that was
+ * removed — here or in another process — must clear the panel instead of
+ * leaving it bound to an entry the list no longer shows.
+ */
+export function isSelectedProjectAvailable(
+    projects: readonly ProjectSummary[],
+    selectedId: number | null,
+): boolean {
+    if (selectedId === null) {
+        return false;
+    }
+    return projects.some((project) => project.id === selectedId);
 }
