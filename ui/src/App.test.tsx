@@ -54,6 +54,12 @@ describe('application shell', () => {
                 expect(
                     await screen.findByText(/No projects are registered yet/),
                 ).toBeInTheDocument();
+            } else if (label === 'Activity History') {
+                // The activity screen is real too; the preview serves an empty
+                // history, so its empty state is shown.
+                expect(
+                    await screen.findByText('No agent operation has been recorded yet.'),
+                ).toBeInTheDocument();
             } else {
                 expect(screen.getByText('Coming in a later phase')).toBeInTheDocument();
             }

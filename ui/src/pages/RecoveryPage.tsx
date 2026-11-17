@@ -8,6 +8,7 @@
  */
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
 
 import { useI18n, type TranslationKey } from '../i18n';
 import { DEFAULT_RECOVERY_HISTORY_LIMIT, ipc, isTauriRuntime } from '../ipc/client';
@@ -42,6 +43,7 @@ import {
     isStalePlanOutcome,
     lockLivenessHint,
     parseDiffPreview,
+    recoveryPrefillFromSearch,
     RECOVERY_SCOPE_KINDS,
     truncateFingerprint,
     type ConflictResolution,
@@ -112,11 +114,21 @@ function statusClass(value: string): string {
 /** Recovery screen. */
 export function RecoveryPage() {
     const { t, locale } = useI18n();
+    const [searchParams] = useSearchParams();
+    /**
+     * Prefill handed over by another screen, read once.
+     *
+     * The route only preselects a project and a scope; it never plans or applies
+     * anything, so the user still reviews a fresh plan before any write. Reading
+     * it once keeps a later registry refresh from overwriting the user's own
+     * selection.
+     */
+    const [prefill] = useState(() => recoveryPrefillFromSearch(searchParams));
 
     const [projects, setProjects] = useState<readonly ProjectSummary[]>([]);
     const [projectsLoading, setProjectsLoading] = useState(true);
     const [projectsError, setProjectsError] = useState<string | null>(null);
-    const [projectId, setProjectId] = useState<number | null>(null);
+    const [projectId, setProjectId] = useState<number | null>(prefill.projectId);
 
     const [status, setStatus] = useState<RecoveryStatusDto | null>(null);
     const [history, setHistory] = useState<readonly RecoveryOperationDto[]>([]);
@@ -124,8 +136,8 @@ export function RecoveryPage() {
     const [projectLoading, setProjectLoading] = useState(false);
     const [projectError, setProjectError] = useState<string | null>(null);
 
-    const [scopeKind, setScopeKind] = useState<RecoveryScopeKind>('project');
-    const [scopeValue, setScopeValue] = useState('');
+    const [scopeKind, setScopeKind] = useState<RecoveryScopeKind>(prefill.scope.kind);
+    const [scopeValue, setScopeValue] = useState(prefill.scope.value);
     const [direction, setDirection] = useState<RecoveryDirection>('undo');
 
     const [plan, setPlan] = useState<RecoveryPlanDto | null>(null);

@@ -336,6 +336,48 @@ describe('ProjectsPage', () => {
         expect(screen.getByRole('dialog')).toBeInTheDocument();
     });
 
+    it('keeps the dialog open when Escape is pressed during a pending removal', async () => {
+        const user = userEvent.setup();
+        const removal = deferred<{ id: number; removed: boolean }>();
+        ipcMock.removeProject.mockReturnValue(removal.promise);
+
+        renderPage();
+        await screen.findByText('demo');
+
+        await user.click(screen.getByRole('button', { name: 'Remove from registry: demo' }));
+        await user.click(
+            within(screen.getByRole('dialog')).getByRole('button', {
+                name: 'Remove from registry',
+            }),
+        );
+
+        // Escape is ignored while the request is in flight, exactly like the
+        // disabled cancel button, so the outcome of the removal stays visible.
+        await user.keyboard('{Escape}');
+        expect(screen.getByRole('dialog')).toBeInTheDocument();
+
+        await act(async () => {
+            removal.reject(
+                new Error('cannot remove the project from the registry: database is locked'),
+            );
+        });
+
+        expect(await screen.findByText(/database is locked/)).toBeInTheDocument();
+        expect(screen.getByRole('dialog')).toBeInTheDocument();
+    });
+
+    it('closes the dialog on Escape once no removal is pending', async () => {
+        const user = userEvent.setup();
+        renderPage();
+        await screen.findByText('demo');
+
+        await user.click(screen.getByRole('button', { name: 'Remove from registry: demo' }));
+        await user.keyboard('{Escape}');
+
+        expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+        expect(ipcMock.removeProject).not.toHaveBeenCalled();
+    });
+
     it('hints that re-adding a removed folder restores its history', async () => {
         const user = userEvent.setup();
         renderPage();

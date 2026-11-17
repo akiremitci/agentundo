@@ -9,6 +9,7 @@
 
 import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { MemoryRouter } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { I18nProvider } from '../i18n';
@@ -135,10 +136,12 @@ function outcome(overrides: Partial<RecoveryApplyOutcomeDto> = {}): RecoveryAppl
     };
 }
 
-function renderPage() {
+function renderPage(entry = '/recovery') {
     return render(
         <I18nProvider initialLocale="en">
-            <RecoveryPage />
+            <MemoryRouter initialEntries={[entry]}>
+                <RecoveryPage />
+            </MemoryRouter>
         </I18nProvider>,
     );
 }
@@ -170,6 +173,9 @@ describe('RecoveryPage', () => {
         expect(
             await screen.findByText(/No projects are registered yet/),
         ).toBeInTheDocument();
+        // The empty state points at the in-app registry form, not the CLI.
+        expect(screen.getByText(/Register a project in the Projects screen/)).toBeInTheDocument();
+        expect(screen.queryByText(/AgentUndo CLI/)).not.toBeInTheDocument();
         expect(screen.queryByRole('button', { name: 'Preview' })).not.toBeInTheDocument();
     });
 
@@ -363,5 +369,40 @@ describe('RecoveryPage', () => {
         expect(screen.queryByText(/lock is stale/i)).not.toBeInTheDocument();
         expect(screen.queryByText(/owning process is gone|holding the project lock is gone/i))
             .not.toBeInTheDocument();
+    });
+
+    it('prefills the project and session scope handed over by another screen', async () => {
+        const second: ProjectSummary = {
+            id: 2,
+            name: 'second',
+            root: '/work/second',
+            createdAt: '2026-02-01T00:00:00.000Z',
+            updatedAt: '2026-02-01T00:00:00.000Z',
+        };
+        ipcMock.listProjects.mockResolvedValue([PROJECT, second]);
+        ipcMock.recoverySessions.mockResolvedValue([
+            { id: 7, agent: 'codex', changeSetCount: 2, latestChangeAt: '2026-01-02T00:00:00.000Z' },
+        ]);
+
+        renderPage('/recovery?project=2&scope=session&value=7');
+
+        await screen.findByText('second');
+        expect(screen.getByLabelText('Project')).toHaveValue('2');
+        expect(screen.getByLabelText('Scope')).toHaveValue('session');
+        await waitFor(() => expect(screen.getByLabelText('Session')).toHaveValue('7'));
+
+        // The hand-over is navigation state only: nothing is planned or written.
+        expect(ipcMock.recoveryStatus).toHaveBeenCalledWith(2);
+        expect(ipcMock.recoveryPlan).not.toHaveBeenCalled();
+        expect(ipcMock.recoveryApply).not.toHaveBeenCalled();
+    });
+
+    it('ignores malformed hand-over parameters instead of failing', async () => {
+        renderPage('/recovery?project=abc&scope=unknown&value=7');
+
+        await screen.findByLabelText('Project');
+        expect(screen.getByLabelText('Project')).toHaveValue(String(PROJECT.id));
+        expect(screen.getByLabelText('Scope')).toHaveValue('project');
+        expect(ipcMock.recoveryPlan).not.toHaveBeenCalled();
     });
 });

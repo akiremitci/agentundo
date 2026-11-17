@@ -28,6 +28,7 @@ import {
     lockLivenessHint,
     parseDiffPreview,
     RECOVERY_SCOPE_KINDS,
+    recoveryPrefillFromSearch,
     toConflictResolutions,
     truncateFingerprint,
     type ApplyGate,
@@ -433,5 +434,42 @@ describe('formatting helpers', () => {
         expect(errorExcerpt('')).toBe('—');
         expect(errorExcerpt('short')).toBe('short');
         expect(errorExcerpt('x'.repeat(90))).toHaveLength(81);
+    });
+});
+
+describe('recoveryPrefillFromSearch', () => {
+    it('reads a project and scope handed over by another screen', () => {
+        const prefill = recoveryPrefillFromSearch(
+            new URLSearchParams('project=4&scope=session&value=12'),
+        );
+
+        expect(prefill.projectId).toBe(4);
+        expect(prefill.scope).toEqual({ kind: 'session', value: '12' });
+    });
+
+    it('defaults to project scope without parameters', () => {
+        const prefill = recoveryPrefillFromSearch(new URLSearchParams());
+
+        expect(prefill.projectId).toBeNull();
+        expect(prefill.scope).toEqual({ kind: 'project', value: '' });
+    });
+
+    it('ignores malformed identifiers, unknown kinds and stray values', () => {
+        expect(
+            recoveryPrefillFromSearch(new URLSearchParams('project=abc')).projectId,
+        ).toBeNull();
+        expect(
+            recoveryPrefillFromSearch(new URLSearchParams('project=0')).projectId,
+        ).toBeNull();
+        expect(
+            recoveryPrefillFromSearch(new URLSearchParams('scope=unknown&value=7')).scope,
+        ).toEqual({ kind: 'project', value: '' });
+        // Project scope never carries a value, even when the URL does.
+        expect(
+            recoveryPrefillFromSearch(new URLSearchParams('scope=project&value=7')).scope,
+        ).toEqual({ kind: 'project', value: '' });
+        expect(
+            recoveryPrefillFromSearch(new URLSearchParams('scope=file')).scope,
+        ).toEqual({ kind: 'file', value: '' });
     });
 });

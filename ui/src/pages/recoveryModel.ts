@@ -62,6 +62,49 @@ export const RECOVERY_SCOPE_KINDS: readonly RecoveryScopeKind[] = [
     'operation',
 ];
 
+/** Initial project and scope read from the route, used to prefill the screen. */
+export interface RecoveryPrefill {
+    /** Project to select, when the route named a valid identifier. */
+    readonly projectId: number | null;
+    /** Scope to prefill; project scope when the route named none. */
+    readonly scope: RecoveryScopeSelection;
+}
+
+/** Returns whether a value is one of the scope kinds the screen offers. */
+function isRecoveryScopeKind(value: string): value is RecoveryScopeKind {
+    return (RECOVERY_SCOPE_KINDS as readonly string[]).includes(value);
+}
+
+/**
+ * Reads the prefill carried by the Recovery route.
+ *
+ * Another screen can hand over a context — for example the activity history
+ * passes `project`, `scope` and `value` — but this is navigation state only: the
+ * screen still starts with no plan and the user has to preview one explicitly.
+ * Unknown or malformed parameters are ignored instead of failing, so a stale
+ * hand-off can never block the screen; project scope is the neutral fallback.
+ */
+export function recoveryPrefillFromSearch(params: URLSearchParams): RecoveryPrefill {
+    const projectId = positiveIdentifier(params.get('project'));
+
+    const scopeKind = params.get('scope');
+    if (scopeKind === null || !isRecoveryScopeKind(scopeKind)) {
+        return { projectId, scope: { kind: 'project', value: '' } };
+    }
+
+    const value = scopeKind === 'project' ? '' : (params.get('value') ?? '').trim();
+    return { projectId, scope: { kind: scopeKind, value } };
+}
+
+/** Parses a positive integer, returning `null` for anything else. */
+function positiveIdentifier(value: string | null): number | null {
+    if (value === null || !/^\d+$/.test(value.trim())) {
+        return null;
+    }
+    const parsed = Number(value);
+    return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
+}
+
 /** Returns whether a scope has the value the backend needs. */
 export function isScopeReady(scope: RecoveryScopeSelection): boolean {
     if (scope.kind === 'project') {

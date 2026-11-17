@@ -17,6 +17,9 @@ export const IPC_COMMANDS = {
     listProjects: 'list_projects',
     registerProject: 'register_project',
     removeProject: 'remove_project',
+    activityPage: 'activity_page',
+    activityDetail: 'activity_detail',
+    activityAgents: 'activity_agents',
     recoveryStatus: 'recovery_status',
     recoveryHistory: 'recovery_history',
     listSessions: 'list_sessions',
@@ -64,6 +67,97 @@ export interface ProjectRemovalSummary {
      * recorded history are never touched.
      */
     removed: boolean;
+}
+
+/** Request payload of the `activity_page` command. */
+export interface ActivityRequestDto {
+    /** Restricts the history to one project; `null` browses every project. */
+    projectId: number | null;
+    /** Restricts the history to one agent; `null` keeps every agent. */
+    agent: string | null;
+    /**
+     * Case-sensitive substring of a project-relative file path; `null` keeps
+     * every change set. The backend normalizes the value.
+     */
+    filePath: string | null;
+    /** Number of entries to skip. */
+    offset: number;
+    /** Requested page size; the backend bounds it. */
+    limit: number;
+}
+
+/** One recorded change set as listed by the activity history. */
+export interface ActivityEntryDto {
+    /** Identifier of the recorded change set; the key of the detail lookup. */
+    changeSetId: number;
+    /** Project the change set belongs to. */
+    projectId: number;
+    /** Session that recorded the change set. */
+    sessionId: number;
+    /**
+     * Agent operation the change set describes.
+     *
+     * This is the agent's operation record, not a recovery journal operation.
+     */
+    operationId: number;
+    /** Agent recorded on the session, when the session has one. */
+    agentName: string | null;
+    /** Creation time of the change set as an RFC 3339 UTC string. */
+    createdAt: string;
+    /** Number of files the change set touched. */
+    fileCount: number;
+    /** Number of files the change set created. */
+    createdCount: number;
+    /** Number of files the change set modified. */
+    modifiedCount: number;
+    /** Number of files the change set deleted. */
+    deletedCount: number;
+}
+
+/** One page of the activity history plus the total number of matches. */
+export interface ActivityPageDto {
+    /** Entries of this page, newest first. */
+    entries: ActivityEntryDto[];
+    /** Number of entries matching the filters, across every page. */
+    total: number;
+}
+
+/** Kind of a single file change. */
+export type ActivityFileKind = 'created' | 'modified' | 'deleted';
+
+/** One changed file of a change set, as shown in the detail panel. */
+export interface ActivityFileDto {
+    /** Project-relative portable path, for example `src/lib.rs`. */
+    path: string;
+    /** Change kind. */
+    kind: ActivityFileKind;
+    /**
+     * Permission bits recorded before the change; `null` for an absent file or
+     * for legacy data whose bits were never stored.
+     */
+    beforeMode: number | null;
+    /** Permission bits recorded after the change; `null` mirrors `beforeMode`. */
+    afterMode: number | null;
+    /** Size in bytes before the change; `null` when the file did not exist. */
+    beforeSize: number | null;
+    /** Size in bytes after the change; `null` when the file did not exist. */
+    afterSize: number | null;
+}
+
+/** Full detail of one activity entry: its context and every changed file. */
+export interface ActivityChangeSetDto {
+    /** Identifier of the change set. */
+    changeSetId: number;
+    /** Project the change set belongs to. */
+    projectId: number;
+    /** Session that recorded the change set. */
+    sessionId: number;
+    /** Agent operation the change set describes. */
+    operationId: number;
+    /** Creation time of the change set as an RFC 3339 UTC string. */
+    createdAt: string;
+    /** Every changed file, in the order the change set recorded them. */
+    files: ActivityFileDto[];
 }
 
 /** Direction of a recovery request. */
