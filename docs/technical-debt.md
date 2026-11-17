@@ -45,6 +45,18 @@ commit `d7b3447`. The items below are what remains open after that close-out.
 | D-3 | NIT | OPEN | Windows-conditioned host test comment | recovery-engineer |
 | D-4 | NIT | ACCEPTED | `pid=999999` stale-lock fixture fragility | recovery-engineer |
 | D-5 | NIT | OPEN | UI badge on conflicting rows | desktop-engineer |
+| P31-1 | MINOR | OPEN | Dead `requestError` state in projects page | desktop-engineer |
+| P31-2 | MINOR | OPEN | Removal-guarantee wording pinned only in the English test | desktop-engineer |
+| P31-3 | NIT | OPEN | Remove-dialog accessibility behaviour untested | desktop-engineer |
+| P31-4 | NIT | ACCEPTED | Client-side "project restored" id heuristic | desktop-engineer |
+| P31-5 | NIT | OPEN | `load_project` wording says "registered project" | desktop-engineer |
+| P31-6 | NIT | OPEN | Loading flash on projects refresh | desktop-engineer |
+| P31-7 | NIT | OPEN | Hand-rolled `TestRoot` fixture in `commands.rs` | desktop-engineer |
+| P31-8 | NIT | OPEN | README Platforms line lacks the Windows caveat | orchestrator/docs |
+
+The `P31-*` rows come from the P3-1 review (see the last section). Two further
+MINOR items from the same review are scheduled work rather than debt: they are
+recorded as `PLANNED (P3-2)` in that section and are deliberately not listed here.
 
 ## Windows — open items
 
@@ -214,3 +226,37 @@ Open NITs left by the Phase 2 final review. None of them affects data safety.
 | D-3 | OPEN | A host test comment is Windows-conditioned, so the comment is misleading on macOS/Linux runs. |
 | D-4 | ACCEPTED | The `pid=999999` stale-lock fixture is fragile: it assumes that pid is never alive, which is not guaranteed on every host. |
 | D-5 | OPEN | The UI badge is shown on conflicting rows whose resolution may become `keep_current`, so the badge can overstate a conflict that is later resolved away. |
+
+## P3-1 review findings (recorded 2026-11-17)
+
+The independent review of the P3-0/P3-1 slices (range `d7b3447..6c7f9bf`) returned
+no BLOCKER or MAJOR finding. The remaining MINOR/NIT findings are recorded here
+against the debt-register rules above, so that integration of the slices does not
+require a further review round and no finding is lost or silently treated as
+fixed. Severity and ids follow the review; owners are recorded in the register
+summary above.
+
+None of these items affects data safety or recovery correctness. They are test
+coverage, wording, dead code, and polish.
+
+| Id | Review ref | Severity | Status | Item |
+| --- | --- | --- | --- | --- |
+| P31-1 | MINOR-2 | MINOR | OPEN | `ui/src/pages/ProjectsPage.tsx`: `requestError` is dead state — it is only ever assigned `null`, so `bannerError` always resolves to `loadError` and the setters and one branch are unreachable. Exit: wire a refresh-specific error into it, or delete the state. |
+| P31-2 | MINOR-4 | MINOR | OPEN | The removal-guarantee wording is pinned only by an English UI test (`ProjectsPage.test.tsx`); the i18n test compares key sets, not values, so a Turkish regression would pass every gate. Exit: assert the guarantee in the Turkish locale too, or assert both locale values. |
+| P31-3 | NIT-1 | NIT | OPEN | The remove dialog's accessibility behaviour (Escape, focus trap, focus restore, no backdrop dismiss) is implemented but untested. Exit: tests covering those four behaviours. |
+| P31-4 | NIT-2 | NIT | ACCEPTED | The "project restored" notice relies on a client-side id heuristic, valid only while ids are `AUTOINCREMENT`-only; after an app restart a restoration shows "Project registered." instead. Accepted and documented in code; revisit with any identity-model change. |
+| P31-5 | NIT-3 | NIT | OPEN | `src-tauri/src/recovery.rs` `load_project` doc and error wording say "registered project" although it deliberately resolves removed projects too (required by the history-preservation rule). Wording only. Exit: wording aligned with the behaviour. |
+| P31-6 | NIT-4 | NIT | OPEN | Refreshing the projects list flashes the loading state over existing rows; a `loading && projects.length === 0` guard would avoid the flicker. |
+| P31-7 | NIT-5 | NIT | OPEN | `src-tauri/src/commands.rs` `TestRoot` hand-rolls a temp-dir fixture because `tempfile` is not a `src-tauri` dev-dependency (adding it is an orchestrator-owned `Cargo.toml` change). Revisit when the root manifest is next touched. |
+| P31-8 | NIT-7 | NIT | OPEN | `README.md` "Platforms" lists Windows without this register's caveat; add a one-line pointer to `docs/technical-debt.md` (see `WIN-2`: compile-verified, runtime-unverified). |
+
+### Scheduled fixes from the same review (not debt)
+
+Two MINOR findings are being fixed as small UI changes during the P3-2 integration.
+They are tracked here so they are not duplicated as open debt and not forgotten;
+they are removed from this table once the fix is merged and reviewed.
+
+| Id | Review ref | Severity | Status | Item |
+| --- | --- | --- | --- | --- |
+| P31-S1 | MINOR-1 | MINOR | PLANNED (P3-2) | Escape pressed during a pending removal can swallow a removal failure. |
+| P31-S2 | MINOR-3 | MINOR | PLANNED (P3-2) | The empty-state copy still gives stale "register with the AgentUndo CLI" guidance. |
