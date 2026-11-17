@@ -7,12 +7,16 @@
  * Description: Component tests for the project registry screen against a mocked IPC layer
  */
 
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { I18nProvider } from '../i18n';
-import type { ProjectSummary } from '../ipc/types';
+import type {
+    ProjectSummary,
+    RecoveryOperationDto,
+    RecoveryStatusDto,
+} from '../ipc/types';
 import { ProjectsPage } from './ProjectsPage';
 
 const { ipcMock } = vi.hoisted(() => ({
@@ -20,6 +24,8 @@ const { ipcMock } = vi.hoisted(() => ({
         listProjects: vi.fn(),
         registerProject: vi.fn(),
         removeProject: vi.fn(),
+        recoveryStatus: vi.fn(),
+        recoveryHistory: vi.fn(),
     },
 }));
 
@@ -35,6 +41,98 @@ const PROJECT: ProjectSummary = {
     createdAt: '2026-01-01T00:00:00.000Z',
     updatedAt: '2026-01-01T00:00:00.000Z',
 };
+
+const SECOND_PROJECT: ProjectSummary = {
+    id: 2,
+    name: 'second',
+    root: '/work/second',
+    createdAt: '2026-02-01T00:00:00.000Z',
+    updatedAt: '2026-02-01T00:00:00.000Z',
+};
+
+/** Recovery readiness with every counter at zero unless a test says otherwise. */
+function status(projectId: number, overrides: Partial<RecoveryStatusDto> = {}): RecoveryStatusDto {
+    return {
+        projectId,
+        planned: 0,
+        applying: 0,
+        applied: 0,
+        failed: 0,
+        rolledBack: 0,
+        total: 0,
+        latest: null,
+        lockHeld: false,
+        lockHolderPid: null,
+        lockHolderAgeMs: null,
+        lockHolderOwnsProcess: null,
+        lockHolderLiveness: null,
+        lockStale: false,
+        latestChangeSetId: null,
+        ...overrides,
+    };
+}
+
+/** One journaled recovery operation. */
+function operation(
+    id: number,
+    overrides: Partial<RecoveryOperationDto> = {},
+): RecoveryOperationDto {
+    return {
+        id,
+        projectId: PROJECT.id,
+        kind: 'undo',
+        status: 'applied',
+        scopeJson: '{"kind":"project"}',
+        fingerprint: 'sha256:0123456789abcdef',
+        targetChangeSetId: null,
+        redoOf: null,
+        createdAt: '2026-01-02T00:00:00.000Z',
+        startedAt: '2026-01-02T00:00:01.000Z',
+        finishedAt: '2026-01-02T00:00:02.000Z',
+        errorMessage: null,
+        fileCount: 1,
+        fileActions: [],
+        ...overrides,
+    };
+}
+
+/** A promise whose settling a test controls, to reproduce out-of-order reads. */
+function deferred<T>() {
+    let resolve!: (value: T) => void;
+    let reject!: (reason?: unknown) => void;
+    const promise = new Promise<T>((settle, fail) => {
+        resolve = settle;
+        reject = fail;
+    });
+    return { promise, resolve, reject };
+}
+
+/** Returns the row button of a project, selected or not. */
+function projectRow(name: string): HTMLElement {
+    const row = screen
+        .getAllByRole('button')
+        .find(
+            (candidate) =>
+                candidate.hasAttribute('aria-pressed') &&
+                candidate.textContent?.includes(name) === true,
+        );
+    if (!row) {
+        throw new Error(`no project row named ${name}`);
+    }
+    return row;
+}
+
+/** Reads the value shown next to a status label in the detail panel. */
+function metric(label: string): string {
+    const term = screen.getByText(label, { selector: 'dt' });
+    return term.nextElementSibling?.textContent ?? '';
+}
+
+/** Selects a project row and waits for its readiness panel. */
+async function selectProject(user: ReturnType<typeof userEvent.setup>, name: string) {
+    await user.click(projectRow(name));
+    await screen.findByText('Recovery readiness');
+}
 
 function renderPage() {
     return render(
@@ -58,6 +156,8 @@ beforeEach(() => {
     ipcMock.listProjects.mockResolvedValue([PROJECT]);
     ipcMock.registerProject.mockResolvedValue(PROJECT);
     ipcMock.removeProject.mockResolvedValue({ id: PROJECT.id, removed: true });
+    ipcMock.recoveryStatus.mockResolvedValue(status(PROJECT.id));
+    ipcMock.recoveryHistory.mockResolvedValue([]);
 });
 
 describe('ProjectsPage', () => {
@@ -280,5 +380,233 @@ describe('ProjectsPage', () => {
 
         expect(await screen.findByText(/cannot list projects: database is locked/)).toBeInTheDocument();
         expect(screen.queryByText('No projects are registered yet.')).not.toBeInTheDocument();
+    });
+
+    it('asks the user to select a project and reads no recovery data beforehand', async () => {
+        renderPage();
+        await screen.findByText('demo');
+
+        expect(screen.getByText('Project details')).toBeInTheDocument();
+        expect(screen.getByText(/Select a project in the list/)).toBeInTheDocument();
+        // Selecting is the only trigger for a readiness read.
+        expect(ipcMock.recoveryStatus).not.toHaveBeenCalled();
+        expect(ipcMock.recoveryHistory).not.toHaveBeenCalled();
+    });
+
+    it('selects a project and renders the recovery readiness of that id', async () => {
+        const user = userEvent.setup();
+        ipcMock.recoveryStatus.mockResolvedValue(
+            status(PROJECT.id, { total: 4, applied: 2, failed: 1, rolledBack: 1 }),
+        );
+
+        renderPage();
+        await screen.findByText('demo');
+        await selectProject(user, 'demo');
+
+        expect(projectRow('demo')).toHaveAttribute('aria-pressed', 'true');
+        expect(projectRow('demo').textContent).toMatch(/Selected/);
+        expect(ipcMock.recoveryStatus).toHaveBeenCalledWith(PROJECT.id);
+        expect(ipcMock.recoveryHistory).toHaveBeenCalledWith(PROJECT.id, 5);
+        expect(metric('Total')).toBe('4');
+        expect(metric('Applied')).toBe('2');
+        expect(metric('Failed')).toBe('1');
+        expect(metric('Rolled back')).toBe('1');
+        expect(metric('Applying')).toBe('0');
+        expect(metric('Planned')).toBe('0');
+    });
+
+    it('fetches for the new project and never renders a response for the old one', async () => {
+        const user = userEvent.setup();
+        const first = deferred<RecoveryStatusDto>();
+        const second = deferred<RecoveryStatusDto>();
+        ipcMock.listProjects.mockResolvedValue([PROJECT, SECOND_PROJECT]);
+        ipcMock.recoveryStatus.mockImplementation((projectId: number) =>
+            projectId === PROJECT.id ? first.promise : second.promise,
+        );
+
+        renderPage();
+        await screen.findByText('second');
+
+        await user.click(projectRow('demo'));
+        // The second selection starts while the first read is still in flight.
+        await user.click(projectRow('second'));
+        await waitFor(() => {
+            expect(ipcMock.recoveryStatus).toHaveBeenCalledWith(SECOND_PROJECT.id);
+        });
+
+        second.resolve(status(SECOND_PROJECT.id, { total: 33, applied: 33 }));
+        await waitFor(() => expect(metric('Total')).toBe('33'));
+
+        // The late response of the first project must be discarded, not rendered.
+        await act(async () => {
+            first.resolve(status(PROJECT.id, { total: 77, applied: 77 }));
+            await first.promise;
+        });
+
+        expect(screen.queryByText('77')).not.toBeInTheDocument();
+        expect(metric('Total')).toBe('33');
+        expect(projectRow('second')).toHaveAttribute('aria-pressed', 'true');
+        expect(projectRow('demo')).toHaveAttribute('aria-pressed', 'false');
+    });
+
+    it('renders the recent recovery history of the selected project', async () => {
+        const user = userEvent.setup();
+        ipcMock.recoveryStatus.mockResolvedValue(status(PROJECT.id, { total: 1, applied: 1 }));
+        ipcMock.recoveryHistory.mockResolvedValue([
+            operation(9, { createdAt: '2026-01-02T00:00:00.000Z' }),
+            operation(8, { kind: 'redo', status: 'failed', createdAt: '2026-01-01T00:00:00.000Z' }),
+        ]);
+
+        renderPage();
+        await screen.findByText('demo');
+        await selectProject(user, 'demo');
+
+        const history = await screen.findByRole('list', {
+            name: 'Recent recovery operations',
+        });
+        const rows = within(history).getAllByRole('listitem');
+        expect(rows).toHaveLength(2);
+        expect(rows[0]?.textContent).toMatch(/#9/);
+        expect(rows[0]?.textContent).toMatch(/Undo/);
+        expect(rows[0]?.textContent).toMatch(/Applied/);
+        expect(rows[1]?.textContent).toMatch(/Redo/);
+        expect(rows[1]?.textContent).toMatch(/Failed/);
+    });
+
+    it('shows the empty readiness hint when the project has no operations', async () => {
+        const user = userEvent.setup();
+        renderPage();
+        await screen.findByText('demo');
+        await selectProject(user, 'demo');
+
+        expect(
+            screen.getByText('No recovery operations have been recorded for this project yet.'),
+        ).toBeInTheDocument();
+        expect(
+            screen.queryByRole('list', { name: 'Recent recovery operations' }),
+        ).not.toBeInTheDocument();
+    });
+
+    it('warns when another recovery run holds the project lock', async () => {
+        const user = userEvent.setup();
+        ipcMock.recoveryStatus.mockResolvedValue(
+            status(PROJECT.id, {
+                total: 1,
+                applying: 1,
+                lockHeld: true,
+                lockHolderPid: 4242,
+                lockHolderAgeMs: 1500,
+                lockHolderLiveness: 'alive',
+            }),
+        );
+
+        renderPage();
+        await screen.findByText('demo');
+        await selectProject(user, 'demo');
+
+        expect(screen.getByText('Project locked')).toBeInTheDocument();
+        expect(screen.getByText(/Another recovery run holds this project lock/)).toBeInTheDocument();
+        expect(screen.getByText(/pid 4242/)).toBeInTheDocument();
+    });
+
+    it('shows a readable status failure with a retry that reads the same project', async () => {
+        const user = userEvent.setup();
+        ipcMock.recoveryStatus.mockRejectedValueOnce(
+            new Error('cannot read recovery status: database is locked'),
+        );
+
+        renderPage();
+        await screen.findByText('demo');
+        await user.click(projectRow('demo'));
+
+        expect(await screen.findByText(/database is locked/)).toBeInTheDocument();
+
+        ipcMock.recoveryStatus.mockResolvedValue(status(PROJECT.id, { total: 5, applied: 5 }));
+        await user.click(screen.getByRole('button', { name: 'Retry' }));
+
+        await waitFor(() => expect(metric('Total')).toBe('5'));
+        expect(ipcMock.recoveryStatus).toHaveBeenLastCalledWith(PROJECT.id);
+    });
+
+    it('selects a project with Enter and keeps it on Space', async () => {
+        const user = userEvent.setup();
+        renderPage();
+        await screen.findByText('demo');
+
+        const row = projectRow('demo');
+        row.focus();
+        await user.keyboard('{Enter}');
+
+        expect(row).toHaveAttribute('aria-pressed', 'true');
+        await waitFor(() => {
+            expect(ipcMock.recoveryStatus).toHaveBeenCalledWith(PROJECT.id);
+        });
+
+        // Activating the selected row again keeps it selected instead of
+        // closing the panel the user is reading.
+        await user.keyboard(' ');
+        expect(row).toHaveAttribute('aria-pressed', 'true');
+        expect(screen.getByText('Recovery readiness')).toBeInTheDocument();
+    });
+
+    it('clears the panel when the selected project is removed', async () => {
+        const user = userEvent.setup();
+        ipcMock.recoveryStatus.mockResolvedValue(status(PROJECT.id, { total: 2, applied: 2 }));
+
+        renderPage();
+        await screen.findByText('demo');
+        await selectProject(user, 'demo');
+
+        ipcMock.listProjects.mockResolvedValue([]);
+        await user.click(screen.getByRole('button', { name: 'Remove from registry: demo' }));
+        await user.click(
+            within(screen.getByRole('dialog')).getByRole('button', {
+                name: 'Remove from registry',
+            }),
+        );
+
+        expect(await screen.findByText('No projects are registered yet.')).toBeInTheDocument();
+        expect(screen.queryByText('Recovery readiness')).not.toBeInTheDocument();
+        expect(screen.queryByText('Project details')).not.toBeInTheDocument();
+    });
+
+    it('does not select a project again when a removed folder is re-registered', async () => {
+        const user = userEvent.setup();
+        renderPage();
+        await screen.findByText('demo');
+        await selectProject(user, 'demo');
+
+        ipcMock.listProjects.mockResolvedValue([]);
+        await user.click(screen.getByRole('button', { name: 'Remove from registry: demo' }));
+        await user.click(
+            within(screen.getByRole('dialog')).getByRole('button', {
+                name: 'Remove from registry',
+            }),
+        );
+        await screen.findByText('No projects are registered yet.');
+        const callsAfterRemoval = ipcMock.recoveryStatus.mock.calls.length;
+
+        // The backend reactivates the same id, but the user must choose to
+        // inspect it again.
+        ipcMock.listProjects.mockResolvedValue([PROJECT]);
+        await typeRoot('/work/demo');
+        await user.click(screen.getByRole('button', { name: 'Register project' }));
+
+        expect(await screen.findByText('demo')).toBeInTheDocument();
+        expect(screen.getByText(/Select a project in the list/)).toBeInTheDocument();
+        expect(ipcMock.recoveryStatus.mock.calls.length).toBe(callsAfterRemoval);
+    });
+
+    it('clears the selection when a refresh no longer lists the selected project', async () => {
+        const user = userEvent.setup();
+        renderPage();
+        await screen.findByText('demo');
+        await selectProject(user, 'demo');
+
+        ipcMock.listProjects.mockResolvedValue([]);
+        await user.click(screen.getByRole('button', { name: 'Refresh' }));
+
+        expect(await screen.findByText('No projects are registered yet.')).toBeInTheDocument();
+        expect(screen.queryByText('Recovery readiness')).not.toBeInTheDocument();
     });
 });

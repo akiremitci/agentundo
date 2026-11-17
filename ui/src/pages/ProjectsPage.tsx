@@ -4,24 +4,75 @@
  *
  * File: ProjectsPage.tsx
  * Author: Ahmet Kiremitci
- * Description: Project registry screen: list, register and safe removal
+ * Description: Project registry screen: list, select, inspect, register and safe removal
  */
 
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 
-import { useI18n } from '../i18n';
+import { useI18n, type TranslationKey } from '../i18n';
 import { ipc, isTauriRuntime } from '../ipc/client';
-import type { ProjectSummary } from '../ipc/types';
-import { formatRegisteredAt, projectRootProblem } from './projectsModel';
+import type {
+    ProjectSummary,
+    RecoveryOperationDto,
+    RecoveryOperationKind,
+    RecoveryOperationStatus,
+    RecoveryStatusDto,
+} from '../ipc/types';
+import {
+    formatRegisteredAt,
+    isSelectedProjectAvailable,
+    PROJECT_HISTORY_LIMIT,
+    projectRootProblem,
+} from './projectsModel';
+import { formatLockAge, formatTimestamp, lockLivenessHint } from './recoveryModel';
 
 /** Field-level validation key of the project folder input. */
 type RootErrorKey = 'projects.rootRequired' | 'projects.rootNotAbsolute';
+
+/** Translation key of every journaled operation kind. */
+const OPERATION_KIND_LABEL: Readonly<Record<RecoveryOperationKind, TranslationKey>> = {
+    undo: 'recovery.kindUndo',
+    redo: 'recovery.kindRedo',
+};
+
+/** Translation key of every journaled operation status. */
+const OPERATION_STATUS_LABEL: Readonly<Record<RecoveryOperationStatus, TranslationKey>> = {
+    planned: 'recovery.statusPlanned',
+    applying: 'recovery.statusApplying',
+    applied: 'recovery.statusApplied',
+    failed: 'recovery.statusFailed',
+    rolled_back: 'recovery.statusRolledBack',
+};
+
+/**
+ * Detail panel state of one selected project.
+ *
+ * The identifier is stored next to the payload so a response can never be
+ * rendered under a different selection, even for a single frame.
+ */
+interface ProjectDetailState {
+    /** Project the payload belongs to. */
+    readonly projectId: number;
+    /** Recovery readiness, or `null` while loading or after a failure. */
+    readonly status: RecoveryStatusDto | null;
+    /** Newest recovery operations, newest first. */
+    readonly history: readonly RecoveryOperationDto[];
+    /** Whether the read is still in flight. */
+    readonly loading: boolean;
+    /** Readable backend failure, or `null`. */
+    readonly error: string | null;
+}
 
 function messageOf(cause: unknown): string {
     if (cause instanceof Error) {
         return cause.message;
     }
     return String(cause);
+}
+
+/** Converts a status value into a CSS modifier. */
+function statusClass(value: string): string {
+    return value.replaceAll('_', '-');
 }
 
 /** Projects registry screen. */
@@ -53,6 +104,21 @@ export function ProjectsPage() {
      */
     const [removedIds, setRemovedIds] = useState<readonly number[]>([]);
 
+    /**
+     * Currently inspected project. The user selects it explicitly; nothing in
+     * the registry flow selects a project on the user's behalf.
+     */
+    const [selectedId, setSelectedId] = useState<number | null>(null);
+    const [detail, setDetail] = useState<ProjectDetailState | null>(null);
+
+    /**
+     * Monotonic token of the newest detail read.
+     *
+     * Selecting another project while a read is in flight must discard the
+     * older response, otherwise a slow project A could overwrite project B.
+     */
+    const detailRequestRef = useRef(0);
+
     const dialogRef = useRef<HTMLDivElement>(null);
     const cancelButtonRef = useRef<HTMLButtonElement>(null);
 
@@ -60,7 +126,13 @@ export function ProjectsPage() {
         setLoading(true);
         setLoadError(null);
         try {
-            setProjects(await ipc.listProjects());
+            const list = await ipc.listProjects();
+            setProjects(list);
+            // A selection survives a refresh only while its project is still
+            // listed; a removed entry must not leave a dangling detail panel.
+            setSelectedId((current) =>
+                isSelectedProjectAvailable(list, current) ? current : null,
+            );
         } catch (cause) {
             setLoadError(messageOf(cause));
         } finally {
@@ -68,9 +140,47 @@ export function ProjectsPage() {
         }
     }, []);
 
+    const loadDetail = useCallback(async (projectId: number) => {
+        const request = detailRequestRef.current + 1;
+        detailRequestRef.current = request;
+        setDetail({ projectId, status: null, history: [], loading: true, error: null });
+        try {
+            const [status, history] = await Promise.all([
+                ipc.recoveryStatus(projectId),
+                ipc.recoveryHistory(projectId, PROJECT_HISTORY_LIMIT),
+            ]);
+            if (detailRequestRef.current !== request) {
+                return;
+            }
+            setDetail({ projectId, status, history, loading: false, error: null });
+        } catch (cause) {
+            if (detailRequestRef.current !== request) {
+                return;
+            }
+            setDetail({
+                projectId,
+                status: null,
+                history: [],
+                loading: false,
+                error: messageOf(cause),
+            });
+        }
+    }, []);
+
     useEffect(() => {
         void loadProjects();
     }, [loadProjects]);
+
+    useEffect(() => {
+        if (selectedId === null) {
+            // Invalidate any in-flight read so it cannot resurrect a panel the
+            // user just closed by removing or deselecting the project.
+            detailRequestRef.current += 1;
+            setDetail(null);
+            return;
+        }
+        void loadDetail(selectedId);
+    }, [selectedId, loadDetail]);
 
     // The confirmation dialog is modal: it takes focus when it opens and moves
     // it back to the trigger when it closes, so the keyboard cannot end up
@@ -172,6 +282,9 @@ export function ProjectsPage() {
                 // changed, and saying so is more honest than a silent refresh.
                 setNotice(t('projects.noticeAlreadyRemoved'));
             }
+            // Closing the panel here keeps the removal immediate; the registry
+            // refresh below reconciles any other stale selection as well.
+            setSelectedId((current) => (current === result.id ? null : current));
             setRemoving(null);
             await loadProjects();
         } catch (cause) {
@@ -182,6 +295,19 @@ export function ProjectsPage() {
     };
 
     const bannerError = requestError ?? loadError;
+
+    const selectedProject =
+        selectedId === null ? null : (projects.find((project) => project.id === selectedId) ?? null);
+    // The payload is only usable for the selection it was read for; a mismatch
+    // means the read for the new selection has not started rendering yet.
+    const detailView =
+        selectedProject !== null && detail !== null && detail.projectId === selectedProject.id
+            ? detail
+            : null;
+    const detailStatus = detailView?.status ?? null;
+    const detailHistory = detailView?.history ?? [];
+    const detailLoading = selectedProject !== null && (detailView === null || detailView.loading);
+    const detailLockHint = detailStatus === null ? null : lockLivenessHint(detailStatus);
 
     return (
         <section className="section projects" aria-labelledby="projects-title">
@@ -319,22 +445,49 @@ export function ProjectsPage() {
                     </div>
                 ) : (
                     <ul className="projects-list">
-                        {projects.map((project) => (
-                            <li key={project.id} className="projects-list__item">
-                                <div className="projects-list__identity">
-                                    <span className="projects-list__name">{project.name}</span>
-                                    <span
-                                        className="projects-list__root recovery-mono"
-                                        title={project.root}
+                        {projects.map((project) => {
+                            const selected = project.id === selectedId;
+                            return (
+                                <li
+                                    key={project.id}
+                                    className={`projects-list__item${
+                                        selected ? ' projects-list__item--selected' : ''
+                                    }`}
+                                >
+                                    {/*
+                                     * A real button keeps Enter and Space selection
+                                     * free, and `aria-pressed` reports the state the
+                                     * screen already shows through the row styling.
+                                     */}
+                                    <button
+                                        type="button"
+                                        className="projects-list__select"
+                                        aria-pressed={selected}
+                                        onClick={() => setSelectedId(project.id)}
                                     >
-                                        {project.root}
-                                    </span>
-                                </div>
-                                <div className="projects-list__meta">
-                                    <span className="recovery-badge">
-                                        {t('projects.registeredAt')}:{' '}
-                                        {formatRegisteredAt(project.createdAt, locale)}
-                                    </span>
+                                        <span className="projects-list__identity">
+                                            <span className="projects-list__name">
+                                                {project.name}
+                                            </span>
+                                            <span
+                                                className="projects-list__root recovery-mono"
+                                                title={project.root}
+                                            >
+                                                {project.root}
+                                            </span>
+                                        </span>
+                                        <span className="projects-list__meta">
+                                            <span className="recovery-badge">
+                                                {t('projects.registeredAt')}:{' '}
+                                                {formatRegisteredAt(project.createdAt, locale)}
+                                            </span>
+                                            {selected && (
+                                                <span className="recovery-badge recovery-badge--selected">
+                                                    {t('projects.selectedBadge')}
+                                                </span>
+                                            )}
+                                        </span>
+                                    </button>
                                     <button
                                         type="button"
                                         className="recovery-button recovery-button--ghost"
@@ -346,12 +499,245 @@ export function ProjectsPage() {
                                     >
                                         {t('projects.remove')}
                                     </button>
-                                </div>
-                            </li>
-                        ))}
+                                </li>
+                            );
+                        })}
                     </ul>
                 )}
             </section>
+
+            {!loading && projects.length > 0 && (
+                <section className="recovery-panel" aria-labelledby="projects-detail-title">
+                    <div className="recovery-panel__header">
+                        <h2 className="recovery-panel__title" id="projects-detail-title">
+                            {t('projects.detailTitle')}
+                        </h2>
+                        {detailStatus !== null && (
+                            <span
+                                className={`recovery-badge ${
+                                    detailStatus.lockHeld
+                                        ? 'recovery-badge--conflict'
+                                        : 'recovery-badge--idempotent'
+                                }`}
+                            >
+                                {detailStatus.lockHeld
+                                    ? t('recovery.lockHeld')
+                                    : t('recovery.lockFree')}
+                            </span>
+                        )}
+                    </div>
+
+                    {selectedProject === null ? (
+                        <p className="recovery-empty">{t('projects.detailHint')}</p>
+                    ) : (
+                        <>
+                            <div className="projects-detail__section">
+                                <h3 className="recovery-subtitle">
+                                    {t('projects.detailRegistryTitle')}
+                                </h3>
+                                <dl className="recovery-meta">
+                                    <div>
+                                        <dt>{t('projects.detailName')}</dt>
+                                        <dd>{selectedProject.name}</dd>
+                                    </div>
+                                    <div>
+                                        <dt>{t('projects.detailRoot')}</dt>
+                                        <dd
+                                            className="recovery-mono"
+                                            title={selectedProject.root}
+                                        >
+                                            {selectedProject.root}
+                                        </dd>
+                                    </div>
+                                    <div>
+                                        <dt>{t('projects.registeredAt')}</dt>
+                                        <dd>
+                                            <time dateTime={selectedProject.createdAt}>
+                                                {formatRegisteredAt(
+                                                    selectedProject.createdAt,
+                                                    locale,
+                                                )}
+                                            </time>
+                                        </dd>
+                                    </div>
+                                    <div>
+                                        <dt>{t('projects.detailUpdatedAt')}</dt>
+                                        <dd>
+                                            <time dateTime={selectedProject.updatedAt}>
+                                                {formatRegisteredAt(
+                                                    selectedProject.updatedAt,
+                                                    locale,
+                                                )}
+                                            </time>
+                                        </dd>
+                                    </div>
+                                </dl>
+                            </div>
+
+                            {detailLoading ? (
+                                <p className="recovery-empty" role="status">
+                                    {t('projects.detailLoading')}
+                                </p>
+                            ) : detailView !== null && detailView.error !== null ? (
+                                <div className="recovery-alert" role="alert">
+                                    <div>
+                                        <strong>{t('projects.detailErrorTitle')}</strong>
+                                        <p>{detailView.error}</p>
+                                    </div>
+                                    <button
+                                        type="button"
+                                        className="recovery-button recovery-button--ghost"
+                                        onClick={() => void loadDetail(selectedProject.id)}
+                                    >
+                                        {t('projects.detailRetry')}
+                                    </button>
+                                </div>
+                            ) : detailStatus !== null ? (
+                                <>
+                                    {detailStatus.lockHeld && (
+                                        <div className="projects-detail__warning" role="status">
+                                            <p>{t('projects.detailLockWarning')}</p>
+                                            {detailStatus.lockHolderPid !== null ? (
+                                                <p className="recovery-panel__hint">
+                                                    {`${t('recovery.lockHolder')}: pid ${
+                                                        detailStatus.lockHolderPid
+                                                    } · ${t('recovery.lockHeldFor')} ${formatLockAge(
+                                                        detailStatus.lockHolderAgeMs,
+                                                    )}`}
+                                                </p>
+                                            ) : (
+                                                <p className="recovery-panel__hint">
+                                                    {t('recovery.lockHolderUnknown')}
+                                                </p>
+                                            )}
+                                            {detailLockHint !== null && (
+                                                <p className="recovery-panel__hint">
+                                                    {t(detailLockHint)}
+                                                </p>
+                                            )}
+                                        </div>
+                                    )}
+
+                                    <div className="projects-detail__section">
+                                        <h3 className="recovery-subtitle">
+                                            {t('projects.detailRecoveryTitle')}
+                                        </h3>
+                                        <dl className="recovery-status">
+                                            {(
+                                                [
+                                                    ['recovery.statusTotal', detailStatus.total],
+                                                    ['recovery.statusApplied', detailStatus.applied],
+                                                    ['recovery.statusFailed', detailStatus.failed],
+                                                    [
+                                                        'recovery.statusRolledBack',
+                                                        detailStatus.rolledBack,
+                                                    ],
+                                                    [
+                                                        'recovery.statusApplying',
+                                                        detailStatus.applying,
+                                                    ],
+                                                    ['recovery.statusPlanned', detailStatus.planned],
+                                                ] as const
+                                            ).map(([key, value]) => (
+                                                <div key={key} className="recovery-status__item">
+                                                    <dt>{t(key)}</dt>
+                                                    <dd>{value}</dd>
+                                                </div>
+                                            ))}
+                                        </dl>
+
+                                        {detailStatus.latest !== null && (
+                                            <p className="projects-detail__latest">
+                                                <span className="recovery-panel__hint">
+                                                    {t('projects.detailLatest')}
+                                                </span>{' '}
+                                                <span className="recovery-mono">
+                                                    #{detailStatus.latest.id}
+                                                </span>{' '}
+                                                {t(OPERATION_KIND_LABEL[detailStatus.latest.kind])}{' '}
+                                                <span
+                                                    className={`recovery-badge recovery-badge--${statusClass(
+                                                        detailStatus.latest.status,
+                                                    )}`}
+                                                >
+                                                    {t(
+                                                        OPERATION_STATUS_LABEL[
+                                                            detailStatus.latest.status
+                                                        ],
+                                                    )}
+                                                </span>{' '}
+                                                <time dateTime={detailStatus.latest.createdAt}>
+                                                    {formatTimestamp(
+                                                        detailStatus.latest.createdAt,
+                                                        locale,
+                                                    )}
+                                                </time>
+                                            </p>
+                                        )}
+                                    </div>
+
+                                    {detailStatus.total === 0 ? (
+                                        <p className="recovery-empty">
+                                            {t('projects.detailEmpty')}
+                                        </p>
+                                    ) : (
+                                        <div className="projects-detail__section">
+                                            <h3 className="recovery-subtitle">
+                                                {t('projects.detailHistoryTitle')}
+                                            </h3>
+                                            {detailHistory.length === 0 ? (
+                                                <p className="recovery-empty">
+                                                    {t('recovery.historyEmpty')}
+                                                </p>
+                                            ) : (
+                                                <ul
+                                                    className="projects-history"
+                                                    aria-label={t('projects.detailHistoryTitle')}
+                                                >
+                                                    {detailHistory.map((operation) => (
+                                                        <li key={operation.id}>
+                                                            <span className="recovery-mono">
+                                                                #{operation.id}
+                                                            </span>
+                                                            <span>
+                                                                {t(
+                                                                    OPERATION_KIND_LABEL[
+                                                                        operation.kind
+                                                                    ],
+                                                                )}
+                                                            </span>
+                                                            <span
+                                                                className={`recovery-badge recovery-badge--${statusClass(
+                                                                    operation.status,
+                                                                )}`}
+                                                            >
+                                                                {t(
+                                                                    OPERATION_STATUS_LABEL[
+                                                                        operation.status
+                                                                    ],
+                                                                )}
+                                                            </span>
+                                                            <time
+                                                                className="projects-history__time"
+                                                                dateTime={operation.createdAt}
+                                                            >
+                                                                {formatTimestamp(
+                                                                    operation.createdAt,
+                                                                    locale,
+                                                                )}
+                                                            </time>
+                                                        </li>
+                                                    ))}
+                                                </ul>
+                                            )}
+                                        </div>
+                                    )}
+                                </>
+                            ) : null}
+                        </>
+                    )}
+                </section>
+            )}
 
             {removing !== null && (
                 <div className="projects-dialog-backdrop">
