@@ -1315,8 +1315,162 @@ select {
     white-space: nowrap;
 }
 
+/* ---------- Dashboard overview ---------- */
+
+.dashboard {
+    display: flex;
+    flex-direction: column;
+    gap: var(--au-space-5);
+    max-width: 84rem;
+    padding-bottom: var(--au-space-7);
+}
+
+.dashboard__header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: var(--au-space-3);
+}
+
+.dashboard__identity {
+    display: flex;
+    flex-direction: column;
+    gap: var(--au-space-2);
+}
+
+.dashboard__grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(19rem, 1fr));
+    gap: var(--au-space-5);
+    align-items: start;
+}
+
+/* Every widget is an ordinary recovery panel; only its internal lists differ. */
+.dashboard-card {
+    min-width: 0;
+}
+
+.dashboard-project-list {
+    display: flex;
+    flex-direction: column;
+    gap: var(--au-space-1);
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    max-height: 16rem;
+    overflow-y: auto;
+}
+
+.dashboard-project-list__item {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 2px var(--au-space-3);
+    padding: var(--au-space-2) var(--au-space-3);
+    background-color: var(--au-surface-muted);
+    border-radius: var(--au-radius-md);
+}
+
+.dashboard-project-list__name {
+    font-size: var(--au-text-sm);
+    font-weight: 600;
+    overflow-wrap: anywhere;
+}
+
+.dashboard-project-list__root {
+    grid-column: 1;
+    color: var(--au-text-subtle);
+    font-family: var(--au-font-mono);
+    font-size: var(--au-text-xs);
+    overflow-wrap: anywhere;
+}
+
+.dashboard-project-list__time {
+    grid-row: 1;
+    grid-column: 2;
+    color: var(--au-text-subtle);
+    font-size: var(--au-text-xs);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+}
+
+.dashboard-latest {
+    display: flex;
+    flex-direction: column;
+    gap: var(--au-space-1);
+    margin: 0;
+    padding: 0;
+    list-style: none;
+}
+
+.dashboard-latest__item {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--au-space-2);
+    padding: var(--au-space-2) var(--au-space-3);
+    background-color: var(--au-surface-muted);
+    border-radius: var(--au-radius-md);
+    font-size: var(--au-text-sm);
+}
+
+.dashboard-latest__time {
+    color: var(--au-text-muted);
+    font-size: var(--au-text-xs);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+}
+
+.dashboard-latest__project {
+    font-weight: 600;
+    overflow-wrap: anywhere;
+}
+
+.dashboard-latest__agent {
+    color: var(--au-text-subtle);
+    font-size: var(--au-text-xs);
+    overflow-wrap: anywhere;
+}
+
+.dashboard-latest__counts {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--au-space-1);
+    margin-left: auto;
+}
+
+/*
+ * Count badges stay readable without relying on colour alone: the sign is part
+ * of the text, and the screen reader span carries the full label.
+ */
+.dashboard-count {
+    border-color: transparent;
+    font-variant-numeric: tabular-nums;
+}
+
+.dashboard-count--created {
+    background-color: var(--au-success-bg);
+    color: var(--au-success-text);
+}
+
+.dashboard-count--modified {
+    background-color: var(--au-accent-soft);
+    border-color: var(--au-accent-soft-border);
+    color: var(--au-accent-text);
+}
+
+.dashboard-count--deleted {
+    background-color: var(--au-danger-bg);
+    color: var(--au-danger-text);
+}
+
 @media (max-width: 1100px) {
     .recovery-plan-grid {
+        grid-template-columns: minmax(0, 1fr);
+    }
+
+    .dashboard__grid {
         grid-template-columns: minmax(0, 1fr);
     }
 }

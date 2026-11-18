@@ -27,7 +27,7 @@ const SECTION_LABELS = [
 ];
 
 describe('application shell', () => {
-    it('renders the nine section links and the dashboard placeholder', () => {
+    it('renders the nine section links and the dashboard overview', async () => {
         render(<App />);
 
         const nav = screen.getByRole('navigation', { name: 'Main navigation' });
@@ -38,7 +38,11 @@ describe('application shell', () => {
             SECTION_LABELS.map((label, index) => `${String(index + 1).padStart(2, '0')}${label}`),
         );
         expect(screen.getByRole('heading', { level: 1, name: 'Dashboard' })).toBeInTheDocument();
-        expect(screen.getByText('Coming in a later phase')).toBeInTheDocument();
+        // The dashboard reads the real registry; the browser preview is empty, so
+        // it explains how to start instead of inventing numbers.
+        expect(
+            await screen.findByText('No projects are registered yet.'),
+        ).toBeInTheDocument();
     });
 
     it('navigates to every section through the sidebar', async () => {
@@ -48,9 +52,9 @@ describe('application shell', () => {
         for (const label of SECTION_LABELS) {
             await user.click(screen.getByRole('link', { name: label }));
             expect(screen.getByRole('heading', { level: 1, name: label })).toBeInTheDocument();
-            if (label === 'Recovery' || label === 'Projects') {
-                // Both real screens read the registry, which is empty in the
-                // browser preview, so both show their empty state.
+            if (label === 'Dashboard' || label === 'Recovery' || label === 'Projects') {
+                // All three read the registry, which is empty in the browser
+                // preview, so each shows its empty state.
                 expect(
                     await screen.findByText(/No projects are registered yet/),
                 ).toBeInTheDocument();
