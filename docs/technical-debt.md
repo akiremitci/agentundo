@@ -47,16 +47,25 @@ commit `d7b3447`. The items below are what remains open after that close-out.
 | D-5 | NIT | OPEN | UI badge on conflicting rows | desktop-engineer |
 | P31-1 | MINOR | OPEN | Dead `requestError` state in projects page | desktop-engineer |
 | P31-2 | MINOR | OPEN | Removal-guarantee wording pinned only in the English test | desktop-engineer |
-| P31-3 | NIT | OPEN | Remove-dialog accessibility behaviour untested | desktop-engineer |
+| P31-3 | NIT | OPEN | Remove-dialog focus-trap/restore behaviour untested | desktop-engineer |
 | P31-4 | NIT | ACCEPTED | Client-side "project restored" id heuristic | desktop-engineer |
 | P31-5 | NIT | OPEN | `load_project` wording says "registered project" | desktop-engineer |
 | P31-6 | NIT | OPEN | Loading flash on projects refresh | desktop-engineer |
 | P31-7 | NIT | OPEN | Hand-rolled `TestRoot` fixture in `commands.rs` | desktop-engineer |
 | P31-8 | NIT | OPEN | README Platforms line lacks the Windows caveat | orchestrator/docs |
+| P32-1 | MINOR | OPEN | Activity commands sort and count on the IPC thread | desktop-engineer |
+| P32-2 | NIT | OPEN | `list_activity` snapshot claim overstates consistency | rust-engineer |
+| P32-3 | NIT | OPEN | Raw backend string for an absolute/`..` file filter | rust-engineer / desktop-engineer |
+| P32-4 | NIT | ACCEPTED | Offset paging can repeat a row under live writes | desktop-engineer |
+| P32-5 | NIT | OPEN | No refresh affordance on Activity History | desktop-engineer |
+| P32-6 | NIT | OPEN | "Agent not recorded" conflates two cases | rust-engineer |
+| P32-7 | NIT | OPEN | No escape route during a pending removal | desktop-engineer |
+| P32-8 | NIT | OPEN | Turkish P31-S2 wording not pinned by a test | desktop-engineer |
 
-The `P31-*` rows come from the P3-1 review (see the last section). Two further
-MINOR items from the same review are scheduled work rather than debt: they are
-recorded as `PLANNED (P3-2)` in that section and are deliberately not listed here.
+The `P31-*` rows come from the P3-1 review and the `P32-*` rows from the P3-2
+review (see the last two sections). The two MINOR items from the P3-1 review that
+were scheduled work rather than debt (`P31-S1`, `P31-S2`) are now CLOSED; they stay
+recorded in their own subsection there for traceability instead of being deleted.
 
 ## Windows — open items
 
@@ -243,7 +252,7 @@ coverage, wording, dead code, and polish.
 | --- | --- | --- | --- | --- |
 | P31-1 | MINOR-2 | MINOR | OPEN | `ui/src/pages/ProjectsPage.tsx`: `requestError` is dead state — it is only ever assigned `null`, so `bannerError` always resolves to `loadError` and the setters and one branch are unreachable. Exit: wire a refresh-specific error into it, or delete the state. |
 | P31-2 | MINOR-4 | MINOR | OPEN | The removal-guarantee wording is pinned only by an English UI test (`ProjectsPage.test.tsx`); the i18n test compares key sets, not values, so a Turkish regression would pass every gate. Exit: assert the guarantee in the Turkish locale too, or assert both locale values. |
-| P31-3 | NIT-1 | NIT | OPEN | The remove dialog's accessibility behaviour (Escape, focus trap, focus restore, no backdrop dismiss) is implemented but untested. Exit: tests covering those four behaviours. |
+| P31-3 | NIT-1 | NIT | OPEN | The remove dialog's accessibility behaviour is partly tested: Escape during a pending and during a non-pending removal is now covered in `ProjectsPage.test.tsx` (added during the P3-1/P3-2 work). What remains untested is the focus trap, focus restore, and backdrop-dismiss behaviour. Exit: tests covering those three behaviours. |
 | P31-4 | NIT-2 | NIT | ACCEPTED | The "project restored" notice relies on a client-side id heuristic, valid only while ids are `AUTOINCREMENT`-only; after an app restart a restoration shows "Project registered." instead. Accepted and documented in code; revisit with any identity-model change. |
 | P31-5 | NIT-3 | NIT | OPEN | `src-tauri/src/recovery.rs` `load_project` doc and error wording say "registered project" although it deliberately resolves removed projects too (required by the history-preservation rule). Wording only. Exit: wording aligned with the behaviour. |
 | P31-6 | NIT-4 | NIT | OPEN | Refreshing the projects list flashes the loading state over existing rows; a `loading && projects.length === 0` guard would avoid the flicker. |
@@ -252,11 +261,40 @@ coverage, wording, dead code, and polish.
 
 ### Scheduled fixes from the same review (not debt)
 
-Two MINOR findings are being fixed as small UI changes during the P3-2 integration.
-They are tracked here so they are not duplicated as open debt and not forgotten;
-they are removed from this table once the fix is merged and reviewed.
+Two MINOR findings were fixed as small UI changes during the P3-2 integration and
+merged in `ebd17e7`; both were verified PASS in the independent P3-2 review. They
+are kept here, with their status updated in place, for traceability only — deleting
+an entry is not a fix, and they were never open debt.
 
 | Id | Review ref | Severity | Status | Item |
 | --- | --- | --- | --- | --- |
-| P31-S1 | MINOR-1 | MINOR | PLANNED (P3-2) | Escape pressed during a pending removal can swallow a removal failure. |
-| P31-S2 | MINOR-3 | MINOR | PLANNED (P3-2) | The empty-state copy still gives stale "register with the AgentUndo CLI" guidance. |
+| P31-S1 | MINOR-1 | MINOR | CLOSED (2026-11-18) | Escape during a pending removal no longer swallows a removal failure: Escape is gated behind `removePendingRef` and late errors still surface; both paths are tested. Fixed in `ebd17e7`, verified PASS in the P3-2 review. |
+| P31-S2 | MINOR-3 | MINOR | CLOSED (2026-11-18) | The empty-state copy now points at the in-app Projects form instead of the stale "register with the AgentUndo CLI" guidance, in `en` and `tr`; the old phrase is asserted absent. Fixed in `ebd17e7`, verified PASS in the P3-2 review. |
+
+## P3-2 review findings (recorded 2026-11-18)
+
+The independent review of the Activity History slice (merged in `afd9928` and
+`790d2b1`) returned no BLOCKER finding. The remaining findings are recorded here
+against the same rules as the P3-1 section, so that no finding is lost or silently
+treated as fixed. `M-*` references were fixed during the P3-2 fix round; `N-*`
+references are open debt. Owners are recorded in the register summary above.
+
+None of these items affects data safety or recovery correctness. They are IPC-thread
+performance, documentation accuracy, error wording, and polish.
+
+Fixed during the P3-2 fix round and merged, therefore CLOSED: M-1 (load-more stuck
+flag), M-2 (agent trim mismatch), M-3 (kind counts vs `change_kind`), M-5/M-6/M-7
+(list-race, debounce and DTO-key test gaps), M-8 (unregistered hand-over keeping a
+foreign session scope). M-1/M-5/M-6/M-7/M-8 shipped in `b1f1f61` (merged
+`790d2b1`); M-2/M-3 in `71f9f9f` (merged `afd9928`).
+
+| Id | Review ref | Severity | Status | Item |
+| --- | --- | --- | --- | --- |
+| P32-1 | M-4 | MINOR | OPEN | `src-tauri/src/activity.rs`: `activity_page`, `activity_detail` and `activity_agents` are synchronous Tauri commands, so an unindexed `ORDER BY created_at DESC, id DESC` full sort plus a total count run on the IPC thread; a large history with a file filter can stall the shell. Exit: make them `async` and reuse the existing `blocking(...)` helper used by `recovery_history`/`recovery_status`. |
+| P32-2 | N-1 | NIT | OPEN | `crates/storage/src/change_repository.rs` `list_activity` rustdoc claims the page and its total "always describe the same state"; two statements on one connection are two WAL read snapshots. Exit: soften the claim, or read both from a single `COUNT(*) OVER ()` query. |
+| P32-3 | N-2 | NIT | OPEN | A file filter pasted as an absolute path or containing `..` is rejected with the raw backend string "path must be relative to the project root" in the error banner, with no client-side hint. Exit: validate on the client with a user-facing message. |
+| P32-4 | N-3 | NIT | ACCEPTED | Offset paging over the append-only change-set table can show a duplicate row (React key collision warning) when a live agent records between pages; deterministic ordering itself is correct. Accepted; a keyset cursor is a future option. |
+| P32-5 | N-4 | NIT | OPEN | The Activity History screen has no refresh affordance (Recovery has one), so a live agent's new operations appear only after a filter change or a remount. Exit: add an explicit refresh control. |
+| P32-6 | N-5 | NIT | OPEN | The list shows "Agent not recorded" both for a session without an agent and for a row whose `sessions` row is missing (LEFT JOIN case). The LEFT JOIN behaviour is accepted; exit: a doc line making the distinction explicit. |
+| P32-7 | N-6 | NIT | OPEN | While a removal is pending the dialog has no escape route at all (buttons disabled, Escape gated); the wait is bounded by `busy_timeout`. Exit: the one-line code comment noting the trade-off. |
+| P32-8 | N-8 | NIT | OPEN | The P31-S2 Turkish wording is not pinned by a test: the i18n structural test compares key sets only, the same mechanism as the still-open P31-2. Exit: assert the Turkish value too. |
