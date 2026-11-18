@@ -61,11 +61,18 @@ commit `d7b3447`. The items below are what remains open after that close-out.
 | P32-6 | NIT | OPEN | "Agent not recorded" conflates two cases | rust-engineer |
 | P32-7 | NIT | OPEN | No escape route during a pending removal | desktop-engineer |
 | P32-8 | NIT | OPEN | Turkish P31-S2 wording not pinned by a test | desktop-engineer |
+| P32-9 | NIT | OPEN | SQL `TRIM()` vs Rust `trim()` agent-filter mismatch | rust-engineer |
+| P32-10 | NIT | OPEN | Redundant `ReconciledPrefill.projectId` field | desktop-engineer |
+| P32-11 | NIT | OPEN | Stale `handOverDropped` note after a selection | desktop-engineer |
+| P32-12 | NIT | ACCEPTED | `previewDisabled` omits `projectsLoading` | desktop-engineer |
+| P32-13 | NIT | CLOSED (2026-11-18) | `N-7` reference unaccounted for in this section | ai-engineer/docs |
 
 The `P31-*` rows come from the P3-1 review and the `P32-*` rows from the P3-2
 review (see the last two sections). The two MINOR items from the P3-1 review that
 were scheduled work rather than debt (`P31-S1`, `P31-S2`) are now CLOSED; they stay
 recorded in their own subsection there for traceability instead of being deleted.
+The `fix-round` rows `P32-9`..`P32-13` were added by the review of that fix
+round.
 
 ## Windows — open items
 
@@ -278,6 +285,13 @@ The independent review of the Activity History slice (merged in `afd9928` and
 against the same rules as the P3-1 section, so that no finding is lost or silently
 treated as fixed. `M-*` references were fixed during the P3-2 fix round; `N-*`
 references are open debt. Owners are recorded in the register summary above.
+`N-7` is accounted for by this register update itself: it covered register
+maintenance only (closing P31-S1/S2 and narrowing P31-3), all three of which are
+reflected in the P3-1 section above, so no separate row is added for it. The
+five `fix-round` rows (P32-9..P32-13) come from the independent review of the
+fix round itself (range `5ff6f70..03168bc`; no BLOCKER or MAJOR, all seven fixes
+verified). They carried no `M-*`/`N-*` id, so their review-ref cell records only
+provenance. They are polish items and do not reopen any fix.
 
 None of these items affects data safety or recovery correctness. They are IPC-thread
 performance, documentation accuracy, error wording, and polish.
@@ -298,3 +312,8 @@ foreign session scope). M-1/M-5/M-6/M-7/M-8 shipped in `b1f1f61` (merged
 | P32-6 | N-5 | NIT | OPEN | The list shows "Agent not recorded" both for a session without an agent and for a row whose `sessions` row is missing (LEFT JOIN case). The LEFT JOIN behaviour is accepted; exit: a doc line making the distinction explicit. |
 | P32-7 | N-6 | NIT | OPEN | While a removal is pending the dialog has no escape route at all (buttons disabled, Escape gated); the wait is bounded by `busy_timeout`. Exit: the one-line code comment noting the trade-off. |
 | P32-8 | N-8 | NIT | OPEN | The P31-S2 Turkish wording is not pinned by a test: the i18n structural test compares key sets only, the same mechanism as the still-open P31-2. Exit: assert the Turkish value too. |
+| P32-9 | fix-round | NIT | OPEN | `crates/storage/src/change_repository.rs` agent filter (~:614-615) mixes trim domains: the SQL `TRIM()` strips only spaces while the bound parameter is stripped with Rust `str::trim()` (all Unicode whitespace). A stored agent name padded with a tab or newline is therefore listed un-stripped but filtered stripped, selecting nothing. Not reachable with known producers. Exit: make both sides use the same trim domain, or document the asymmetry in the query. |
+| P32-10 | fix-round | NIT | OPEN | `ui/src/pages/recoveryModel.ts`: `ReconciledPrefill.projectId` is returned but only the tests consume it; production derives the kept project from the separate `setProjectId` fallback updater. Exit: remove the redundant field, or wire production to it so readers are not misled. |
+| P32-11 | fix-round | NIT | OPEN | `ui/src/pages/RecoveryPage.tsx` (~:416-420): the `handOverDropped` note is never reset, so its closing sentence stays visible and stale after the user has chosen a project and scope. Exit: clear the note once a selection exists. |
+| P32-12 | fix-round | NIT | ACCEPTED | `ui/src/pages/RecoveryPage.tsx` (~:391-392): `previewDisabled` omits `projectsLoading`, so Preview is briefly actionable between mount and the first registry read. The route pair is self-consistent and only `recovery_plan` (a read/plan call) can fire, so nothing is written. Accepted; add `projectsLoading` only if it costs nothing. |
+| P32-13 | fix-round | NIT | CLOSED (2026-11-18) | The section stated `N-*` references are open debt while the table mapped N-1..N-6 and N-8, leaving N-7 unaccounted for. Closed by this register update: the `N-7` clause in the section preamble records that N-7 was register maintenance (closing P31-S1/S2 and narrowing P31-3), already satisfied in the P3-1 section. |
