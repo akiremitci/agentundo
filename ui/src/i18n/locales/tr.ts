@@ -319,6 +319,8 @@ export const tr: Translations = {
         crashEmpty: 'Kesintiye uğramış işlem bulunamadı.',
         crashRecovered: 'işlem uzlaştırıldı',
         scopeResolved: 'Çözümlenen kapsam',
+        handOverDropped:
+            'Başka bir ekrandan devredilen proje burada kayıtlı değil; devir temizlendi. Bir proje ve kapsam seçip planı önizleyin.',
         browserPreviewNote:
             'Masaüstü arka ucu bağlı değil; ekran önizleme verisiyle çalışıyor.',
     },

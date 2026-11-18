@@ -318,6 +318,8 @@ export const en = {
         crashEmpty: 'No interrupted operations were found.',
         crashRecovered: 'reconciled operation(s)',
         scopeResolved: 'Resolved scope',
+        handOverDropped:
+            'The project handed over by another screen is not registered here, so the hand-over was cleared. Choose a project and scope, then preview a plan.',
         browserPreviewNote:
             'The desktop backend is not attached; the screen is running with preview data.',
     },
