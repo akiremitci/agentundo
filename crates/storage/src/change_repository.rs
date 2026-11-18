@@ -61,24 +61,38 @@ const ACTIVITY_FROM: &str = " FROM change_sets cs LEFT JOIN sessions s ON s.id =
 /// File counts are correlated subqueries over `file_changes` instead of a
 /// `GROUP BY` join: the outer query stays one row per change set, so filtering,
 /// ordering, `LIMIT` and the total count can all reuse the same `WHERE` clause
-/// without a `DISTINCT` over the joined rows. Counts are derived from the
-/// before/after hash nullability, which is the stored encoding of a change kind:
+/// without a `DISTINCT` over the joined rows.
+///
+/// The created/modified/deleted counts follow the stored
+/// `file_changes.change_kind` column, the same authoritative value the detail
+/// reader ([`FileChangeRow::read`] → [`file_change_from_row`]) parses. Counting
+/// the column and rendering the detail therefore derive a file's kind from one
+/// source, so a list can never disagree with the entry it opens. The literals
+/// are the [`ChangeKind::as_str`] values the repository writes.
+///
+/// Historically the counts were derived from before/after hash nullability,
+/// which the repository maintains as an invariant of the stored kind:
 ///
 /// - `before_hash IS NULL AND after_hash IS NOT NULL` → created
 /// - `before_hash IS NOT NULL AND after_hash IS NOT NULL` → modified
 /// - `before_hash IS NOT NULL AND after_hash IS NULL` → deleted
 ///
-/// The repository never writes a row with both hashes NULL (see
-/// [`file_change_values`]), so such a row only counts towards the file total.
+/// That pattern describes rows this repository writes, but it is only
+/// informational: a row that violates it (written outside the repository) is
+/// still counted by its `change_kind`, matching what the detail view reads.
+///
+/// `COUNT(CASE ...)` rather than `SUM` keeps a change set without file rows at
+/// `0` instead of `NULL`, and avoids the `FILTER` clause, which older SQLite
+/// builds do not parse.
 const ACTIVITY_COLUMNS: &str = "SELECT cs.id, cs.project_id, cs.session_id, cs.operation_id, \
      s.agent_name, cs.created_at, \
      (SELECT COUNT(*) FROM file_changes fc WHERE fc.change_set_id = cs.id), \
-     (SELECT COUNT(*) FROM file_changes fc WHERE fc.change_set_id = cs.id \
-        AND fc.before_hash IS NULL AND fc.after_hash IS NOT NULL), \
-     (SELECT COUNT(*) FROM file_changes fc WHERE fc.change_set_id = cs.id \
-        AND fc.before_hash IS NOT NULL AND fc.after_hash IS NOT NULL), \
-     (SELECT COUNT(*) FROM file_changes fc WHERE fc.change_set_id = cs.id \
-        AND fc.before_hash IS NOT NULL AND fc.after_hash IS NULL)";
+     (SELECT COUNT(CASE WHEN fc.change_kind = 'created' THEN 1 END) \
+        FROM file_changes fc WHERE fc.change_set_id = cs.id), \
+     (SELECT COUNT(CASE WHEN fc.change_kind = 'modified' THEN 1 END) \
+        FROM file_changes fc WHERE fc.change_set_id = cs.id), \
+     (SELECT COUNT(CASE WHEN fc.change_kind = 'deleted' THEN 1 END) \
+        FROM file_changes fc WHERE fc.change_set_id = cs.id)";
 
 /// Highest permission bit combination a file state may record (`0o7777`).
 ///
@@ -119,6 +133,10 @@ impl SqliteChangeRepository {
     /// `agent_name` scopes agent-level undo, `external_ref` links the session to
     /// the agent tool's own run identifier. The project must already be
     /// registered; otherwise the foreign key is reported as a conflict.
+    ///
+    /// Names are stored verbatim: only a blank name is rejected, so a padded
+    /// name keeps its padding. Readers that present or filter on the name trim
+    /// it, which is why they never assume the stored value is normalized.
     pub fn record_session(
         &self,
         project_id: ProjectId,
@@ -362,10 +380,11 @@ impl SqliteChangeRepository {
     /// listing uses, so paging can never repeat or skip a row. `offset` skips
     /// that many matches and an offset at or past the end returns an empty page.
     ///
-    /// File counts are computed in SQL from the stored before/after hashes, so
+    /// File counts are computed in SQL from the stored `change_kind` column, so
     /// the history screen gets created/modified/deleted totals without loading
-    /// the file changes themselves. The page carries the total match count so
-    /// "showing 21-40 of 312" never needs a second, possibly inconsistent query.
+    /// the file changes themselves, and those totals match the detail view. The
+    /// page carries the total match count so "showing 21-40 of 312" never needs
+    /// a second, possibly inconsistent query.
     ///
     /// Both statements read the same connection handle, so the page and its
     /// total always describe the same state of the database. Nothing is written.
@@ -415,7 +434,9 @@ impl SqliteChangeRepository {
     /// Names are trimmed, blank names (and sessions without an agent) are
     /// omitted, and the result is deduplicated and ordered case-insensitively,
     /// with the raw name as a deterministic tiebreak for names that differ only
-    /// in case.
+    /// in case. The stored value may carry surrounding padding, so the listed
+    /// form is the trimmed name; [`ActivityFilter::compile`] trims the stored
+    /// column the same way, which keeps a listed option usable as a filter.
     pub fn distinct_agent_names(
         &self,
         project_id: Option<ProjectId>,
@@ -583,9 +604,14 @@ impl ActivityFilter {
 
         if let Some(agent) = &query.agent {
             validate_non_empty(agent, "agent filter")?;
-            // [`SqliteChangeRepository::distinct_agent_names`] trims the values
-            // it lists, so the filter trims its input too and compares exactly.
-            conditions.push("s.agent_name = ?".to_string());
+            // [`SqliteChangeRepository::distinct_agent_names`] lists
+            // `TRIM(agent_name)`, and the stored value may still carry
+            // surrounding padding: `record_session` only rejects a blank name,
+            // it does not trim before persisting. Comparing the trimmed input
+            // against `TRIM(s.agent_name)` makes every listed option select the
+            // sessions it came from. `TRIM(NULL)` stays NULL, so a session
+            // without an agent never matches.
+            conditions.push("TRIM(s.agent_name) = ?".to_string());
             params.push(Value::Text(agent.trim().to_string()));
         }
 
@@ -2435,5 +2461,155 @@ mod tests {
             .distinct_agent_names(Some(ProjectId::new(99).expect("valid id")))
             .expect("lists nothing")
             .is_empty());
+    }
+
+    #[test]
+    fn a_listed_agent_name_selects_its_activity_despite_stored_padding() {
+        let (database, repository) = repository();
+
+        // `record_session` only rejects a blank name; it stores the value
+        // verbatim, so the padding really lands in the database.
+        let (spaced, spaced_operation) = session_in(&repository, project_id(), Some("  spaced  "));
+        assert_eq!(
+            repository
+                .session_agent_name(spaced)
+                .expect("reads the stored name"),
+            Some("  spaced  ".to_string())
+        );
+
+        let (plain, plain_operation) = session_in(&repository, project_id(), Some("plain"));
+        let spaced_set = record_creates(
+            &database,
+            &repository,
+            project_id(),
+            spaced,
+            spaced_operation,
+            100,
+            &["src/spaced.rs"],
+        );
+        let plain_set = record_creates(
+            &database,
+            &repository,
+            project_id(),
+            plain,
+            plain_operation,
+            200,
+            &["src/plain.rs"],
+        );
+
+        // The dropdown offers the trimmed form of the stored name ...
+        assert_eq!(
+            repository.distinct_agent_names(None).expect("lists names"),
+            vec!["plain".to_string(), "spaced".to_string()]
+        );
+
+        // ... and that exact option selects the change set it was derived from.
+        // Comparing the raw column would return zero rows here.
+        let page = repository
+            .list_activity(&ActivityQuery {
+                agent: Some("spaced".to_string()),
+                limit: 10,
+                ..ActivityQuery::default()
+            })
+            .expect("lists padded agent history");
+        assert_eq!(activity_ids(&page), vec![spaced_set]);
+        assert_eq!(page.total(), 1);
+        assert_eq!(page.entries()[0].agent_name(), Some("  spaced  "));
+
+        // A caller that re-sends the padded spelling is trimmed the same way and
+        // still lands on the same rows.
+        let page = repository
+            .list_activity(&ActivityQuery {
+                agent: Some("  spaced  ".to_string()),
+                limit: 10,
+                ..ActivityQuery::default()
+            })
+            .expect("lists padded agent history");
+        assert_eq!(activity_ids(&page), vec![spaced_set]);
+
+        // Trimming does not merge distinct names: the other agent stays separate.
+        let page = repository
+            .list_activity(&ActivityQuery {
+                agent: Some("plain".to_string()),
+                limit: 10,
+                ..ActivityQuery::default()
+            })
+            .expect("lists plain agent history");
+        assert_eq!(activity_ids(&page), vec![plain_set]);
+    }
+
+    #[test]
+    fn activity_counts_follow_change_kind_not_hash_nullability() {
+        let (database, repository) = repository();
+        let (session, operation) = session_in(&repository, project_id(), Some("codex"));
+
+        // A consistent change set: one created file, counted and rendered alike.
+        let set = record_creates(
+            &database,
+            &repository,
+            project_id(),
+            session,
+            operation,
+            100,
+            &["src/real.rs"],
+        );
+
+        // Two fixture rows written outside the repository whose stored kind and
+        // hash nullability disagree: the hashes describe a creation and a
+        // deletion, the `change_kind` column says the opposite pair.
+        let divergent_created_hash = store_snapshot(&database, b"divergent created");
+        let divergent_deleted_hash = store_snapshot(&database, b"divergent deleted");
+        let divergent_created_size = i64::try_from(b"divergent created".len()).expect("fits");
+        let divergent_deleted_size = i64::try_from(b"divergent deleted".len()).expect("fits");
+        database
+            .with_connection(|connection| {
+                connection.execute(
+                    "INSERT INTO file_changes
+                        (change_set_id, path, change_kind, before_hash, after_hash,
+                         before_size, after_size, before_executable, after_executable)
+                     VALUES (?1, 'src/kind_says_deleted.rs', 'deleted', NULL, ?2, NULL, ?3, 0, 0)",
+                    params![
+                        set.get(),
+                        divergent_created_hash.as_str(),
+                        divergent_created_size
+                    ],
+                )?;
+                connection.execute(
+                    "INSERT INTO file_changes
+                        (change_set_id, path, change_kind, before_hash, after_hash,
+                         before_size, after_size, before_executable, after_executable)
+                     VALUES (?1, 'src/kind_says_modified.rs', 'modified', ?2, ?3, ?4, NULL, 0, 0)",
+                    params![
+                        set.get(),
+                        divergent_deleted_hash.as_str(),
+                        divergent_created_hash.as_str(),
+                        divergent_deleted_size
+                    ],
+                )?;
+                Ok(())
+            })
+            .expect("divergent fixture rows");
+
+        // The counts follow `change_kind`, like the detail reader does. Deriving
+        // them from the hashes would report created = 2, modified = 0.
+        let page = repository
+            .list_activity(&activity_query(10))
+            .expect("lists activity");
+        assert_eq!(page.total(), 1);
+        let entry = &page.entries()[0];
+        assert_eq!(entry.change_set_id(), set);
+        assert_eq!(entry.file_count(), 3);
+        assert_eq!(entry.created_count(), 1);
+        assert_eq!(entry.modified_count(), 1);
+        assert_eq!(entry.deleted_count(), 1);
+
+        // Such a row is corrupt, and the detail read says so instead of picking
+        // one of the two contradictory sources. That is why the list and the
+        // detail can only disagree for data this repository never writes.
+        let error = repository
+            .change_set(set)
+            .expect_err("a stored/detail kind mismatch must be reported");
+        assert!(matches!(error, StorageError::Corrupted { .. }), "{error:?}");
+        assert!(error.to_string().contains("stored change kind"), "{error}");
     }
 }
