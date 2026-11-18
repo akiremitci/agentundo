@@ -84,6 +84,16 @@ export function ActivityHistoryPage() {
      * results the user is already looking at.
      */
     const listRequestRef = useRef(0);
+    /**
+     * Monotonic token of the newest "load more" attempt.
+     *
+     * The list token above is bumped by any query, including an append, so it
+     * cannot decide who may clear the append's own loading flag: a query started
+     * while an append is in flight would otherwise leave the flag set forever and
+     * make the rest of the history unreachable. This token belongs to the append
+     * attempts only, so exactly one of them — the newest — owns the flag.
+     */
+    const loadMoreRequestRef = useRef(0);
     /** Monotonic token of the newest detail read. */
     const detailRequestRef = useRef(0);
 
@@ -133,6 +143,11 @@ export function ActivityHistoryPage() {
     const loadPage = useCallback(async (nextFilters: ActivityFilters) => {
         const request = listRequestRef.current + 1;
         listRequestRef.current = request;
+        // A new query supersedes any pending append: its response is discarded by
+        // the token above, and the append's loading flag is cleared here too, so
+        // the discarded call does not have to be the one that resets it.
+        loadMoreRequestRef.current += 1;
+        setLoadingMore(false);
         setLoading(true);
         setListError(null);
         // A new query describes a different list; dropping the old rows keeps
@@ -243,12 +258,16 @@ export function ActivityHistoryPage() {
     const handleLoadMore = async () => {
         const request = listRequestRef.current + 1;
         listRequestRef.current = request;
+        const attempt = loadMoreRequestRef.current + 1;
+        loadMoreRequestRef.current = attempt;
         setLoadingMore(true);
         setListError(null);
         try {
             const page = await ipc.activityPage(
                 toActivityRequest(filters, entries.length),
             );
+            // A query started while this append was in flight describes a
+            // different list, so its rows must never be extended by this page.
             if (listRequestRef.current !== request) {
                 return;
             }
@@ -260,7 +279,9 @@ export function ActivityHistoryPage() {
             }
             setListError(messageOf(cause));
         } finally {
-            if (listRequestRef.current === request) {
+            // The flag belongs to the append attempts only, so a stale page can
+            // be discarded without leaving the button permanently disabled.
+            if (loadMoreRequestRef.current === attempt) {
                 setLoadingMore(false);
             }
         }

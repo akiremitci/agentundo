@@ -105,6 +105,43 @@ function positiveIdentifier(value: string | null): number | null {
     return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
 }
 
+/** Project and scope the screen may keep after checking the registry. */
+export interface ReconciledPrefill {
+    /** Handed-over project, or `null` when the registry does not know it. */
+    readonly projectId: number | null;
+    /** Scope the screen may prefill. */
+    readonly scope: RecoveryScopeSelection;
+    /** Whether a named project was rejected by the registry. */
+    readonly droppedHandOver: boolean;
+}
+
+/**
+ * Reconciles a route hand-over with the registered projects.
+ *
+ * A hand-over is only navigation state, but it carries a project and a session
+ * together. When that project is not registered the screen falls back to another
+ * project, and a kept session scope would then be resolved by the backend without
+ * any project: the preview would plan a session of the missing project against
+ * the fallback project's root. Such a hand-over is therefore dropped as a whole —
+ * project scope with no value, which is the same neutral state the screen starts
+ * in — and reported so the user is not silently moved elsewhere.
+ *
+ * A hand-over that names no project is passed through unchanged: it never claims
+ * a foreign project, so the screen keeps its previous behaviour for it.
+ */
+export function reconcilePrefillWithRegistry(
+    prefill: RecoveryPrefill,
+    registeredProjectIds: readonly number[],
+): ReconciledPrefill {
+    if (prefill.projectId === null) {
+        return { projectId: null, scope: prefill.scope, droppedHandOver: false };
+    }
+    if (registeredProjectIds.includes(prefill.projectId)) {
+        return { projectId: prefill.projectId, scope: prefill.scope, droppedHandOver: false };
+    }
+    return { projectId: null, scope: { kind: 'project', value: '' }, droppedHandOver: true };
+}
+
 /** Returns whether a scope has the value the backend needs. */
 export function isScopeReady(scope: RecoveryScopeSelection): boolean {
     if (scope.kind === 'project') {

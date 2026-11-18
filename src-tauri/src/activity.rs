@@ -671,11 +671,24 @@ mod tests {
             .is_empty());
     }
 
+    /// Serialised keys of one DTO object, sorted so the comparison is stable and
+    /// an added field can never hide behind the serialisation order.
+    fn keys_of(value: &serde_json::Value) -> Vec<&str> {
+        let mut keys: Vec<&str> = value
+            .as_object()
+            .expect("a serialised DTO is a JSON object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        keys
+    }
+
     #[test]
     fn dtos_use_the_frontend_field_names() {
         let mut fixture = Fixture::new("json");
-        let change = FileChange::created("src/a.rs", fixture.state(b"a\n", None)).expect("created");
-        let change_set_id = fixture.record(Some("codex"), vec![change]);
+        let mixed = mixed_changes(&fixture);
+        let change_set_id = fixture.record(Some("codex"), mixed);
 
         let page = page_for(&fixture.storage, &fixture.request()).expect("page");
         let json = serde_json::to_value(&page).expect("serialises");
@@ -685,10 +698,10 @@ mod tests {
         assert_eq!(entry["projectId"], fixture.project_id);
         assert_eq!(entry["agentName"], "codex");
         assert_eq!(entry["createdAt"], "1970-01-01T00:00:01.000Z");
-        assert_eq!(entry["fileCount"], 1);
+        assert_eq!(entry["fileCount"], 3);
         assert_eq!(entry["createdCount"], 1);
-        assert_eq!(entry["modifiedCount"], 0);
-        assert_eq!(entry["deletedCount"], 0);
+        assert_eq!(entry["modifiedCount"], 1);
+        assert_eq!(entry["deletedCount"], 1);
         assert!(entry.get("change_set_id").is_none());
         assert!(entry.get("file_count").is_none());
 
@@ -698,9 +711,40 @@ mod tests {
         assert_eq!(json["sessionId"], detail.session_id);
         assert_eq!(json["operationId"], detail.operation_id);
         let file = &json["files"][0];
-        assert_eq!(file["path"], "src/a.rs");
+        assert_eq!(file["path"], "src/new.rs");
         assert_eq!(file["kind"], "created");
         assert!(file.get("before_size").is_none());
         assert!(file.get("afterMode").is_some());
+
+        // The detail is a description, not a payload: it must never carry the
+        // recorded content or its hash. An exact key set makes any such field —
+        // `beforeHash`, `afterHash`, snapshot bytes — fail this test instead of
+        // silently widening what the frontend receives.
+        assert_eq!(
+            keys_of(&json),
+            vec![
+                "changeSetId",
+                "createdAt",
+                "files",
+                "operationId",
+                "projectId",
+                "sessionId",
+            ]
+        );
+        let files = json["files"].as_array().expect("files is an array");
+        assert_eq!(files.len(), 3);
+        for file in files {
+            assert_eq!(
+                keys_of(file),
+                vec![
+                    "afterMode",
+                    "afterSize",
+                    "beforeMode",
+                    "beforeSize",
+                    "kind",
+                    "path"
+                ]
+            );
+        }
     }
 }

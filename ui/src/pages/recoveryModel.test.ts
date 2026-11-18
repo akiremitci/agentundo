@@ -28,6 +28,7 @@ import {
     lockLivenessHint,
     parseDiffPreview,
     RECOVERY_SCOPE_KINDS,
+    reconcilePrefillWithRegistry,
     recoveryPrefillFromSearch,
     toConflictResolutions,
     truncateFingerprint,
@@ -471,5 +472,53 @@ describe('recoveryPrefillFromSearch', () => {
         expect(
             recoveryPrefillFromSearch(new URLSearchParams('scope=file')).scope,
         ).toEqual({ kind: 'file', value: '' });
+    });
+});
+
+describe('reconcilePrefillWithRegistry', () => {
+    it('keeps a hand-over whose project is registered', () => {
+        const prefill = recoveryPrefillFromSearch(
+            new URLSearchParams('project=4&scope=session&value=12'),
+        );
+
+        expect(reconcilePrefillWithRegistry(prefill, [2, 4])).toEqual({
+            projectId: 4,
+            scope: { kind: 'session', value: '12' },
+            droppedHandOver: false,
+        });
+    });
+
+    it('drops the whole hand-over when the project is not registered', () => {
+        const prefill = recoveryPrefillFromSearch(
+            new URLSearchParams('project=99&scope=session&value=7'),
+        );
+
+        // The session scope must go with the project: the backend resolves a
+        // session without a project, so keeping it would select a foreign one.
+        expect(reconcilePrefillWithRegistry(prefill, [1, 2])).toEqual({
+            projectId: null,
+            scope: { kind: 'project', value: '' },
+            droppedHandOver: true,
+        });
+    });
+
+    it('passes a hand-over without a project through unchanged', () => {
+        const prefill = recoveryPrefillFromSearch(new URLSearchParams('scope=file&value=src'));
+
+        expect(reconcilePrefillWithRegistry(prefill, [1])).toEqual({
+            projectId: null,
+            scope: { kind: 'file', value: 'src' },
+            droppedHandOver: false,
+        });
+    });
+
+    it('reports nothing dropped for an empty registry and no hand-over', () => {
+        const prefill = recoveryPrefillFromSearch(new URLSearchParams());
+
+        expect(reconcilePrefillWithRegistry(prefill, [])).toEqual({
+            projectId: null,
+            scope: { kind: 'project', value: '' },
+            droppedHandOver: false,
+        });
     });
 });

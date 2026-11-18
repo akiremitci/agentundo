@@ -7,7 +7,7 @@
  * Description: Recovery screen bound to the real recovery engine over Tauri IPC
  */
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 
 import { useI18n, type TranslationKey } from '../i18n';
@@ -43,6 +43,7 @@ import {
     isStalePlanOutcome,
     lockLivenessHint,
     parseDiffPreview,
+    reconcilePrefillWithRegistry,
     recoveryPrefillFromSearch,
     RECOVERY_SCOPE_KINDS,
     truncateFingerprint,
@@ -124,6 +125,16 @@ export function RecoveryPage() {
      * selection.
      */
     const [prefill] = useState(() => recoveryPrefillFromSearch(searchParams));
+    /**
+     * Whether the hand-over was already checked against the project registry.
+     *
+     * The check must run once, on the first successful registry read: a later
+     * refresh must neither re-apply the prefill nor overwrite the scope the user
+     * chose in the meantime.
+     */
+    const prefillCheckedRef = useRef(false);
+    /** Set when the registry does not know the project the route named. */
+    const [handOverDropped, setHandOverDropped] = useState(false);
 
     const [projects, setProjects] = useState<readonly ProjectSummary[]>([]);
     const [projectsLoading, setProjectsLoading] = useState(true);
@@ -183,6 +194,20 @@ export function RecoveryPage() {
         try {
             const list = await ipc.listProjects();
             setProjects(list);
+            if (!prefillCheckedRef.current) {
+                prefillCheckedRef.current = true;
+                const reconciled = reconcilePrefillWithRegistry(
+                    prefill,
+                    list.map((project) => project.id),
+                );
+                if (reconciled.droppedHandOver) {
+                    // Keep the neutral project scope so the screen can never offer
+                    // a session of a project the registry does not know.
+                    setScopeKind(reconciled.scope.kind);
+                    setScopeValue(reconciled.scope.value);
+                    setHandOverDropped(true);
+                }
+            }
             setProjectId((current) => {
                 if (current !== null && list.some((project) => project.id === current)) {
                     return current;
@@ -194,7 +219,7 @@ export function RecoveryPage() {
         } finally {
             setProjectsLoading(false);
         }
-    }, []);
+    }, [prefill]);
 
     const refreshProject = useCallback(async (id: number) => {
         setProjectLoading(true);
@@ -385,6 +410,12 @@ export function RecoveryPage() {
             {!isTauriRuntime() && (
                 <p className="recovery-note" role="note">
                     {t('recovery.browserPreviewNote')}
+                </p>
+            )}
+
+            {handOverDropped && (
+                <p className="recovery-note" role="note">
+                    {t('recovery.handOverDropped')}
                 </p>
             )}
 

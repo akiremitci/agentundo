@@ -391,6 +391,11 @@ describe('RecoveryPage', () => {
         expect(screen.getByLabelText('Scope')).toHaveValue('session');
         await waitFor(() => expect(screen.getByLabelText('Session')).toHaveValue('7'));
 
+        // A registered project keeps the hand-over, so no degradation is reported.
+        expect(
+            screen.queryByText(/not registered here, so the hand-over was cleared/),
+        ).not.toBeInTheDocument();
+
         // The hand-over is navigation state only: nothing is planned or written.
         expect(ipcMock.recoveryStatus).toHaveBeenCalledWith(2);
         expect(ipcMock.recoveryPlan).not.toHaveBeenCalled();
@@ -404,5 +409,23 @@ describe('RecoveryPage', () => {
         expect(screen.getByLabelText('Project')).toHaveValue(String(PROJECT.id));
         expect(screen.getByLabelText('Scope')).toHaveValue('project');
         expect(ipcMock.recoveryPlan).not.toHaveBeenCalled();
+    });
+
+    it('drops a hand-over whose project is not registered', async () => {
+        // The activity history hands over project 99, which this registry does
+        // not know. A kept session scope would be resolved by the backend
+        // without any project, so the whole hand-over is dropped.
+        renderPage('/recovery?project=99&scope=session&value=7');
+
+        await screen.findByLabelText('Project');
+        expect(screen.getByLabelText('Project')).toHaveValue(String(PROJECT.id));
+        expect(screen.getByLabelText('Scope')).toHaveValue('project');
+        expect(screen.queryByLabelText('Session')).not.toBeInTheDocument();
+        expect(
+            screen.getByText(/not registered here, so the hand-over was cleared/),
+        ).toBeInTheDocument();
+        // Nothing is planned or written from a hand-over alone.
+        expect(ipcMock.recoveryPlan).not.toHaveBeenCalled();
+        expect(ipcMock.recoveryApply).not.toHaveBeenCalled();
     });
 });

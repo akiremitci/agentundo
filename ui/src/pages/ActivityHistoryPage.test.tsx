@@ -7,7 +7,7 @@
  * Description: Component tests for the activity history screen against a mocked IPC layer
  */
 
-import { act, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -17,8 +17,10 @@ import type {
     ActivityChangeSetDto,
     ActivityEntryDto,
     ActivityPageDto,
+    ActivityRequestDto,
     ProjectSummary,
 } from '../ipc/types';
+import { ACTIVITY_FILE_DEBOUNCE_MS } from './activityModel';
 import { ActivityHistoryPage } from './ActivityHistoryPage';
 
 const { ipcMock } = vi.hoisted(() => ({
@@ -227,18 +229,39 @@ describe('ActivityHistoryPage', () => {
         });
     });
 
-    it('applies the trimmed file filter after a pause in typing', async () => {
-        const user = userEvent.setup();
-        renderPage();
-        await screen.findByRole('list', { name: 'Recorded operations' });
+    it('applies the trimmed file filter only after the debounce delay', async () => {
+        // The delay is the point of this test, so it must be driven explicitly:
+        // with real timers the assertion would pass even without a debounce.
+        vi.useFakeTimers();
+        try {
+            const input = renderPage().getByLabelText('File') as HTMLInputElement;
+            // The initial page resolves while the fake clock stands still.
+            await act(async () => {});
+            expect(ipcMock.activityPage).toHaveBeenCalledTimes(1);
 
-        await user.type(screen.getByLabelText('File'), '  lib  ');
+            // One change event per keystroke, exactly as typing fires them.
+            for (const value of [' ', '  ', '  l', '  li', '  lib', '  lib ', '  lib  ']) {
+                fireEvent.change(input, { target: { value } });
+            }
+            expect(input).toHaveValue('  lib  ');
+            // Typing alone must not issue a query, however many keystrokes.
+            expect(ipcMock.activityPage).toHaveBeenCalledTimes(1);
 
-        await waitFor(() => {
+            await act(async () => {
+                await vi.advanceTimersByTimeAsync(ACTIVITY_FILE_DEBOUNCE_MS - 1);
+            });
+            expect(ipcMock.activityPage).toHaveBeenCalledTimes(1);
+
+            await act(async () => {
+                await vi.advanceTimersByTimeAsync(1);
+            });
+            expect(ipcMock.activityPage).toHaveBeenCalledTimes(2);
             expect(ipcMock.activityPage).toHaveBeenLastCalledWith(
                 expect.objectContaining({ filePath: 'lib', offset: 0 }),
             );
-        });
+        } finally {
+            vi.useRealTimers();
+        }
     });
 
     it('resets every filter and closes the detail panel', async () => {
@@ -287,6 +310,111 @@ describe('ActivityHistoryPage', () => {
         expect(screen.getByText('Showing 1–51 of 60')).toBeInTheDocument();
         // The appended entry keeps the agent of the second page.
         expect(within(list).getAllByRole('listitem')[50]?.textContent).toContain('claude');
+    });
+
+    it('discards a page of a previous filter and keeps loading the new one', async () => {
+        const user = userEvent.setup();
+        const first = deferred<ActivityPageDto>();
+        const second = deferred<ActivityPageDto>();
+        ipcMock.activityPage
+            .mockImplementationOnce(() => first.promise)
+            .mockImplementationOnce(() => second.promise);
+
+        renderPage();
+        expect(await screen.findByText('Loading activity…')).toBeInTheDocument();
+
+        // The user changes the filter while the first page is still in flight.
+        await user.selectOptions(screen.getByLabelText('Project'), String(SECOND_PROJECT.id));
+        await waitFor(() => expect(ipcMock.activityPage).toHaveBeenCalledTimes(2));
+
+        await act(async () => {
+            second.resolve(page([entry({ changeSetId: 21, agentName: 'claude' })]));
+            await second.promise;
+        });
+        const list = await screen.findByRole('list', { name: 'Recorded operations' });
+        expect(within(list).getAllByRole('listitem')).toHaveLength(1);
+
+        // The older page arrives last and must not replace the newer results.
+        await act(async () => {
+            first.resolve(
+                page([
+                    entry({ changeSetId: 11, agentName: 'codex' }),
+                    entry({ changeSetId: 12, agentName: 'codex' }),
+                ]),
+            );
+            await first.promise;
+        });
+
+        expect(within(list).getAllByRole('listitem')).toHaveLength(1);
+        expect(within(list).queryByText('codex')).not.toBeInTheDocument();
+        expect(within(list).getByText('claude')).toBeInTheDocument();
+        expect(ipcMock.activityPage).toHaveBeenLastCalledWith(
+            expect.objectContaining({ projectId: SECOND_PROJECT.id, offset: 0 }),
+        );
+    });
+
+    it('clears the load-more state when the filter changes mid-append', async () => {
+        const user = userEvent.setup();
+        const firstPage = Array.from({ length: 50 }, (_, index) =>
+            entry({ changeSetId: index + 1 }),
+        );
+        const staleAppend = deferred<ActivityPageDto>();
+        const secondProjectPage = page([
+            entry({ changeSetId: 101, projectId: SECOND_PROJECT.id, agentName: 'claude' }),
+        ], 60);
+        const freshAppend = page([
+            entry({ changeSetId: 102, projectId: SECOND_PROJECT.id, agentName: 'claude' }),
+        ], 60);
+
+        ipcMock.activityPage.mockImplementation((request: ActivityRequestDto) => {
+            if (request.projectId === null && request.offset === 0) {
+                return Promise.resolve(page(firstPage, 60));
+            }
+            if (request.projectId === null) {
+                return staleAppend.promise;
+            }
+            if (request.offset === 0) {
+                return Promise.resolve(secondProjectPage);
+            }
+            return Promise.resolve(freshAppend);
+        });
+
+        renderPage();
+        const firstList = await screen.findByRole('list', { name: 'Recorded operations' });
+        expect(within(firstList).getAllByRole('listitem')).toHaveLength(50);
+
+        await user.click(screen.getByRole('button', { name: 'Load more' }));
+        expect(await screen.findByText('Loading more…')).toBeInTheDocument();
+
+        // A new query supersedes the append while it is still in flight.
+        await user.selectOptions(screen.getByLabelText('Project'), String(SECOND_PROJECT.id));
+        const list = await screen.findByRole('list', { name: 'Recorded operations' });
+        expect(within(list).getAllByRole('listitem')).toHaveLength(1);
+
+        // The stale append must be dropped without stranding the loading flag.
+        await act(async () => {
+            staleAppend.resolve(
+                page(
+                    Array.from({ length: 10 }, (_, index) =>
+                        entry({ changeSetId: 200 + index }),
+                    ),
+                    60,
+                ),
+            );
+            await staleAppend.promise;
+        });
+
+        expect(within(list).getAllByRole('listitem')).toHaveLength(1);
+        expect(screen.queryByText('Loading more…')).not.toBeInTheDocument();
+
+        // The rest of the history stays reachable for the new query.
+        await user.click(screen.getByRole('button', { name: 'Load more' }));
+        await waitFor(() => {
+            expect(within(list).getAllByRole('listitem')).toHaveLength(2);
+        });
+        expect(ipcMock.activityPage).toHaveBeenLastCalledWith(
+            expect.objectContaining({ projectId: SECOND_PROJECT.id, offset: 1 }),
+        );
     });
 
     it('opens the detail with every change kind and its recorded state', async () => {
