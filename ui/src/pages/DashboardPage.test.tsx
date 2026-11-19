@@ -469,4 +469,240 @@ describe('DashboardPage', () => {
             '8',
         ]);
     });
+
+    it('reports a failed registry read instead of an empty registry and reads recovery after the retry', async () => {
+        const user = userEvent.setup();
+        ipcMock.listProjects.mockRejectedValueOnce(new Error('the registry cannot be opened'));
+
+        renderPage();
+
+        expect(await screen.findByText(/the registry cannot be opened/)).toBeInTheDocument();
+        expect(screen.getByRole('alert')).toHaveTextContent('Projects could not be read');
+        const retry = screen.getByRole('button', { name: 'Retry' });
+        // A failed read must not masquerade as an empty registry: neither panel
+        // may offer the empty state or its call to action.
+        expect(screen.queryByText('No projects are registered yet.')).not.toBeInTheDocument();
+        expect(
+            screen.queryByText('Register a project to read its recovery readiness.'),
+        ).not.toBeInTheDocument();
+        expect(screen.queryAllByRole('link', { name: 'Open Projects' })).toHaveLength(0);
+        expect(ipcMock.recoveryStatus).not.toHaveBeenCalled();
+
+        await user.click(retry);
+
+        // The retry fills the registry, so a journal read must follow for the
+        // project it selected instead of leaving the widget loading forever.
+        await waitFor(() => expect(ipcMock.recoveryStatus).toHaveBeenCalledWith(PROJECT.id));
+        const recovery = screen.getByRole('region', { name: 'Recovery readiness' });
+        await waitFor(() => expect(definitionValues(recovery)).toContain('/work/demo'));
+        expect(
+            within(recovery).queryByText('Loading recovery readiness…'),
+        ).not.toBeInTheDocument();
+        expect(
+            screen.getByRole('list', { name: 'Registered projects' }),
+        ).toBeInTheDocument();
+    });
+
+    it('starts the journal read as soon as the registry settles and keeps the newest selection', async () => {
+        const user = userEvent.setup();
+        const slowActivity = deferred<ActivityPageDto>();
+        const staleStatus = deferred<RecoveryStatusDto>();
+        let statusCalls = 0;
+        ipcMock.activityPage
+            .mockResolvedValueOnce(page([entry()], 120))
+            .mockImplementationOnce(() => slowActivity.promise);
+        ipcMock.recoveryStatus.mockImplementation((projectId: number) => {
+            if (projectId !== PROJECT.id) {
+                return Promise.resolve(status(projectId));
+            }
+            statusCalls += 1;
+            // The first selection read succeeds; the read the refresh issues for
+            // the same project stays open until the assertions need it.
+            return statusCalls === 1
+                ? Promise.resolve(
+                      status(PROJECT.id, {
+                          applied: 3,
+                          failed: 1,
+                          total: 5,
+                          latestChangeSetId: 42,
+                      }),
+                  )
+                : staleStatus.promise;
+        });
+
+        renderPage();
+        const recovery = await screen.findByRole('region', { name: 'Recovery readiness' });
+        await screen.findByText('120 recorded operations');
+        await waitFor(() => expect(definitionValues(recovery)).toContain('/work/demo'));
+
+        await user.click(screen.getByRole('button', { name: 'Refresh' }));
+
+        // The journal read of the refresh is issued while the activity read is
+        // still in flight: it must not be gated behind the activity response.
+        await waitFor(() => expect(ipcMock.activityPage).toHaveBeenCalledTimes(2));
+        await waitFor(() =>
+            expect(
+                ipcMock.recoveryStatus.mock.calls.filter(
+                    ([id]) => id === PROJECT.id,
+                ),
+            ).toHaveLength(2),
+        );
+
+        // The user changes the selection while the refresh is still in flight.
+        await user.selectOptions(
+            screen.getByLabelText('Project context'),
+            String(SECOND_PROJECT.id),
+        );
+        await waitFor(() =>
+            expect(ipcMock.recoveryStatus).toHaveBeenLastCalledWith(SECOND_PROJECT.id),
+        );
+
+        await act(async () => {
+            slowActivity.resolve(page([entry({ changeSetId: 31 })], 140));
+            await slowActivity.promise;
+        });
+        expect(await screen.findByText('140 recorded operations')).toBeInTheDocument();
+
+        // The late refresh response belongs to the previous selection and must
+        // not replace the payload of the project the widget now shows.
+        await act(async () => {
+            staleStatus.resolve(
+                status(PROJECT.id, { applied: 9, failed: 9, total: 9, latestChangeSetId: 99 }),
+            );
+            await staleStatus.promise;
+        });
+
+        expect(ipcMock.recoveryStatus.mock.calls.at(-1)).toEqual([SECOND_PROJECT.id]);
+        expect(
+            within(recovery).getByLabelText('Project context'),
+        ).toHaveValue(String(SECOND_PROJECT.id));
+        expect(definitionValues(recovery)).toEqual([
+            '/work/second',
+            '0',
+            '—',
+            '0',
+            '0',
+            '0',
+            '0',
+            '0',
+            '0',
+        ]);
+        expect(
+            within(recovery).queryByText('Loading recovery readiness…'),
+        ).not.toBeInTheDocument();
+    });
+
+    it('discards a slow project list that arrives after a newer one', async () => {
+        const user = userEvent.setup();
+        const first = deferred<ProjectSummary[]>();
+        const second = deferred<ProjectSummary[]>();
+        ipcMock.listProjects
+            .mockImplementationOnce(() => first.promise)
+            .mockImplementationOnce(() => second.promise);
+
+        renderPage();
+        expect(await screen.findByText('Loading projects…')).toBeInTheDocument();
+
+        await user.click(screen.getByRole('button', { name: 'Refresh' }));
+        await waitFor(() => expect(ipcMock.listProjects).toHaveBeenCalledTimes(2));
+
+        await act(async () => {
+            second.resolve([SECOND_PROJECT]);
+            await second.promise;
+        });
+        const projects = await screen.findByRole('list', { name: 'Registered projects' });
+        expect(within(projects).getByText('second')).toBeInTheDocument();
+
+        // The older response arrives last and must not repopulate the registry.
+        await act(async () => {
+            first.resolve([PROJECT]);
+            await first.promise;
+        });
+
+        expect(within(projects).getAllByRole('listitem')).toHaveLength(1);
+        expect(within(projects).queryByText('demo')).not.toBeInTheDocument();
+        expect(
+            screen.getByLabelText('Project context'),
+        ).toHaveValue(String(SECOND_PROJECT.id));
+        expect(ipcMock.recoveryStatus).toHaveBeenLastCalledWith(SECOND_PROJECT.id);
+    });
+
+    it('keeps the project selection across a refresh and re-reads its journal', async () => {
+        const user = userEvent.setup();
+        const registry = deferred<ProjectSummary[]>();
+        ipcMock.listProjects
+            .mockResolvedValueOnce([PROJECT, SECOND_PROJECT])
+            .mockImplementationOnce(() => registry.promise);
+
+        renderPage();
+        await screen.findByText('120 recorded operations');
+
+        await user.selectOptions(
+            screen.getByLabelText('Project context'),
+            String(SECOND_PROJECT.id),
+        );
+        await waitFor(() =>
+            expect(ipcMock.recoveryStatus).toHaveBeenLastCalledWith(SECOND_PROJECT.id),
+        );
+
+        await user.click(screen.getByRole('button', { name: 'Refresh' }));
+        await waitFor(() => expect(ipcMock.listProjects).toHaveBeenCalledTimes(2));
+
+        await act(async () => {
+            registry.resolve([PROJECT, SECOND_PROJECT]);
+            await registry.promise;
+        });
+
+        // The refresh must compare against the current selection, not against
+        // the value captured when the read started.
+        const select = screen.getByLabelText('Project context');
+        await waitFor(() => expect(select).toHaveValue(String(SECOND_PROJECT.id)));
+        // One read for the selection change, one for the completed refresh.
+        await waitFor(() =>
+            expect(
+                ipcMock.recoveryStatus.mock.calls.filter(
+                    ([id]) => id === SECOND_PROJECT.id,
+                ),
+            ).toHaveLength(2),
+        );
+        expect(ipcMock.recoveryStatus).toHaveBeenLastCalledWith(SECOND_PROJECT.id);
+        expect(ipcMock.recoveryHistory).toHaveBeenLastCalledWith(
+            SECOND_PROJECT.id,
+            DASHBOARD_HISTORY_LIMIT,
+        );
+    });
+
+    it('clears the journal state when the selected project disappears', async () => {
+        const user = userEvent.setup();
+        const pending = deferred<RecoveryStatusDto>();
+        ipcMock.listProjects.mockResolvedValueOnce([PROJECT]).mockResolvedValueOnce([]);
+        ipcMock.recoveryStatus.mockImplementationOnce(() => pending.promise);
+
+        renderPage();
+        const recovery = await screen.findByRole('region', { name: 'Recovery readiness' });
+        await waitFor(() => expect(ipcMock.recoveryStatus).toHaveBeenCalledTimes(1));
+        expect(screen.getByText('Loading recovery readiness…')).toBeInTheDocument();
+
+        await user.click(screen.getByRole('button', { name: 'Refresh' }));
+
+        // The last project is gone, so the widget falls back to the empty state.
+        expect(
+            await screen.findByText('Register a project to read its recovery readiness.'),
+        ).toBeInTheDocument();
+        expect(screen.queryByText('Loading recovery readiness…')).not.toBeInTheDocument();
+
+        // The late response of the removed project must not resurrect the
+        // payload or the loader.
+        await act(async () => {
+            pending.resolve(status(PROJECT.id, { applied: 4, total: 4 }));
+            await pending.promise;
+        });
+
+        expect(within(recovery).queryAllByRole('definition')).toHaveLength(0);
+        expect(
+            screen.getByText('Register a project to read its recovery readiness.'),
+        ).toBeInTheDocument();
+        expect(screen.queryByText('Loading recovery readiness…')).not.toBeInTheDocument();
+        expect(ipcMock.recoveryStatus).toHaveBeenCalledTimes(1);
+    });
 });

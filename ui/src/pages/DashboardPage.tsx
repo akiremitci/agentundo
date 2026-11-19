@@ -176,6 +176,16 @@ export function DashboardPage() {
     const [activity, setActivity] = useState<ActivityViewState>(INITIAL_ACTIVITY);
     const [projectId, setProjectId] = useState<number | null>(null);
     const [recovery, setRecovery] = useState<RecoveryViewState | null>(null);
+    /**
+     * Counter of completed registry reads.
+     *
+     * A refresh must re-read the journal even when the selection survives it,
+     * and the journal read is driven by the effect on `projectId`. Bumping this
+     * counter in the same update as the selection makes that effect re-run
+     * exactly once per registry read, and never for a project that is not
+     * selected any more.
+     */
+    const [recoveryEpoch, setRecoveryEpoch] = useState(0);
     /** Set while a user-triggered refresh runs, so the button can report it. */
     const [refreshing, setRefreshing] = useState(false);
 
@@ -212,7 +222,10 @@ export function DashboardPage() {
             setProjects(list);
             const next = pickDashboardProject(list, projectIdRef.current);
             projectIdRef.current = next;
+            // The selection and the epoch change in one update, so the recovery
+            // effect runs once for `next` instead of once per state variable.
             setProjectId(next);
+            setRecoveryEpoch((current) => current + 1);
             return next;
         } catch (cause) {
             if (projectsRequestRef.current !== request) {
@@ -307,23 +320,38 @@ export function DashboardPage() {
     }, []);
 
     /**
-     * Re-reads every widget.
+     * Reads the journal of the selected project.
      *
-     * The registry read comes first because it decides which project the
-     * recovery widget describes; the activity read is independent and runs in
-     * the same round trip.
+     * Every selection change and every completed registry read (through
+     * `recoveryEpoch`) starts exactly one read for the project that is selected
+     * at that moment. Because the read is issued from the committed selection
+     * instead of from the code path that changed it, no read can ever be issued
+     * for a previous selection, and the widget always ends on the payload of the
+     * project it shows.
      */
-    const refreshAll = useCallback(async () => {
-        const [nextProjectId] = await Promise.all([loadProjects(), loadActivity()]);
-        if (nextProjectId === null) {
+    useEffect(() => {
+        if (projectId === null) {
             // Nothing to describe: invalidate any in-flight journal read so it
             // cannot repopulate the widget for a project that is gone.
             recoveryRequestRef.current += 1;
             setRecovery(null);
             return;
         }
-        await loadRecovery(nextProjectId);
-    }, [loadActivity, loadProjects, loadRecovery]);
+        void loadRecovery(projectId);
+    }, [projectId, recoveryEpoch, loadRecovery]);
+
+    /**
+     * Re-reads the registry and the activity summary.
+     *
+     * The journal read is deliberately not dispatched here: it follows the
+     * selection through the effect above, so it cannot be issued for a project
+     * the selection no longer points at, and it starts as soon as the registry
+     * read settles instead of waiting for the activity read. The activity read
+     * is independent and runs in the same round trip.
+     */
+    const refreshAll = useCallback(async () => {
+        await Promise.all([loadProjects(), loadActivity()]);
+    }, [loadActivity, loadProjects]);
 
     useEffect(() => {
         void refreshAll();
@@ -343,9 +371,10 @@ export function DashboardPage() {
         if (!Number.isInteger(next) || next <= 0) {
             return;
         }
+        // The journal read follows `projectId` through the effect above, so the
+        // selection is the only thing to update here.
         projectIdRef.current = next;
         setProjectId(next);
-        void loadRecovery(next);
     };
 
     const projectNames = new Map(projects.map((project) => [project.id, project.name]));
@@ -353,8 +382,10 @@ export function DashboardPage() {
     const selectedProject =
         projectId === null ? null : (projects.find((project) => project.id === projectId) ?? null);
 
-    // A payload is only usable for the project it was read for; a mismatch
-    // means the read for the new selection has not started rendering yet.
+    // A payload is only usable for the project it was read for. A missing view
+    // for a selected project means the read driven by the effect above is
+    // scheduled or in flight, so showing the loader is accurate rather than a
+    // dead end: no code path changes the selection without dispatching a read.
     const recoveryView =
         projectId !== null && recovery !== null && recovery.projectId === projectId
             ? recovery
@@ -363,6 +394,14 @@ export function DashboardPage() {
     const recoveryHistory = recoveryView?.history ?? [];
     const recoveryLoading =
         projectId !== null && (recoveryView === null || recoveryView.loading);
+
+    /**
+     * Whether the registry read failed without a previously read list to show.
+     *
+     * The failure is reported instead of the empty state, so a failed read can
+     * never masquerade as an empty registry.
+     */
+    const projectsUnavailable = projectsError !== null && projects.length === 0;
 
     const activityPreview = previewRows(activity.entries);
     const recoveryPreview = previewRows(recoveryHistory);
@@ -433,7 +472,7 @@ export function DashboardPage() {
                         <p className="recovery-empty" role="status">
                             {t('dashboard.projectsLoading')}
                         </p>
-                    ) : projects.length === 0 ? (
+                    ) : projectsUnavailable ? null : projects.length === 0 ? (
                         <div className="recovery-empty-card">
                             <p>{t('dashboard.projectsEmpty')}</p>
                             <p className="recovery-panel__hint">
@@ -621,7 +660,7 @@ export function DashboardPage() {
                         <p className="recovery-empty" role="status">
                             {t('dashboard.recoveryLoading')}
                         </p>
-                    ) : projects.length === 0 ? (
+                    ) : projectsUnavailable ? null : projects.length === 0 ? (
                         <div className="recovery-empty-card">
                             <p>{t('dashboard.recoveryNoProject')}</p>
                             <div className="recovery-actions">
