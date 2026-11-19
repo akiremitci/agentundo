@@ -66,13 +66,20 @@ commit `d7b3447`. The items below are what remains open after that close-out.
 | P32-11 | NIT | OPEN | Stale `handOverDropped` note after a selection | desktop-engineer |
 | P32-12 | NIT | ACCEPTED | `previewDisabled` omits `projectsLoading` | desktop-engineer |
 | P32-13 | NIT | CLOSED (2026-11-18) | `N-7` reference unaccounted for in this section | ai-engineer/docs |
+| P33-1 | NIT | OPEN | Dashboard refresh flashes "Loading projects…" over rows | desktop-engineer |
+| P33-2 | NIT | OPEN | Unreachable `recoveryView === null` error branch | desktop-engineer |
+| P33-3 | NIT | OPEN | "N registered" badge counts active projects only | desktop-engineer |
+| P33-4 | NIT | OPEN | Synchronous assertions after an unrelated `findBy` | desktop-engineer |
+| P33-5 | NIT | OPEN | Turkish `dashboard.*` values unpinned; terse wording | desktop-engineer |
+| P33-6 | NIT | OPEN | Bare `#<id>` for a soft-removed project's activity rows | desktop-engineer |
+| P33-7 | NIT | OPEN | Non-focusable scroll container in the project list | desktop-engineer |
 
-The `P31-*` rows come from the P3-1 review and the `P32-*` rows from the P3-2
-review (see the last two sections). The two MINOR items from the P3-1 review that
-were scheduled work rather than debt (`P31-S1`, `P31-S2`) are now CLOSED; they stay
-recorded in their own subsection there for traceability instead of being deleted.
-The `fix-round` rows `P32-9`..`P32-13` were added by the review of that fix
-round.
+The `P31-*` rows come from the P3-1 review, the `P32-*` rows from the P3-2 review,
+and the `P33-*` rows from the P3-3 review (see the last three sections). The two
+MINOR items from the P3-1 review that were scheduled work rather than debt
+(`P31-S1`, `P31-S2`) are now CLOSED; they stay recorded in their own subsection
+there for traceability instead of being deleted. The `fix-round` rows
+`P32-9`..`P32-13` were added by the review of that fix round.
 
 ## Windows — open items
 
@@ -317,3 +324,25 @@ foreign session scope). M-1/M-5/M-6/M-7/M-8 shipped in `b1f1f61` (merged
 | P32-11 | fix-round | NIT | OPEN | `ui/src/pages/RecoveryPage.tsx` (~:416-420): the `handOverDropped` note is never reset, so its closing sentence stays visible and stale after the user has chosen a project and scope. Exit: clear the note once a selection exists. |
 | P32-12 | fix-round | NIT | ACCEPTED | `ui/src/pages/RecoveryPage.tsx` (~:391-392): `previewDisabled` omits `projectsLoading`, so Preview is briefly actionable between mount and the first registry read. The route pair is self-consistent and only `recovery_plan` (a read/plan call) can fire, so nothing is written. Accepted; add `projectsLoading` only if it costs nothing. |
 | P32-13 | fix-round | NIT | CLOSED (2026-11-18) | The section stated `N-*` references are open debt while the table mapped N-1..N-6 and N-8, leaving N-7 unaccounted for. Closed by this register update: the `N-7` clause in the section preamble records that N-7 was register maintenance (closing P31-S1/S2 and narrowing P31-3), already satisfied in the P3-1 section. |
+
+## P3-3 review findings (recorded 2026-11-19)
+
+The independent review of the Dashboard slice (range `03168bc..3d4d947`) returned
+one MAJOR and three MINOR findings plus seven NITs. `MAJOR-1` (a stuck recovery
+loading state) and `MINOR-2`/`MINOR-3`/`MINOR-4` were addressed in a separate fix
+round, so they are not registered as debt here; they are referenced by id only for
+traceability. The NITs carried no per-item review ids, so the `Review ref` column
+records provenance only. Owners are recorded in the register summary above.
+
+None of these items affects data safety or recovery correctness. They are UI
+flicker, dead code, wording, test-wait robustness, and accessibility polish.
+
+| Id | Review ref | Severity | Status | Item |
+| --- | --- | --- | --- | --- |
+| P33-1 | P3-3 review | NIT | OPEN | `ui/src/pages/DashboardPage.tsx` (~:409-413, :432): pressing Refresh replaces the project list with "Loading projects…" and hides the count badge — the same flicker class as P31-6. Exit: guard with `loading && projects.length === 0`. |
+| P33-2 | P3-3 review | NIT | OPEN | `ui/src/pages/DashboardPage.tsx` (~:653): the `recoveryView === null` clause in the error branch is unreachable (defensive dead code). Exit: remove it, or document why it is kept. |
+| P33-3 | P3-3 review | NIT | OPEN | `ui/src/pages/DashboardPage.tsx` (~:410-412): the badge counts active projects (`listProjects` is active-only) but reads "N registered"; with soft-removed projects the true registry total is larger. Wording only. Exit: align the label with what is counted. |
+| P33-4 | P3-3 review | NIT | OPEN | `ui/src/pages/DashboardPage.test.tsx` (~:355, :371): assertions on recovery definitions run synchronously (`getBy`/`definitionValues`) right after an unrelated `findBy`, relying on microtask flush. Exit: `findBy`-based waits to remove the flake risk. |
+| P33-5 | P3-3 review | NIT | OPEN | Turkish `dashboard.*` values are unpinned (the i18n test compares key sets only, the same mechanism as P31-2/P32-8), and "En yeni 5 / 120" is terse. Exit: pin the Turkish values and/or improve the wording. |
+| P33-6 | P3-3 review | NIT | OPEN | `ui/src/pages/DashboardPage.tsx` (~:568-570): activity rows of a soft-removed project render a bare `#<id>` instead of a name. Exit: a "(removed)" suffix or a similar honest label. |
+| P33-7 | P3-3 review | NIT | OPEN | `ui/src/pages/DashboardPage.tsx` (~:450-453) and `ui/src/styles/global.css` `.dashboard-project-list`: the `max-height: 16rem` scroll container is not keyboard focusable; only matters with many projects. Exit: make the container focusable. |
