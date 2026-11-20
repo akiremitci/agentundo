@@ -269,6 +269,8 @@ export const en = {
         loading: 'Loading…',
         loadingProjects: 'Loading projects…',
         errorTitle: 'Something went wrong',
+        projectsErrorTitle: 'Project list could not be read',
+        projectErrorTitle: 'Project recovery data could not be read',
         dismissError: 'Dismiss',
         statusTitle: 'Journal status',
         statusPlanned: 'Planned',
@@ -346,6 +348,8 @@ export const en = {
         safetySnapshotsNone: 'No safety snapshots were needed.',
         historyTitle: 'Recovery history',
         historyEmpty: 'No recovery operations have been journaled for this project yet.',
+        historyLoadFailed:
+            'The recovery history could not be read, so no operations are shown.',
         historyId: 'ID',
         historyKind: 'Kind',
         historyStatus: 'Status',
