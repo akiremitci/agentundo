@@ -73,13 +73,21 @@ commit `d7b3447`. The items below are what remains open after that close-out.
 | P33-5 | NIT | OPEN | Turkish `dashboard.*` values unpinned; terse wording | desktop-engineer |
 | P33-6 | NIT | OPEN | Bare `#<id>` for a soft-removed project's activity rows | desktop-engineer |
 | P33-7 | NIT | OPEN | Non-focusable scroll container in the project list | desktop-engineer |
+| P33-8 | MINOR | OPEN | Failed registry refresh does not re-read the recovery journal | desktop-engineer |
+| P33-9 | NIT | OPEN | Refresh button reports done while the journal read is in flight | desktop-engineer |
+| P33-10 | NIT | OPEN | `projectsUnavailable` cannot tell "never read" from an empty registry | desktop-engineer |
+| P33-11 | NIT | OPEN | Null-project recovery guard is defence-in-depth and untestable | desktop-engineer |
+| P33-12 | NIT | OPEN | `recoveryEpoch` doc says "completed", should say "successful" | desktop-engineer |
+| P33-13 | NIT | OPEN | Dead nullable return of `loadProjects` | desktop-engineer |
+| P33-14 | NIT | CLOSED (2026-11-19) | P3-3 section's review-ref provenance corrected | ai-engineer/docs |
 
 The `P31-*` rows come from the P3-1 review, the `P32-*` rows from the P3-2 review,
 and the `P33-*` rows from the P3-3 review (see the last three sections). The two
 MINOR items from the P3-1 review that were scheduled work rather than debt
 (`P31-S1`, `P31-S2`) are now CLOSED; they stay recorded in their own subsection
 there for traceability instead of being deleted. The `fix-round` rows
-`P32-9`..`P32-13` were added by the review of that fix round.
+`P32-9`..`P32-13` were added by the review of that fix round, and the seven newest
+rows by the re-review of the P3-3 fix round (range `33adc01..1bd95a3`).
 
 ## Windows — open items
 
@@ -331,11 +339,18 @@ The independent review of the Dashboard slice (range `03168bc..3d4d947`) returne
 one MAJOR and three MINOR findings plus seven NITs. `MAJOR-1` (a stuck recovery
 loading state) and `MINOR-2`/`MINOR-3`/`MINOR-4` were addressed in a separate fix
 round, so they are not registered as debt here; they are referenced by id only for
-traceability. The NITs carried no per-item review ids, so the `Review ref` column
-records provenance only. Owners are recorded in the register summary above.
+traceability. That fix round was then re-reviewed as an independent pass (range
+`33adc01..1bd95a3`): it found no BLOCKER and no MAJOR, and verified every targeted
+item FIXED with mutation-tested tests; it left one new MINOR and six NITs, which are
+the seven newest rows below. The original review's NITs carried no per-item
+review ids, so for `P33-1`..`P33-7` the `Review ref` column records provenance only;
+the re-review mapped its findings 1:1 in review order, so the cells of its seven
+rows record `MINOR-1` and `NIT-1`..`NIT-6` respectively. Owners are recorded in the
+register summary above.
 
 None of these items affects data safety or recovery correctness. They are UI
-flicker, dead code, wording, test-wait robustness, and accessibility polish.
+flicker, dead code, wording, test-wait robustness, accessibility polish, and
+refresh-completeness details.
 
 | Id | Review ref | Severity | Status | Item |
 | --- | --- | --- | --- | --- |
@@ -346,3 +361,10 @@ flicker, dead code, wording, test-wait robustness, and accessibility polish.
 | P33-5 | P3-3 review | NIT | OPEN | Turkish `dashboard.*` values are unpinned (the i18n test compares key sets only, the same mechanism as P31-2/P32-8), and "En yeni 5 / 120" is terse. Exit: pin the Turkish values and/or improve the wording. |
 | P33-6 | P3-3 review | NIT | OPEN | `ui/src/pages/DashboardPage.tsx` (~:568-570): activity rows of a soft-removed project render a bare `#<id>` instead of a name. Exit: a "(removed)" suffix or a similar honest label. |
 | P33-7 | P3-3 review | NIT | OPEN | `ui/src/pages/DashboardPage.tsx` (~:450-453) and `ui/src/styles/global.css` `.dashboard-project-list`: the `max-height: 16rem` scroll container is not keyboard focusable; only matters with many projects. Exit: make the container focusable. |
+| P33-8 | MINOR-1 | MINOR | OPEN | `ui/src/pages/DashboardPage.tsx` `refreshAll` (~:352-354) and the `loadProjects` failure path (~:230-242): when a refresh's `listProjects` fails after a successful first load, `recoveryEpoch` is not bumped (it is only bumped on success), so the journal is not re-read and the widget keeps showing data nobody re-read, with only the alert/Retry as signal. Not a dead end, since the next successful read re-reads. Exit: bump the epoch in the catch path, or accept deliberately and document that a failed registry read does not re-read the journal. |
+| P33-9 | NIT-1 | NIT | OPEN | `ui/src/pages/DashboardPage.tsx` (~:360-367): the Refresh button's `refreshing`/`aria-busy` state now releases when registry and activity settle, while the journal read dispatched by the effect may still be in flight, so the button reports done while one widget still shows its own loader. Cosmetic. |
+| P33-10 | NIT-2 | NIT | OPEN | `ui/src/pages/DashboardPage.tsx` `projectsUnavailable` (~:404, :475, :663) cannot distinguish "never read" from "read an empty registry": after an empty registry followed by a failed refresh the empty-state card and both "Open Projects" CTAs disappear, leaving only the alert and Retry. An intended trade of the `MINOR-2` fix, and `/projects` stays reachable via shell nav. Exit: a `projectsLoaded` flag to avoid the information loss. |
+| P33-11 | NIT-3 | NIT | OPEN | `ui/src/pages/DashboardPage.tsx` null-project branch (~:333-339): mutation analysis proved deleting the whole branch (`recoveryRequestRef` bump plus `setRecovery(null)`) keeps all 15 tests green — the protection is defence-in-depth and unobservable in RTL because `recoveryView`/`recoveryLoading` are already gated on `projectId`. Exit: a code comment (or this row) stating the branch is intentionally untestable, so a future refactor does not remove it silently. |
+| P33-12 | NIT-4 | NIT | OPEN | `ui/src/pages/DashboardPage.tsx` (~:179-188): the `recoveryEpoch` doc comment says "Counter of completed registry reads" but only successful reads bump it. Exit: reword it to "successful". |
+| P33-13 | NIT-5 | NIT | OPEN | `ui/src/pages/DashboardPage.tsx` (~:212): `loadProjects` still declares a promise of a nullable number although no caller consumes the return value (dead return; same class as P33-2). Exit: narrow it to `Promise<void>`. |
+| P33-14 | NIT-6 | NIT | CLOSED (2026-11-19) | This section's preamble claimed the NITs carried no per-item review ids, yet the fix-round re-review mapped its findings 1:1 in review order. Closed by this register update: the preamble now states the re-review range and the 1:1 mapping, and the `Review ref` cells carry the re-review ids, so the column is honest. |
