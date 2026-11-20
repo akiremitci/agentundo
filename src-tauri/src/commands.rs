@@ -8,7 +8,7 @@
 use std::path::PathBuf;
 
 use agentundo_core::{CoreError, Project, ProjectId, ProjectName, ProjectRepository};
-use agentundo_storage::Storage;
+use agentundo_storage::{DataPaths, Storage};
 use serde::Serialize;
 
 use crate::state::AppState;
@@ -25,6 +25,20 @@ pub struct AppVersionInfo {
     pub version: String,
     /// Version of the embedded Tauri runtime.
     pub tauri_version: String,
+}
+
+/// Read-only view of the data directory used by the Settings screen.
+///
+/// The payload deliberately reports the path and its existence only: it never
+/// exposes the database file, its schema or any recorded content, and resolving
+/// it does not create the directory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StorageInfoDto {
+    /// Absolute path of the AgentUndo data directory as resolved from the environment.
+    pub data_dir: String,
+    /// Whether the data directory currently exists on disk.
+    pub exists: bool,
 }
 
 /// Serialisable projection of a registered project.
@@ -66,6 +80,36 @@ pub fn app_version(app: tauri::AppHandle) -> AppVersionInfo {
         name: package.name.clone(),
         version: package.version.to_string(),
         tauri_version: tauri::VERSION.to_string(),
+    }
+}
+
+/// Reports the resolved data directory and whether it exists on disk.
+///
+/// This is a pure read: the directory is resolved from the environment and
+/// stat'ed, but the storage is never opened and `ensure_created()` is never
+/// called, so asking the Settings screen for the location cannot create a
+/// directory or touch SQLite.
+///
+/// The command is synchronous on purpose. Unlike the activity commands it runs
+/// no database query, only an environment lookup and a single `stat`, so the
+/// work is too small to justify handing it to the async runtime.
+#[tauri::command]
+pub fn storage_info() -> Result<StorageInfoDto, String> {
+    let paths = DataPaths::resolve()
+        .map_err(|error| format!("cannot resolve the AgentUndo data directory: {error}"))?;
+
+    Ok(storage_info_for(&paths))
+}
+
+/// Builds the storage info payload from already resolved paths.
+///
+/// Kept separate from the command so the read-only behaviour can be tested
+/// without mutating global process environment.
+fn storage_info_for(paths: &DataPaths) -> StorageInfoDto {
+    let root = paths.root();
+    StorageInfoDto {
+        data_dir: root.to_string_lossy().into_owned(),
+        exists: root.exists(),
     }
 }
 
@@ -391,5 +435,55 @@ mod tests {
         assert_eq!(json["version"], "0.1.0-alpha");
         assert_eq!(json["tauriVersion"], "2.12.5");
         assert!(json.get("tauri_version").is_none());
+    }
+
+    #[test]
+    fn storage_info_uses_the_frontend_field_names() {
+        let json = serde_json::to_value(StorageInfoDto {
+            data_dir: "/tmp/agentundo".to_owned(),
+            exists: true,
+        })
+        .expect("serialises");
+
+        // The exact key set is pinned: adding a field to the DTO must fail here
+        // so the TypeScript contract cannot drift silently.
+        let mut keys: Vec<&str> = json
+            .as_object()
+            .expect("the payload is an object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["dataDir", "exists"]);
+
+        assert_eq!(json["dataDir"], "/tmp/agentundo");
+        assert_eq!(json["exists"], true);
+        assert!(json.get("data_dir").is_none());
+    }
+
+    #[test]
+    fn storage_info_reports_the_data_directory_without_creating_it() {
+        let temp = TestRoot::new("storage-info");
+        let data_dir = temp.path.join("data");
+        let paths = DataPaths::from_root(&data_dir).expect("data paths");
+
+        let missing = storage_info_for(&paths);
+        assert_eq!(missing.data_dir, data_dir.to_string_lossy().into_owned());
+        assert!(!missing.exists);
+        // The read-only contract: resolving and stat'ing the path must never
+        // create the directory, the blob folder or the database file.
+        assert!(
+            !data_dir.exists(),
+            "storage_info must not create the data directory"
+        );
+
+        fs::create_dir_all(&data_dir).expect("creates the data directory");
+        let present = storage_info_for(&paths);
+        assert_eq!(present.data_dir, data_dir.to_string_lossy().into_owned());
+        assert!(present.exists);
+        assert!(
+            !paths.database_path().exists(),
+            "storage_info must not open the database"
+        );
     }
 }
