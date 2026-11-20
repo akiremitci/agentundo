@@ -80,14 +80,25 @@ commit `d7b3447`. The items below are what remains open after that close-out.
 | P33-12 | NIT | OPEN | `recoveryEpoch` doc says "completed", should say "successful" | desktop-engineer |
 | P33-13 | NIT | OPEN | Dead nullable return of `loadProjects` | desktop-engineer |
 | P33-14 | NIT | CLOSED (2026-11-19) | P3-3 section's review-ref provenance corrected | ai-engineer/docs |
+| P34-1 | MINOR | OPEN | `handleCrashRecover` lacks a monotonic request token | desktop-engineer |
+| P34-2 | MINOR | OPEN | "Newest request only" `finally` guards unpinned by tests | desktop-engineer |
+| P34-3 | NIT | OPEN | Stale `handOverDropped` note after auto-selection | desktop-engineer |
+| P34-4 | NIT | OPEN | `projectError` cleared one frame before the guarded commit | desktop-engineer |
+| P34-5 | NIT | OPEN | Reload button is a no-op for one frame with no project | desktop-engineer |
+| P34-6 | NIT | ACCEPTED | Apply outcome notice lost when switching mid-apply | desktop-engineer |
+| P34-7 | NIT | OPEN | Refresh performs a redundant third bundle read | desktop-engineer |
+| P34-8 | NIT | ACCEPTED | Error alerts have Retry but no Dismiss | desktop-engineer |
+| P34-9 | NIT | OPEN | Registry-driven selection keeps the previous plan preview | desktop-engineer |
 
 The `P31-*` rows come from the P3-1 review, the `P32-*` rows from the P3-2 review,
-and the `P33-*` rows from the P3-3 review (see the last three sections). The two
-MINOR items from the P3-1 review that were scheduled work rather than debt
-(`P31-S1`, `P31-S2`) are now CLOSED; they stay recorded in their own subsection
-there for traceability instead of being deleted. The `fix-round` rows
-`P32-9`..`P32-13` were added by the review of that fix round, and the seven newest
-rows by the re-review of the P3-3 fix round (range `33adc01..1bd95a3`).
+the `P33-*` rows from the P3-3 review, and the `P34-*` rows from the P3-4 review
+(see the last four sections). The two MINOR items from the P3-1 review that were
+scheduled work rather than debt (`P31-S1`, `P31-S2`) are now CLOSED; they stay
+recorded in their own subsection there for traceability instead of being deleted.
+The `fix-round` rows `P32-9`..`P32-13` were added by the review of that fix round,
+the seven `P33-8`..`P33-14` rows by the re-review of the P3-3 fix round (range
+`33adc01..1bd95a3`), and the nine `P34-*` rows by the P3-4 review (range
+`7c3bebc..eed44a0`).
 
 ## Windows — open items
 
@@ -368,3 +379,34 @@ refresh-completeness details.
 | P33-12 | NIT-4 | NIT | OPEN | `ui/src/pages/DashboardPage.tsx` (~:179-188): the `recoveryEpoch` doc comment says "Counter of completed registry reads" but only successful reads bump it. Exit: reword it to "successful". |
 | P33-13 | NIT-5 | NIT | OPEN | `ui/src/pages/DashboardPage.tsx` (~:212): `loadProjects` still declares a promise of a nullable number although no caller consumes the return value (dead return; same class as P33-2). Exit: narrow it to `Promise<void>`. |
 | P33-14 | NIT-6 | NIT | CLOSED (2026-11-19) | This section's preamble claimed the NITs carried no per-item review ids, yet the fix-round re-review mapped its findings 1:1 in review order. Closed by this register update: the preamble now states the re-review range and the 1:1 mapping, and the `Review ref` cells carry the re-review ids, so the column is honest. |
+
+## P3-4 review findings (recorded 2026-11-20)
+
+The independent review of the P3-4 Recovery UX slice (range `7c3bebc..eed44a0`)
+returned no BLOCKER and no MAJOR. The gates were confirmed at 384 Rust and 160 UI
+tests, and scope items 2-6 were PASS while item 1 was PARTIAL. Plan/apply safety
+semantics were verified unchanged: the fingerprint check, the confirm flow, the
+resolution handling, and the `stalePlan` path are byte-equivalent to the reviewed
+baseline. The rows below are the residual findings of that review.
+
+The review mapped its findings 1:1 in review order, so for the first eight rows the
+`Review ref` column carries the review's own `MINOR-*`/`NIT-*` ids; the final row is
+a pre-existing defect surfaced by this review and carries provenance only. The two
+MINOR findings were deliberately recorded as debt rather than fixed in a further
+round, per the user's instruction to close P3-4 once no BLOCKER or MAJOR remains.
+Owners are recorded in the register summary above.
+
+None of these items affects data safety or recovery correctness. They are request
+race hardening, test coverage of existing guards, refresh economy, and UI polish.
+
+| Id | Review ref | Severity | Status | Item |
+| --- | --- | --- | --- | --- |
+| P34-1 | MINOR-1 | MINOR | OPEN | `ui/src/pages/RecoveryPage.tsx` (~:499-522): `handleCrashRecover` is the only async path without a monotonic request token; it checks project identity only, so a late `loadProjectBundle(id)` follow-up can overwrite a newer read of the same project and lose the "newest wins" property. No cross-project render and no stranded flag (the button is disabled while crashing and the clear is unconditional), so the impact is a stale same-project read. Exit: add a `crashRequestRef` token like the other paths. |
+| P34-2 | MINOR-2 | MINOR | OPEN | The "only the newest request may clear the busy flag" `finally` guards (`projectsRequestRef`, `projectRequestRef`, `planRequestRef`, `applyRequestRef` matched clears, `RecoveryPage.tsx` ~:295-299, :329-333, :421-427, :492-496) are not pinned by any test: mutating them to unconditional clears keeps all 22 page tests green, so the P3-2 `M-1` failure mode (a stale `finally` hiding a live spinner) can regress silently. The `bundleView` payload-identity guard is likewise unpinned defence-in-depth. Exit: a test that fails when a stale `finally` clears a newer attempt's flag (needs a deferred dual-attempt harness). |
+| P34-3 | NIT-1 | NIT | OPEN | `ui/src/pages/RecoveryPage.tsx` (~:281-287, :354-383): the `handOverDropped` note is cleared only in user handlers, so after the automatic selection of `list[0]` the screen shows a selected project and a ready scope while the "hand-over was cleared" note persists until the first interaction. The sentence stays true but is stale (same class as P32-11). Exit: clear the note when the auto-selection completes too. |
+| P34-4 | NIT-2 | NIT | OPEN | `ui/src/pages/RecoveryPage.tsx` (~:306): `projectError` is cleared at the start of the read inside the effect, so one painted frame can show project B selected next to project A's error text. Exit: clear the error in the guarded commit path instead. |
+| P34-5 | NIT-3 | NIT | OPEN | `ui/src/pages/RecoveryPage.tsx` (~:846-853): the Reload button inside the `projectError` alert is a no-op for one frame when `projectId === null`. Exit: disable or hide it in that state. |
+| P34-6 | NIT-4 | NIT | ACCEPTED | `ui/src/pages/RecoveryPage.tsx` (~:459-461): switching projects mid-apply early-returns, so the apply success/outcome notice is never shown even though the write happened and is journaled (the journal is authoritative and a refresh reveals it). Self-reported by the reviewer. Exit: optional — attach the outcome by operation id instead of by selection. |
+| P34-7 | NIT-5 | NIT | OPEN | `ui/src/pages/RecoveryPage.tsx` (~:818-826): Refresh now reads the registry and the journal bundle, and a registry-driven re-selection can trigger a third read. Correct by request tokens, but the extra IPC is redundant. Exit: skip the direct bundle read when the registry read already re-selected. |
+| P34-8 | NIT-6 | NIT | ACCEPTED | `ui/src/pages/RecoveryPage.tsx` (~:586-604, :836-856): the `projectsError`/`projectError` alerts offer Retry but no Dismiss, so the dismiss affordance of the old aggregated banner is gone. Consistent with the rule that a failed read must stay visible. Accepted; add Dismiss only if it cannot hide a failure permanently. |
+| P34-9 | P3-4 review | NIT | OPEN | `ui/src/pages/RecoveryPage.tsx` (~:287): a registry-driven project change (`loadProjects` setting `projectId`) does not call `resetPlan()`, so a previous project's plan preview or `crashResult` can stay on screen until the next user action; the backend fingerprint is the only guard and Apply refuses. Pre-existing — surfaced by this review, not introduced by the slice. Exit: reset the plan when the selection changes from the registry path. |
