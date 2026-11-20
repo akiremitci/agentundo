@@ -7,7 +7,9 @@
  * Description: Component tests for the recovery screen against a mocked IPC layer
  */
 
-import { render, screen, waitFor } from '@testing-library/react';
+import { StrictMode } from 'react';
+
+import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -47,6 +49,31 @@ const PROJECT: ProjectSummary = {
     createdAt: '2026-01-01T00:00:00.000Z',
     updatedAt: '2026-01-01T00:00:00.000Z',
 };
+
+const SECOND_PROJECT: ProjectSummary = {
+    id: 2,
+    name: 'second',
+    root: '/work/second',
+    createdAt: '2026-02-01T00:00:00.000Z',
+    updatedAt: '2026-02-01T00:00:00.000Z',
+};
+
+/** A promise whose settlement the test controls. */
+interface Deferred<T> {
+    readonly promise: Promise<T>;
+    resolve: (value: T) => void;
+    reject: (cause: unknown) => void;
+}
+
+function deferred<T>(): Deferred<T> {
+    let resolve: (value: T) => void = () => undefined;
+    let reject: (cause: unknown) => void = () => undefined;
+    const promise = new Promise<T>((resolvePromise, rejectPromise) => {
+        resolve = resolvePromise;
+        reject = rejectPromise;
+    });
+    return { promise, resolve, reject };
+}
 
 const FINGERPRINT = 'sha256:0123456789abcdef';
 
@@ -143,6 +170,26 @@ function renderPage(entry = '/recovery') {
                 <RecoveryPage />
             </MemoryRouter>
         </I18nProvider>,
+    );
+}
+
+/**
+ * Renders the screen the way the application mounts it.
+ *
+ * The real shell uses `StrictMode`, which deliberately runs every mount effect
+ * twice. That is exactly the "mount + refresh" overlap the request-token guards
+ * have to survive, so the race tests use the same wrapper instead of inventing
+ * a state the application can never reach.
+ */
+function renderPageStrict() {
+    return render(
+        <StrictMode>
+            <I18nProvider initialLocale="en">
+                <MemoryRouter initialEntries={['/recovery']}>
+                    <RecoveryPage />
+                </MemoryRouter>
+            </I18nProvider>
+        </StrictMode>,
     );
 }
 
@@ -427,5 +474,194 @@ describe('RecoveryPage', () => {
         // Nothing is planned or written from a hand-over alone.
         expect(ipcMock.recoveryPlan).not.toHaveBeenCalled();
         expect(ipcMock.recoveryApply).not.toHaveBeenCalled();
+    });
+
+    it('keeps the newest registry response when two reads overlap', async () => {
+        // `StrictMode` mounts the effects twice, exactly like the desktop shell,
+        // so both registry reads are in flight at the same time.
+        const older = deferred<readonly ProjectSummary[]>();
+        const newer = deferred<readonly ProjectSummary[]>();
+        ipcMock.listProjects
+            .mockReturnValueOnce(older.promise)
+            .mockReturnValueOnce(newer.promise);
+
+        renderPageStrict();
+
+        await waitFor(() => expect(ipcMock.listProjects).toHaveBeenCalledTimes(2));
+
+        // The newest read settles first and wins.
+        newer.resolve([SECOND_PROJECT]);
+        await screen.findByRole('option', { name: 'second' });
+
+        // The older read settles last with a superseded list; it must be dropped.
+        older.resolve([PROJECT]);
+
+        await waitFor(() => expect(screen.getByLabelText('Project')).toHaveValue('2'));
+        expect(screen.queryByRole('option', { name: 'demo' })).not.toBeInTheDocument();
+    });
+
+    it('never renders a late journal response under another project', async () => {
+        ipcMock.listProjects.mockResolvedValue([PROJECT, SECOND_PROJECT]);
+        const firstProject = deferred<RecoveryStatusDto>();
+        const secondProject = deferred<RecoveryStatusDto>();
+        ipcMock.recoveryStatus
+            .mockReturnValueOnce(firstProject.promise)
+            .mockReturnValueOnce(secondProject.promise);
+
+        const user = userEvent.setup();
+        renderPage();
+        await screen.findByLabelText('Project');
+        await waitFor(() => expect(ipcMock.recoveryStatus).toHaveBeenCalledWith(1));
+
+        // Switching the project while the first read is still in flight.
+        await user.selectOptions(screen.getByLabelText('Project'), '2');
+        await waitFor(() => expect(ipcMock.recoveryStatus).toHaveBeenCalledWith(2));
+
+        secondProject.resolve(status({ projectId: 2, lockHolderPid: 2222 }));
+        expect(await screen.findByText(/Lock holder: pid 2222/)).toBeInTheDocument();
+
+        // The previous project's response arrives afterwards and must be dropped.
+        firstProject.resolve(status({ projectId: 1, lockHolderPid: 1111 }));
+        await waitFor(() =>
+            expect(screen.queryByText(/Lock holder: pid 1111/)).not.toBeInTheDocument(),
+        );
+        expect(screen.getByText(/Lock holder: pid 2222/)).toBeInTheDocument();
+        expect(screen.getByLabelText('Project')).toHaveValue('2');
+    });
+
+    it('lets only the newest overlapping journal read win and clears its spinner', async () => {
+        ipcMock.listProjects.mockResolvedValue([PROJECT, SECOND_PROJECT]);
+        const firstRead = deferred<RecoveryStatusDto>();
+        const secondProjectRead = deferred<RecoveryStatusDto>();
+        const newestRead = deferred<RecoveryStatusDto>();
+        ipcMock.recoveryStatus
+            .mockReturnValueOnce(firstRead.promise)
+            .mockReturnValueOnce(secondProjectRead.promise)
+            .mockReturnValueOnce(newestRead.promise);
+
+        const user = userEvent.setup();
+        renderPage();
+        await screen.findByLabelText('Project');
+        await waitFor(() => expect(ipcMock.recoveryStatus).toHaveBeenCalledWith(1));
+
+        // Two more reads for project 1 and 2 while the first one is still open:
+        // every response except the newest belongs to a selection that is gone.
+        await user.selectOptions(screen.getByLabelText('Project'), '2');
+        await waitFor(() => expect(ipcMock.recoveryStatus).toHaveBeenCalledWith(2));
+        await user.selectOptions(screen.getByLabelText('Project'), '1');
+        await waitFor(() => expect(ipcMock.recoveryStatus).toHaveBeenCalledTimes(3));
+
+        newestRead.resolve(status({ projectId: 1, lockHolderPid: 3333 }));
+        expect(await screen.findByText(/Lock holder: pid 3333/)).toBeInTheDocument();
+
+        firstRead.resolve(status({ projectId: 1, lockHolderPid: 1111 }));
+        secondProjectRead.resolve(status({ projectId: 2, lockHolderPid: 2222 }));
+
+        await waitFor(() =>
+            expect(screen.queryByText(/Lock holder: pid 1111/)).not.toBeInTheDocument(),
+        );
+        expect(screen.queryByText(/Lock holder: pid 2222/)).not.toBeInTheDocument();
+        expect(screen.getByText(/Lock holder: pid 3333/)).toBeInTheDocument();
+        // The stale reads must not keep the button busy or leave a spinner behind.
+        expect(screen.getByRole('button', { name: 'Refresh' })).toBeEnabled();
+        expect(screen.queryByText('Loading…')).not.toBeInTheDocument();
+    });
+
+    it('clears the dropped hand-over note once a project and scope are chosen', async () => {
+        ipcMock.listProjects.mockResolvedValue([PROJECT, SECOND_PROJECT]);
+        const user = userEvent.setup();
+
+        renderPage('/recovery?project=99&scope=session&value=7');
+
+        // The degraded state is reported while it is still true.
+        const note = await screen.findByText(/not registered here, so the hand-over was cleared/);
+        expect(note).toBeInTheDocument();
+
+        await user.selectOptions(screen.getByLabelText('Project'), '2');
+
+        // A project is selected and the cleared project scope is ready to plan.
+        await waitFor(() =>
+            expect(
+                screen.queryByText(/not registered here, so the hand-over was cleared/),
+            ).not.toBeInTheDocument(),
+        );
+    });
+
+    it('disables Preview while the registry is being read', async () => {
+        const user = userEvent.setup();
+        renderPage();
+        await screen.findByLabelText('Project');
+
+        const reload = deferred<readonly ProjectSummary[]>();
+        ipcMock.listProjects.mockReturnValueOnce(reload.promise);
+
+        // Refresh also re-reads the registry, so a stale project list cannot
+        // stay on screen after a project was registered elsewhere.
+        await user.click(screen.getByRole('button', { name: 'Refresh' }));
+        await waitFor(() => expect(ipcMock.listProjects).toHaveBeenCalledTimes(2));
+
+        const preview = screen.getByRole('button', { name: 'Preview' });
+        expect(preview).toBeDisabled();
+        // The already read project stays listed: the refresh must not blank it.
+        expect(screen.getByLabelText('Project')).toHaveValue('1');
+
+        reload.resolve([PROJECT]);
+        await waitFor(() => expect(preview).toBeEnabled());
+    });
+
+    it('reports a failed journal read instead of an empty history', async () => {
+        ipcMock.recoveryStatus.mockRejectedValue(new Error('journal unavailable'));
+
+        renderPage();
+
+        await screen.findByLabelText('Project');
+        expect(
+            await screen.findByText('Project recovery data could not be read'),
+        ).toBeInTheDocument();
+        expect(screen.getByText('journal unavailable')).toBeInTheDocument();
+        // A failed read must not masquerade as an empty journal.
+        expect(
+            screen.queryByText(/No recovery operations have been journaled/),
+        ).not.toBeInTheDocument();
+        expect(screen.getByText(/The recovery history could not be read/)).toBeInTheDocument();
+        // The status panel has no payload, so it does not claim a healthy lock.
+        expect(screen.queryByText('Journal status')).not.toBeInTheDocument();
+    });
+
+    it('reports a failed registry read instead of an empty registry', async () => {
+        ipcMock.listProjects.mockRejectedValue(new Error('registry offline'));
+
+        renderPage();
+
+        expect(await screen.findByText('Project list could not be read')).toBeInTheDocument();
+        expect(screen.getByText('registry offline')).toBeInTheDocument();
+        // A failed read must not masquerade as an empty registry.
+        expect(screen.queryByText(/No projects are registered yet/)).not.toBeInTheDocument();
+        expect(screen.queryByRole('button', { name: 'Preview' })).not.toBeInTheDocument();
+    });
+
+    it('drops a plan that resolves after the direction changed', async () => {
+        const pendingPlan = deferred<RecoveryPlanDto>();
+        ipcMock.recoveryPlan.mockReturnValueOnce(pendingPlan.promise);
+
+        const user = userEvent.setup();
+        renderPage();
+        await screen.findByLabelText('Project');
+
+        await user.click(screen.getByRole('button', { name: 'Preview' }));
+        // The preview is in flight; the user changes the direction meanwhile.
+        await user.click(screen.getByRole('radio', { name: 'Redo' }));
+        expect(screen.getByRole('button', { name: 'Preview' })).toBeEnabled();
+
+        pendingPlan.resolve(plan());
+
+        // Flush the preview's continuation before asserting the panel is gone.
+        await act(async () => {
+            await pendingPlan.promise;
+        });
+
+        // The late plan belongs to the direction the user already left.
+        expect(screen.queryByRole('heading', { name: 'Plan preview' })).not.toBeInTheDocument();
+        expect(screen.getByRole('button', { name: 'Preview' })).toBeEnabled();
     });
 });

@@ -100,6 +100,24 @@ const SCOPE_LABEL: Readonly<Record<RecoveryScopeKind, TranslationKey>> = {
     operation: 'recovery.scopeOperation',
 };
 
+/**
+ * Journal payload of one project.
+ *
+ * The identifier is stored next to the payload so a response can never be
+ * rendered under a different project selection, not even for a single frame:
+ * the screen only reads a bundle whose project is still the selected one.
+ */
+interface ProjectBundle {
+    /** Project the payload belongs to. */
+    readonly projectId: number;
+    /** Journal summary of the project. */
+    readonly status: RecoveryStatusDto;
+    /** Newest journaled operations, newest first. */
+    readonly history: readonly RecoveryOperationDto[];
+    /** Sessions that recorded changes in the project. */
+    readonly sessions: readonly RecoverySessionDto[];
+}
+
 function messageOf(cause: unknown): string {
     if (cause instanceof Error) {
         return cause.message;
@@ -141,9 +159,7 @@ export function RecoveryPage() {
     const [projectsError, setProjectsError] = useState<string | null>(null);
     const [projectId, setProjectId] = useState<number | null>(prefill.projectId);
 
-    const [status, setStatus] = useState<RecoveryStatusDto | null>(null);
-    const [history, setHistory] = useState<readonly RecoveryOperationDto[]>([]);
-    const [sessions, setSessions] = useState<readonly RecoverySessionDto[]>([]);
+    const [bundle, setBundle] = useState<ProjectBundle | null>(null);
     const [projectLoading, setProjectLoading] = useState(false);
     const [projectError, setProjectError] = useState<string | null>(null);
 
@@ -166,10 +182,54 @@ export function RecoveryPage() {
     /** Set when the backend refused the apply because the plan went stale. */
     const [stalePlan, setStalePlan] = useState(false);
 
+    /**
+     * Monotonic token of the newest registry read.
+     *
+     * The screen reads the registry on mount and on every refresh. A slower,
+     * older read must not overwrite the list — and, through it, the hand-over
+     * reconciliation — of the newest one.
+     */
+    const projectsRequestRef = useRef(0);
+    /**
+     * Monotonic token of the newest project journal read.
+     *
+     * Only the newest read may commit its payload or clear `projectLoading`.
+     * A read for a project the selection already left is discarded, so a late
+     * response can never render under another project nor leave a spinner.
+     */
+    const projectRequestRef = useRef(0);
+    /**
+     * Monotonic token of the newest plan preview.
+     *
+     * A preview is bound to the scope and direction it was started for: changing
+     * either while it is in flight bumps this token, so the late plan is dropped
+     * instead of appearing for a scope the user already left.
+     */
+    const planRequestRef = useRef(0);
+    /** Monotonic token of the newest apply request. */
+    const applyRequestRef = useRef(0);
+    /**
+     * Currently selected project, readable from an in-flight read.
+     *
+     * It is written synchronously by every code path that changes the selection,
+     * so a response that resolves between the user's choice and the next render
+     * already sees the new selection and is dropped.
+     */
+    const projectIdRef = useRef<number | null>(prefill.projectId);
+
     const scope: RecoveryScopeSelection = useMemo(
         () => ({ kind: scopeKind, value: scopeValue }),
         [scopeKind, scopeValue],
     );
+
+    // A payload is only rendered for the project it was read for. A missing
+    // view means the read is scheduled or in flight, so an empty journal below
+    // is impossible while another project's data is on screen.
+    const bundleView =
+        projectId !== null && bundle !== null && bundle.projectId === projectId ? bundle : null;
+    const status = bundleView?.status ?? null;
+    const history = bundleView?.history ?? [];
+    const sessions = bundleView?.sessions ?? [];
     const agents = useMemo(() => collectAgentNames(sessions), [sessions]);
     const restoreAnyway = hasRestoreAnyway(resolutions);
     const abortSelected = hasAbort(resolutions);
@@ -177,6 +237,11 @@ export function RecoveryPage() {
     const lockHint = status === null ? null : lockLivenessHint(status);
 
     const resetPlan = useCallback(() => {
+        // A selection change invalidates an in-flight preview: its plan belongs
+        // to a scope that is gone, and it is the only other owner of the busy
+        // flag. Releasing both here is what keeps the flag from sticking.
+        planRequestRef.current += 1;
+        setPlanning(false);
         setPlan(null);
         setOutcome(null);
         setResolutions({});
@@ -189,10 +254,15 @@ export function RecoveryPage() {
     }, []);
 
     const loadProjects = useCallback(async () => {
+        const request = projectsRequestRef.current + 1;
+        projectsRequestRef.current = request;
         setProjectsLoading(true);
         setProjectsError(null);
         try {
             const list = await ipc.listProjects();
+            if (projectsRequestRef.current !== request) {
+                return;
+            }
             setProjects(list);
             if (!prefillCheckedRef.current) {
                 prefillCheckedRef.current = true;
@@ -208,20 +278,30 @@ export function RecoveryPage() {
                     setHandOverDropped(true);
                 }
             }
-            setProjectId((current) => {
-                if (current !== null && list.some((project) => project.id === current)) {
-                    return current;
-                }
-                return list[0]?.id ?? null;
-            });
+            const current = projectIdRef.current;
+            const next =
+                current !== null && list.some((project) => project.id === current)
+                    ? current
+                    : (list[0]?.id ?? null);
+            projectIdRef.current = next;
+            setProjectId(next);
         } catch (cause) {
+            if (projectsRequestRef.current !== request) {
+                return;
+            }
+            // The previous list is kept: a failed refresh must not make already
+            // read projects disappear. The registry alert reports the failure.
             setProjectsError(messageOf(cause));
         } finally {
-            setProjectsLoading(false);
+            if (projectsRequestRef.current === request) {
+                setProjectsLoading(false);
+            }
         }
     }, [prefill]);
 
-    const refreshProject = useCallback(async (id: number) => {
+    const loadProjectBundle = useCallback(async (id: number) => {
+        const request = projectRequestRef.current + 1;
+        projectRequestRef.current = request;
         setProjectLoading(true);
         setProjectError(null);
         try {
@@ -230,13 +310,26 @@ export function RecoveryPage() {
                 ipc.recoveryHistory(id, DEFAULT_RECOVERY_HISTORY_LIMIT),
                 ipc.recoverySessions(id),
             ]);
-            setStatus(nextStatus);
-            setHistory(nextHistory);
-            setSessions(nextSessions);
+            if (projectRequestRef.current !== request || projectIdRef.current !== id) {
+                return;
+            }
+            setBundle({
+                projectId: id,
+                status: nextStatus,
+                history: nextHistory,
+                sessions: nextSessions,
+            });
         } catch (cause) {
+            if (projectRequestRef.current !== request || projectIdRef.current !== id) {
+                return;
+            }
+            // A payload already read for this project stays on screen: a failed
+            // refresh must not blank data the user is looking at.
             setProjectError(messageOf(cause));
         } finally {
-            setProjectLoading(false);
+            if (projectRequestRef.current === request) {
+                setProjectLoading(false);
+            }
         }
     }, []);
 
@@ -246,30 +339,47 @@ export function RecoveryPage() {
 
     useEffect(() => {
         if (projectId === null) {
-            setStatus(null);
-            setHistory([]);
-            setSessions([]);
+            // Nothing to describe: invalidate any in-flight journal read so it
+            // cannot repopulate the panels for a project that is gone, and take
+            // over the busy flag so no spinner can outlive the selection.
+            projectRequestRef.current += 1;
+            setBundle(null);
+            setProjectError(null);
+            setProjectLoading(false);
             return;
         }
-        void refreshProject(projectId);
-    }, [projectId, refreshProject]);
+        void loadProjectBundle(projectId);
+    }, [projectId, loadProjectBundle]);
 
     const handleProjectChange = (value: string) => {
         const next = Number(value);
-        setProjectId(Number.isInteger(next) && next > 0 ? next : null);
+        const resolved = Number.isInteger(next) && next > 0 ? next : null;
+        projectIdRef.current = resolved;
+        setProjectId(resolved);
         setScopeValue('');
         resetPlan();
+        // The hand-over note describes a degraded state that the user has now
+        // left: a project is chosen and the cleared scope is ready to plan.
+        if (isScopeReady({ kind: scopeKind, value: '' })) {
+            setHandOverDropped(false);
+        }
     };
 
     const handleScopeKindChange = (value: RecoveryScopeKind) => {
         setScopeKind(value);
         setScopeValue('');
         resetPlan();
+        if (isScopeReady({ kind: value, value: '' })) {
+            setHandOverDropped(false);
+        }
     };
 
     const handleScopeValueChange = (value: string) => {
         setScopeValue(value);
         resetPlan();
+        if (isScopeReady({ kind: scopeKind, value })) {
+            setHandOverDropped(false);
+        }
     };
 
     const handleDirectionChange = (value: RecoveryDirection) => {
@@ -281,23 +391,39 @@ export function RecoveryPage() {
         if (projectId === null || !isScopeReady(scope)) {
             return;
         }
+        const id = projectId;
+        const request = planRequestRef.current + 1;
+        planRequestRef.current = request;
         setPlanning(true);
         setError(null);
         setNotice(null);
         setStalePlan(false);
         setOutcome(null);
         try {
-            const nextPlan = await ipc.recoveryPlan(projectId, buildPlanRequest(direction, scope));
+            const nextPlan = await ipc.recoveryPlan(id, buildPlanRequest(direction, scope));
+            // The plan belongs to the scope, direction and project it was
+            // requested for. If any of them changed while it was in flight, the
+            // response describes a context the user already left.
+            if (planRequestRef.current !== request || projectIdRef.current !== id) {
+                return;
+            }
             setPlan(nextPlan);
             setResolutions(defaultResolutions(nextPlan.conflicts));
             setSelectedPath(nextPlan.files.find((file) => file.diffPreview !== '')?.path ?? null);
             setConfirmChecked(false);
             setSafetyAck(false);
         } catch (cause) {
+            if (planRequestRef.current !== request || projectIdRef.current !== id) {
+                return;
+            }
             setPlan(null);
             setError(messageOf(cause));
         } finally {
-            setPlanning(false);
+            // The newest preview owns the busy flag; an invalidated one was
+            // already released by `resetPlan`.
+            if (planRequestRef.current === request) {
+                setPlanning(false);
+            }
         }
     };
 
@@ -314,6 +440,9 @@ export function RecoveryPage() {
             return;
         }
 
+        const id = projectId;
+        const request = applyRequestRef.current + 1;
+        applyRequestRef.current = request;
         setApplying(true);
         setError(null);
         setNotice(null);
@@ -321,8 +450,15 @@ export function RecoveryPage() {
         try {
             // The request is bound to the previewed plan: the backend refuses it
             // when the plan changed after review instead of trusting stale data.
-            const request = buildApplyRequest(direction, scope, plan, resolutions, true);
-            const result = await ipc.recoveryApply(projectId, request);
+            const requestDto = buildApplyRequest(direction, scope, plan, resolutions, true);
+            const result = await ipc.recoveryApply(id, requestDto);
+            // The write is bound to the project it was started for. When the
+            // selection moved on meanwhile, the outcome is not attached to the
+            // new project; the operation, if it happened, is in that project's
+            // journal and is visible after a refresh.
+            if (applyRequestRef.current !== request || projectIdRef.current !== id) {
+                return;
+            }
             setOutcome(result);
 
             if (isStalePlanOutcome(result)) {
@@ -336,12 +472,10 @@ export function RecoveryPage() {
                 setStalePlan(true);
             }
 
-            const [nextStatus, nextHistory] = await Promise.all([
-                ipc.recoveryStatus(projectId),
-                ipc.recoveryHistory(projectId, DEFAULT_RECOVERY_HISTORY_LIMIT),
-            ]);
-            setStatus(nextStatus);
-            setHistory(nextHistory);
+            await loadProjectBundle(id);
+            if (applyRequestRef.current !== request || projectIdRef.current !== id) {
+                return;
+            }
             setConfirmChecked(false);
             if (!isStalePlanOutcome(result)) {
                 setNotice(
@@ -351,9 +485,14 @@ export function RecoveryPage() {
                 );
             }
         } catch (cause) {
+            if (applyRequestRef.current !== request || projectIdRef.current !== id) {
+                return;
+            }
             setError(messageOf(cause));
         } finally {
-            setApplying(false);
+            if (applyRequestRef.current === request) {
+                setApplying(false);
+            }
         }
     };
 
@@ -361,19 +500,21 @@ export function RecoveryPage() {
         if (projectId === null) {
             return;
         }
+        const id = projectId;
         setCrashing(true);
         setError(null);
         setNotice(null);
         try {
-            const recovered = await ipc.recoveryCrashRecover(projectId);
+            const recovered = await ipc.recoveryCrashRecover(id);
+            if (projectIdRef.current !== id) {
+                return;
+            }
             setCrashResult(recovered);
-            const [nextStatus, nextHistory] = await Promise.all([
-                ipc.recoveryStatus(projectId),
-                ipc.recoveryHistory(projectId, DEFAULT_RECOVERY_HISTORY_LIMIT),
-            ]);
-            setStatus(nextStatus);
-            setHistory(nextHistory);
+            await loadProjectBundle(id);
         } catch (cause) {
+            if (projectIdRef.current !== id) {
+                return;
+            }
             setError(messageOf(cause));
         } finally {
             setCrashing(false);
@@ -387,9 +528,22 @@ export function RecoveryPage() {
 
     const selectedFile =
         plan?.files.find((file) => file.path === selectedPath) ?? plan?.files[0] ?? null;
-    const bannerError = error ?? projectsError ?? projectError;
     const previewDisabled =
-        projectId === null || planning || !isScopeReady(scope) || projectLoading;
+        projectId === null ||
+        planning ||
+        applying ||
+        !isScopeReady(scope) ||
+        projectLoading ||
+        projectsLoading;
+    /**
+     * Whether the registry failed without any list to show.
+     *
+     * Such a failure is reported instead of the empty state, so a failed read
+     * can never masquerade as an empty registry.
+     */
+    const projectsUnavailable = projectsError !== null && projects.length === 0;
+    /** Whether the journal failed before any payload for this project arrived. */
+    const projectUnavailable = projectError !== null && bundleView === null;
     const applyDisabled = !canApply({
         hasPlan: plan !== null,
         confirmChecked,
@@ -419,22 +573,34 @@ export function RecoveryPage() {
                 </p>
             )}
 
-            {bannerError !== null && (
+            {error !== null && (
                 <div className="recovery-alert" role="alert">
                     <div>
                         <strong>{t('recovery.errorTitle')}</strong>
-                        <p>{bannerError}</p>
+                        <p>{error}</p>
                     </div>
                     <button
                         type="button"
                         className="recovery-button recovery-button--ghost"
-                        onClick={() => {
-                            setError(null);
-                            setProjectsError(null);
-                            setProjectError(null);
-                        }}
+                        onClick={() => setError(null)}
                     >
                         {t('recovery.dismissError')}
+                    </button>
+                </div>
+            )}
+
+            {projectsError !== null && (
+                <div className="recovery-alert" role="alert">
+                    <div>
+                        <strong>{t('recovery.projectsErrorTitle')}</strong>
+                        <p>{projectsError}</p>
+                    </div>
+                    <button
+                        type="button"
+                        className="recovery-button recovery-button--ghost"
+                        onClick={() => void loadProjects()}
+                    >
+                        {t('recovery.reload')}
                     </button>
                 </div>
             )}
@@ -461,13 +627,13 @@ export function RecoveryPage() {
                 </p>
             )}
 
-            {projectsLoading ? (
+            {projectsLoading && projects.length === 0 ? (
                 <p className="recovery-empty" role="status">
                     {t('recovery.loadingProjects')}
                 </p>
-            ) : projects.length === 0 ? (
+            ) : projectsUnavailable ? null : projects.length === 0 ? (
                 <div className="recovery-empty-card">
-                    <p>{t('recovery.noProjects')}</p>
+                    <p role="status">{t('recovery.noProjects')}</p>
                     <button
                         type="button"
                         className="recovery-button"
@@ -621,12 +787,18 @@ export function RecoveryPage() {
                             </fieldset>
                         </div>
 
-                        {scopeKind === 'agent' && agents.length === 0 && (
-                            <p className="recovery-panel__hint">{t('recovery.noAgents')}</p>
-                        )}
-                        {scopeKind === 'session' && sessions.length === 0 && (
-                            <p className="recovery-panel__hint">{t('recovery.noSessions')}</p>
-                        )}
+                        {scopeKind === 'agent' &&
+                            agents.length === 0 &&
+                            !projectLoading &&
+                            projectError === null && (
+                                <p className="recovery-panel__hint">{t('recovery.noAgents')}</p>
+                            )}
+                        {scopeKind === 'session' &&
+                            sessions.length === 0 &&
+                            !projectLoading &&
+                            projectError === null && (
+                                <p className="recovery-panel__hint">{t('recovery.noSessions')}</p>
+                            )}
 
                         <div className="recovery-actions">
                             <button
@@ -640,22 +812,47 @@ export function RecoveryPage() {
                             <button
                                 type="button"
                                 className="recovery-button"
-                                disabled={projectLoading}
+                                disabled={projectLoading || projectsLoading}
+                                aria-busy={projectLoading || projectsLoading}
                                 onClick={() => {
+                                    // The registry is re-read with the journal: a
+                                    // project registered elsewhere must show up
+                                    // here without leaving the screen.
+                                    void loadProjects();
                                     if (projectId !== null) {
-                                        void refreshProject(projectId);
+                                        void loadProjectBundle(projectId);
                                     }
                                 }}
                             >
                                 {t('recovery.refresh')}
                             </button>
-                            {projectLoading && (
+                            {(projectLoading || projectsLoading) && (
                                 <span className="recovery-loading" role="status">
                                     {t('recovery.loading')}
                                 </span>
                             )}
                         </div>
                     </form>
+
+                    {projectError !== null && (
+                        <div className="recovery-alert" role="alert">
+                            <div>
+                                <strong>{t('recovery.projectErrorTitle')}</strong>
+                                <p>{projectError}</p>
+                            </div>
+                            <button
+                                type="button"
+                                className="recovery-button recovery-button--ghost"
+                                onClick={() => {
+                                    if (projectId !== null) {
+                                        void loadProjectBundle(projectId);
+                                    }
+                                }}
+                            >
+                                {t('recovery.reload')}
+                            </button>
+                        </div>
+                    )}
 
                     {status !== null && (
                         <section className="recovery-panel" aria-labelledby="recovery-status-title">
@@ -813,6 +1010,7 @@ export function RecoveryPage() {
                                                                     : ''
                                                             }`}
                                                             aria-pressed={selected}
+                                                            aria-controls="recovery-diff-panel"
                                                             onClick={() =>
                                                                 setSelectedPath(file.path)
                                                             }
@@ -861,7 +1059,7 @@ export function RecoveryPage() {
                                         </ul>
                                     </div>
 
-                                    <div className="recovery-diff-panel">
+                                    <div className="recovery-diff-panel" id="recovery-diff-panel">
                                         <h3 className="recovery-subtitle">
                                             {t('recovery.diffTitle')}
                                         </h3>
@@ -1084,8 +1282,19 @@ export function RecoveryPage() {
                         <h2 className="recovery-panel__title" id="recovery-history-title">
                             {t('recovery.historyTitle')}
                         </h2>
-                        {history.length === 0 ? (
-                            <p className="recovery-empty">{t('recovery.historyEmpty')}</p>
+                        {projectLoading && bundleView === null ? (
+                            <p className="recovery-empty" role="status">
+                                {t('recovery.loading')}
+                            </p>
+                        ) : projectUnavailable ? (
+                            // A failed read must not masquerade as an empty history.
+                            <p className="recovery-empty" role="status">
+                                {t('recovery.historyLoadFailed')}
+                            </p>
+                        ) : history.length === 0 ? (
+                            <p className="recovery-empty" role="status">
+                                {t('recovery.historyEmpty')}
+                            </p>
                         ) : (
                             <div className="recovery-table-wrap">
                                 <table className="recovery-table">

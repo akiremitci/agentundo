@@ -482,7 +482,6 @@ describe('reconcilePrefillWithRegistry', () => {
         );
 
         expect(reconcilePrefillWithRegistry(prefill, [2, 4])).toEqual({
-            projectId: 4,
             scope: { kind: 'session', value: '12' },
             droppedHandOver: false,
         });
@@ -496,7 +495,6 @@ describe('reconcilePrefillWithRegistry', () => {
         // The session scope must go with the project: the backend resolves a
         // session without a project, so keeping it would select a foreign one.
         expect(reconcilePrefillWithRegistry(prefill, [1, 2])).toEqual({
-            projectId: null,
             scope: { kind: 'project', value: '' },
             droppedHandOver: true,
         });
@@ -506,7 +504,6 @@ describe('reconcilePrefillWithRegistry', () => {
         const prefill = recoveryPrefillFromSearch(new URLSearchParams('scope=file&value=src'));
 
         expect(reconcilePrefillWithRegistry(prefill, [1])).toEqual({
-            projectId: null,
             scope: { kind: 'file', value: 'src' },
             droppedHandOver: false,
         });
@@ -516,7 +513,6 @@ describe('reconcilePrefillWithRegistry', () => {
         const prefill = recoveryPrefillFromSearch(new URLSearchParams());
 
         expect(reconcilePrefillWithRegistry(prefill, [])).toEqual({
-            projectId: null,
             scope: { kind: 'project', value: '' },
             droppedHandOver: false,
         });

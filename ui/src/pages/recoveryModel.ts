@@ -105,10 +105,8 @@ function positiveIdentifier(value: string | null): number | null {
     return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
 }
 
-/** Project and scope the screen may keep after checking the registry. */
+/** Scope the screen may keep after checking the registry. */
 export interface ReconciledPrefill {
-    /** Handed-over project, or `null` when the registry does not know it. */
-    readonly projectId: number | null;
     /** Scope the screen may prefill. */
     readonly scope: RecoveryScopeSelection;
     /** Whether a named project was rejected by the registry. */
@@ -134,12 +132,12 @@ export function reconcilePrefillWithRegistry(
     registeredProjectIds: readonly number[],
 ): ReconciledPrefill {
     if (prefill.projectId === null) {
-        return { projectId: null, scope: prefill.scope, droppedHandOver: false };
+        return { scope: prefill.scope, droppedHandOver: false };
     }
     if (registeredProjectIds.includes(prefill.projectId)) {
-        return { projectId: prefill.projectId, scope: prefill.scope, droppedHandOver: false };
+        return { scope: prefill.scope, droppedHandOver: false };
     }
-    return { projectId: null, scope: { kind: 'project', value: '' }, droppedHandOver: true };
+    return { scope: { kind: 'project', value: '' }, droppedHandOver: true };
 }
 
 /** Returns whether a scope has the value the backend needs. */
