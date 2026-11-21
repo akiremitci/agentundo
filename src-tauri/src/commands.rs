@@ -8,9 +8,10 @@
 use std::path::PathBuf;
 
 use agentundo_ai::standards::{ScanLimits, ScanReport};
+use agentundo_core::standards::{Profile, ProfileId, ProfileName, Rule, RuleCategory};
 use agentundo_core::{CoreError, Project, ProjectId, ProjectName, ProjectRepository};
-use agentundo_storage::{DataPaths, Storage};
-use serde::Serialize;
+use agentundo_storage::{standards_profiles::SqliteStandardsProfileRepository, DataPaths, Storage};
+use serde::{Deserialize, Serialize};
 
 use crate::recovery::load_project;
 
@@ -304,6 +305,120 @@ pub struct StandardsCountsDto {
     pub warnings: usize,
 }
 
+/// A rule in a standards profile.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProfileRuleDto {
+    /// Stable rule identifier (e.g., "AU-HDR-001").
+    pub id: String,
+    /// Severity of findings this rule produces.
+    pub severity: String,
+    /// Whether the rule is enabled in this profile.
+    pub enabled: bool,
+    /// Short English title shown next to a finding.
+    pub title: String,
+    /// What the rule requires, in one or two sentences.
+    pub description: String,
+    /// Category for grouping in the UI.
+    pub category: String,
+    /// Optional JSON parameters for parametric rules.
+    pub params: serde_json::Value,
+}
+
+/// Standards profile as returned by the backend.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StandardsProfileDto {
+    /// Unique profile identifier (slug-like).
+    pub id: String,
+    /// Human-readable profile name.
+    pub name: String,
+    /// Profile description.
+    pub description: String,
+    /// Profile version number.
+    pub version: u32,
+    /// Base profile ID for inheritance, null for root profiles.
+    pub base_profile: Option<String>,
+    /// Whether this is a built-in profile shipped with AgentUndo.
+    pub is_builtin: bool,
+    /// Creation timestamp as Unix milliseconds.
+    pub created_at: i64,
+    /// Last update timestamp as Unix milliseconds.
+    pub updated_at: i64,
+    /// Rules belonging to this profile.
+    pub rules: Vec<ProfileRuleDto>,
+}
+
+/// Request payload for creating a custom profile.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateProfileRequestDto {
+    /// Profile identifier (slug-like, user-provided).
+    pub id: String,
+    /// Human-readable profile name.
+    pub name: String,
+    /// Profile description.
+    pub description: String,
+    /// Optional base profile ID for inheritance.
+    pub base_profile: Option<String>,
+    /// Rules to include in the profile.
+    pub rules: Vec<ProfileRuleDto>,
+}
+
+/// Request payload for updating a custom profile.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateProfileRequestDto {
+    /// Human-readable profile name.
+    pub name: String,
+    /// Profile description.
+    pub description: String,
+    /// Optional base profile ID for inheritance.
+    pub base_profile: Option<String>,
+    /// Rules to include in the profile.
+    pub rules: Vec<ProfileRuleDto>,
+}
+
+/// Response of the profile list command.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListProfilesResponseDto {
+    /// All available profiles.
+    pub profiles: Vec<StandardsProfileDto>,
+    /// Currently selected profile for the project (null = default profile).
+    pub selected_profile_id: Option<String>,
+}
+
+/// Request to set the active profile for a project.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetProjectProfileRequestDto {
+    /// Project identifier.
+    pub project_id: i64,
+    /// Profile ID to assign, or null to use default.
+    pub profile_id: Option<String>,
+}
+
+/// Response of the set project profile command.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetProjectProfileResponseDto {
+    /// The project that was updated.
+    pub project_id: i64,
+    /// The profile ID that was assigned (null = default).
+    pub profile_id: Option<String>,
+}
+
+/// Result of deleting a custom profile.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteProfileResponseDto {
+    /// The profile ID that was deleted.
+    pub id: String,
+    /// Whether the deletion succeeded.
+    pub deleted: bool,
+}
+
 /// Converts the internal scan report into the IPC DTO.
 fn scan_report_to_dto(project_id: i64, report: ScanReport) -> StandardsScanReportDto {
     StandardsScanReportDto {
@@ -323,7 +438,7 @@ fn scan_report_to_dto(project_id: i64, report: ScanReport) -> StandardsScanRepor
             })
             .collect(),
         rules: agentundo_ai::standards::default_profile()
-            .iter()
+            .enabled_rules()
             .map(|rule| StandardsRuleDto {
                 id: rule.id.as_str().to_owned(),
                 title: rule.title.to_owned(),
@@ -356,13 +471,242 @@ pub async fn standards_scan(
     // The scan runs on Tauri's blocking thread pool because it reads the
     // filesystem and must not block the IPC thread.
     let report = tauri::async_runtime::spawn_blocking(move || {
-        agentundo_ai::standards::scan_project(&root, &ScanLimits::default())
+        agentundo_ai::standards::scan_project(
+            &root,
+            &ScanLimits::default(),
+            &agentundo_ai::standards::default_profile(),
+        )
     })
     .await
     .map_err(|error| format!("standards task could not be completed: {error}"))?
     .map_err(|error| format!("cannot scan project {}: {error}", project_id))?;
 
     Ok(scan_report_to_dto(project_id, report))
+}
+
+/// Lists all available profiles (built-in and custom) and the currently selected profile for a project.
+#[tauri::command]
+pub async fn list_profiles(
+    state: tauri::State<'_, AppState>,
+    project_id: i64,
+) -> Result<ListProfilesResponseDto, String> {
+    let storage = state.storage()?.clone();
+    let profiles_repo = SqliteStandardsProfileRepository::new(storage.database().clone());
+
+    let profiles = profiles_repo
+        .list()
+        .map_err(|e| format!("cannot list profiles: {e}"))?;
+    let assigned = profiles_repo
+        .get_for_project(project_id)
+        .map_err(|e| format!("cannot get project profile: {e}"))?;
+
+    let dto_profiles: Vec<StandardsProfileDto> =
+        profiles.into_iter().map(|p| profile_to_dto(&p)).collect();
+
+    Ok(ListProfilesResponseDto {
+        profiles: dto_profiles,
+        selected_profile_id: if assigned.id.as_str() == "agentundo-default" {
+            None
+        } else {
+            Some(assigned.id.as_str().to_owned())
+        },
+    })
+}
+
+/// Creates a new custom profile.
+#[tauri::command]
+pub async fn create_profile(
+    state: tauri::State<'_, AppState>,
+    request: CreateProfileRequestDto,
+) -> Result<StandardsProfileDto, String> {
+    let storage = state.storage()?.clone();
+    let profiles_repo = SqliteStandardsProfileRepository::new(storage.database().clone());
+
+    // Validate ID format
+    let profile_id = ProfileId::new(&request.id).map_err(|e| format!("invalid profile ID: {e}"))?;
+
+    let profile_name =
+        ProfileName::new(&request.name).map_err(|e| format!("invalid profile name: {e}"))?;
+
+    let base_profile = request.base_profile.and_then(|bp| ProfileId::new(bp).ok());
+
+    let mut rules = Vec::new();
+    for r in request.rules {
+        let severity = match r.severity.as_str() {
+            "error" => agentundo_core::standards::Severity::Error,
+            "warning" => agentundo_core::standards::Severity::Warning,
+            _ => return Err("invalid severity".to_string()),
+        };
+        let category = match r.category.as_str() {
+            "file-header" => RuleCategory::FileHeader,
+            "repository" => RuleCategory::Repository,
+            "commit-message" => RuleCategory::CommitMessage,
+            "language" => RuleCategory::Language,
+            "security" => RuleCategory::Security,
+            "custom" => RuleCategory::Custom,
+            _ => return Err("invalid category".to_string()),
+        };
+        rules.push(Rule {
+            id: r.id,
+            severity,
+            enabled: r.enabled,
+            title: r.title,
+            description: r.description,
+            category,
+            params: r.params,
+        });
+    }
+
+    let now = agentundo_core::Timestamp::now().as_millis();
+    let profile = Profile {
+        id: profile_id,
+        name: profile_name,
+        description: request.description,
+        version: 1,
+        base_profile,
+        rules,
+        is_builtin: false,
+        created_at: now,
+        updated_at: now,
+    };
+
+    profiles_repo
+        .create(&profile)
+        .map_err(|e| format!("cannot create profile: {e}"))?;
+
+    Ok(profile_to_dto(&profile))
+}
+
+/// Updates an existing custom profile.
+#[tauri::command]
+pub async fn update_profile(
+    state: tauri::State<'_, AppState>,
+    profile_id: String,
+    request: UpdateProfileRequestDto,
+) -> Result<StandardsProfileDto, String> {
+    let storage = state.storage()?.clone();
+    let profiles_repo = SqliteStandardsProfileRepository::new(storage.database().clone());
+
+    let profile_name =
+        ProfileName::new(&request.name).map_err(|e| format!("invalid profile name: {e}"))?;
+
+    let base_profile = request.base_profile.and_then(|bp| ProfileId::new(bp).ok());
+
+    let mut rules = Vec::new();
+    for r in request.rules {
+        let severity = match r.severity.as_str() {
+            "error" => agentundo_core::standards::Severity::Error,
+            "warning" => agentundo_core::standards::Severity::Warning,
+            _ => return Err("invalid severity".to_string()),
+        };
+        let category = match r.category.as_str() {
+            "file-header" => RuleCategory::FileHeader,
+            "repository" => RuleCategory::Repository,
+            "commit-message" => RuleCategory::CommitMessage,
+            "language" => RuleCategory::Language,
+            "security" => RuleCategory::Security,
+            "custom" => RuleCategory::Custom,
+            _ => return Err("invalid category".to_string()),
+        };
+        rules.push(Rule {
+            id: r.id,
+            severity,
+            enabled: r.enabled,
+            title: r.title,
+            description: r.description,
+            category,
+            params: r.params,
+        });
+    }
+
+    let now = agentundo_core::Timestamp::now().as_millis();
+    let profile = Profile {
+        id: ProfileId::new(&profile_id).map_err(|e| format!("invalid profile ID: {e}"))?,
+        name: profile_name,
+        description: request.description,
+        version: 2, // Increment version on update
+        base_profile,
+        rules,
+        is_builtin: false,
+        created_at: 0, // Not used for update
+        updated_at: now,
+    };
+
+    profiles_repo
+        .update(&profile_id, &profile)
+        .map_err(|e| format!("cannot update profile: {e}"))?;
+
+    let updated = profiles_repo
+        .get(&profile_id)
+        .map_err(|e| format!("cannot get updated profile: {e}"))?
+        .ok_or_else(|| "profile not found after update".to_string())?;
+
+    Ok(profile_to_dto(&updated))
+}
+
+/// Deletes a custom profile.
+#[tauri::command]
+pub async fn delete_profile(
+    state: tauri::State<'_, AppState>,
+    profile_id: String,
+) -> Result<DeleteProfileResponseDto, String> {
+    let storage = state.storage()?.clone();
+    let profiles_repo = SqliteStandardsProfileRepository::new(storage.database().clone());
+
+    let deleted = profiles_repo
+        .delete(&profile_id)
+        .map_err(|e| format!("cannot delete profile: {e}"))?;
+
+    Ok(DeleteProfileResponseDto {
+        id: profile_id,
+        deleted,
+    })
+}
+
+/// Sets the active profile for a project.
+#[tauri::command]
+pub async fn set_project_profile(
+    state: tauri::State<'_, AppState>,
+    request: SetProjectProfileRequestDto,
+) -> Result<SetProjectProfileResponseDto, String> {
+    let storage = state.storage()?.clone();
+    let profiles_repo = SqliteStandardsProfileRepository::new(storage.database().clone());
+
+    profiles_repo
+        .set_project_profile(request.project_id, request.profile_id.as_deref())
+        .map_err(|e| format!("cannot set project profile: {e}"))?;
+
+    Ok(SetProjectProfileResponseDto {
+        project_id: request.project_id,
+        profile_id: request.profile_id,
+    })
+}
+
+/// Converts a core Profile to the IPC DTO.
+fn profile_to_dto(profile: &Profile) -> StandardsProfileDto {
+    StandardsProfileDto {
+        id: profile.id.as_str().to_owned(),
+        name: profile.name.as_str().to_owned(),
+        description: profile.description.clone(),
+        version: profile.version,
+        base_profile: profile.base_profile.as_ref().map(|p| p.as_str().to_owned()),
+        is_builtin: profile.is_builtin,
+        created_at: profile.created_at,
+        updated_at: profile.updated_at,
+        rules: profile
+            .rules
+            .iter()
+            .map(|r| ProfileRuleDto {
+                id: r.id.clone(),
+                severity: r.severity.as_str().to_owned(),
+                enabled: r.enabled,
+                title: r.title.clone(),
+                description: r.description.clone(),
+                category: r.category.as_str().to_owned(),
+                params: r.params.clone(),
+            })
+            .collect(),
+    }
 }
 
 #[cfg(test)]

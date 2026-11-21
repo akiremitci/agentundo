@@ -27,11 +27,10 @@ agentundo-recovery.workspace = true
 agentundo-storage.workspace = true
 agentundo-ai.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 tauri.workspace = true
 
 [dev-dependencies]
-# Verifies that the serialised IPC payloads match `ui/src/ipc/types.ts`.
-serde_json.workspace = true
 
 [features]
 # Enabled by the Tauri CLI for release builds so the frontend is embedded
