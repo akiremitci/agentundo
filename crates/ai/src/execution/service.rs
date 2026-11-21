@@ -23,8 +23,7 @@ use tracing::info;
 
 use crate::consent::{ConsentError, ConsentManager, ConsentPurpose, ConsentRecord, DataScope};
 use crate::provider::{
-    AiProvider, CompletionRequest, CompletionResponse, ProviderError,
-    ProviderId,
+    AiProvider, CompletionRequest, CompletionResponse, ProviderError, ProviderId,
 };
 use crate::quota::{QuotaError, QuotaLimits, QuotaManager};
 use crate::security::KeychainManager;
@@ -365,8 +364,8 @@ pub enum ExecutionError {
 mod tests {
     use super::*;
     use crate::provider::{
-        ChatMessage, ChatRole, CompletionRequest, FinishReason, ProviderId,
-        ProviderCapabilities, TokenUsage,
+        ChatMessage, ChatRole, CompletionRequest, FinishReason, ProviderCapabilities, ProviderId,
+        TokenUsage,
     };
     use crate::quota::QuotaLimits;
     use async_trait::async_trait;

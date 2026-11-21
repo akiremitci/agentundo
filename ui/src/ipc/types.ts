@@ -28,6 +28,12 @@ export const IPC_COMMANDS = {
     recoveryPlan: 'recovery_plan',
     recoveryApply: 'recovery_apply',
     recoveryCrashRecover: 'recovery_crash_recover',
+    // Standards profiles (P3-7E)
+    listProfiles: 'list_profiles',
+    createProfile: 'create_profile',
+    updateProfile: 'update_profile',
+    deleteProfile: 'delete_profile',
+    setProjectProfile: 'set_project_profile',
 } as const;
 
 /** Union of every exposed IPC command name. */
@@ -496,4 +502,107 @@ export interface RecoveryConflictResolutionDto {
     path: string;
     /** Resolution chosen for the path. */
     resolution: RecoveryConflictOption;
+}
+/** Category of a standards rule. */
+export type RuleCategory = 'file-header' | 'repository' | 'commit-message' | 'language' | 'security' | 'custom';
+
+/** Severity of a rule. */
+export type RuleSeverity = 'error' | 'warning';
+
+/** Rule data as returned by the backend. */
+export interface ProfileRuleDto {
+    /** Stable rule identifier (e.g., "AU-HDR-001"). */
+    id: string;
+    /** Severity of findings this rule produces. */
+    severity: RuleSeverity;
+    /** Whether the rule is enabled in this profile. */
+    enabled: boolean;
+    /** Short English title shown next to a finding. */
+    title: string;
+    /** What the rule requires, in one or two sentences. */
+    description: string;
+    /** Category for grouping in the UI. */
+    category: RuleCategory;
+    /** Optional JSON parameters for parametric rules. */
+    params: unknown;
+}
+
+/** Standards profile as returned by the backend. */
+export interface StandardsProfileDto {
+    /** Unique profile identifier (slug-like). */
+    id: string;
+    /** Human-readable profile name. */
+    name: string;
+    /** Profile description. */
+    description: string;
+    /** Profile version number. */
+    version: number;
+    /** Base profile ID for inheritance, null for root profiles. */
+    baseProfile: string | null;
+    /** Whether this is a built-in profile shipped with AgentUndo. */
+    isBuiltin: boolean;
+    /** Creation timestamp as Unix milliseconds. */
+    createdAt: number;
+    /** Last update timestamp as Unix milliseconds. */
+    updatedAt: number;
+    /** Rules belonging to this profile. */
+    rules: ProfileRuleDto[];
+}
+
+/** Request payload for creating a custom profile. */
+export interface CreateProfileRequestDto {
+    /** Profile identifier (slug-like, user-provided). */
+    id: string;
+    /** Human-readable profile name. */
+    name: string;
+    /** Profile description. */
+    description: string;
+    /** Optional base profile ID for inheritance. */
+    baseProfile: string | null;
+    /** Rules to include in the profile. */
+    rules: ProfileRuleDto[];
+}
+
+/** Request payload for updating a custom profile. */
+export interface UpdateProfileRequestDto {
+    /** Human-readable profile name. */
+    name: string;
+    /** Profile description. */
+    description: string;
+    /** Optional base profile ID for inheritance. */
+    baseProfile: string | null;
+    /** Rules to include in the profile. */
+    rules: ProfileRuleDto[];
+}
+
+/** Response of the profile list command. */
+export interface ListProfilesResponseDto {
+    /** All available profiles. */
+    profiles: StandardsProfileDto[];
+    /** Currently selected profile for the project (null = default profile). */
+    selectedProfileId: string | null;
+}
+
+/** Request to set the active profile for a project. */
+export interface SetProjectProfileRequestDto {
+    /** Project identifier. */
+    projectId: number;
+    /** Profile ID to assign, or null to use default. */
+    profileId: string | null;
+}
+
+/** Response of the set project profile command. */
+export interface SetProjectProfileResponseDto {
+    /** The project that was updated. */
+    projectId: number;
+    /** The profile ID that was assigned (null = default). */
+    profileId: string | null;
+}
+
+/** Result of deleting a custom profile. */
+export interface DeleteProfileResponseDto {
+    /** The profile ID that was deleted. */
+    id: string;
+    /** Whether the deletion succeeded. */
+    deleted: boolean;
 }

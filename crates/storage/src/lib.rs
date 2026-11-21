@@ -14,6 +14,7 @@
 //! - [`SqliteChangeRepository`] for sessions, operations and change sets.
 //! - [`SqliteRecoveryJournalStore`] for the undo/redo recovery journal.
 //! - [`ProjectLock`] for cross-process exclusive access to one project.
+//! - [`SqliteStandardsProfileRepository`] for standards profiles and rules.
 //!
 //! [`Storage`] wires them together for a resolved [`DataPaths`] directory.
 //! Schema changes are append-only migrations tracked in the
@@ -32,6 +33,7 @@ pub mod project_lock;
 pub mod project_repository;
 pub mod recovery_journal;
 pub mod snapshot_store;
+pub mod standards_profiles;
 pub mod storage;
 
 pub use change_repository::SqliteChangeRepository;
@@ -47,4 +49,5 @@ pub use recovery_journal::{
     RecoveryOperationStatus, SqliteRecoveryJournalStore,
 };
 pub use snapshot_store::{FileSnapshotStore, SqliteSnapshotStore};
+pub use standards_profiles::SqliteStandardsProfileRepository;
 pub use storage::Storage;

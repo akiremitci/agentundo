@@ -32,6 +32,7 @@ pub mod path;
 pub mod project;
 pub mod repository;
 pub mod snapshot;
+pub mod standards;
 pub mod tracker;
 
 pub use activity::{ActivityEntry, ActivityPage, ActivityQuery};
@@ -43,4 +44,8 @@ pub use id::{ChangeSetId, OperationId, ProjectId, SessionId};
 pub use project::{Project, ProjectName};
 pub use repository::ProjectRepository;
 pub use snapshot::{SnapshotMetadata, SnapshotStore, StoredSnapshot};
+pub use standards::{
+    CloneProfileError, Profile, ProfileId, ProfileIdError, ProfileName, ProfileNameError,
+    ProfileRegistry, RemoveProfileError, Rule, RuleCategory,
+};
 pub use tracker::{ChangeScope, ChangeTracker};

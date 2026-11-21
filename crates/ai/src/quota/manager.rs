@@ -325,7 +325,9 @@ impl QuotaManager {
                 });
             }
         }
-        if self.limits.monthly_requests > 0 && monthly_usage.requests + 1 > self.limits.monthly_requests {
+        if self.limits.monthly_requests > 0
+            && monthly_usage.requests + 1 > self.limits.monthly_requests
+        {
             return Err(QuotaError::Exceeded {
                 limit: self.limits.monthly_requests,
                 period: "monthly".into(),

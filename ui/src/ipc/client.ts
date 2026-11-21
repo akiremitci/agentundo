@@ -15,7 +15,10 @@ import {
     type ActivityPageDto,
     type ActivityRequestDto,
     type AppVersionInfo,
+    type CreateProfileRequestDto,
+    type DeleteProfileResponseDto,
     type IpcCommand,
+    type ListProfilesResponseDto,
     type ProjectRemovalSummary,
     type ProjectSummary,
     type RecoveryApplyOutcomeDto,
@@ -27,8 +30,12 @@ import {
     type RecoveryScopeRequestDto,
     type RecoverySessionDto,
     type RecoveryStatusDto,
+    type SetProjectProfileRequestDto,
+    type SetProjectProfileResponseDto,
+    type StandardsProfileDto,
     type StandardsScanReportDto,
     type StorageInfoDto,
+    type UpdateProfileRequestDto,
 } from './types';
 
 /** Thrown when an IPC command fails inside the desktop shell. */
@@ -364,6 +371,51 @@ export const ipc = {
             IPC_COMMANDS.recoveryCrashRecover,
             () => [],
             { projectId },
+        );
+    },
+
+    /** Lists all available profiles and the selected one for a project. */
+    listProfiles(projectId: number): Promise<ListProfilesResponseDto> {
+        return invokeCommand<ListProfilesResponseDto>(
+            IPC_COMMANDS.listProfiles,
+            () => ({ profiles: [], selectedProfileId: null }),
+            { projectId },
+        );
+    },
+
+    /** Creates a new custom profile. */
+    createProfile(request: CreateProfileRequestDto): Promise<StandardsProfileDto> {
+        return invokeCommand<StandardsProfileDto>(
+            IPC_COMMANDS.createProfile,
+            () => refuseRegistryWrite(IPC_COMMANDS.createProfile),
+            { request },
+        );
+    },
+
+    /** Updates an existing custom profile. */
+    updateProfile(profileId: string, request: UpdateProfileRequestDto): Promise<StandardsProfileDto> {
+        return invokeCommand<StandardsProfileDto>(
+            IPC_COMMANDS.updateProfile,
+            () => refuseRegistryWrite(IPC_COMMANDS.updateProfile),
+            { profileId, request },
+        );
+    },
+
+    /** Deletes a custom profile. */
+    deleteProfile(profileId: string): Promise<DeleteProfileResponseDto> {
+        return invokeCommand<DeleteProfileResponseDto>(
+            IPC_COMMANDS.deleteProfile,
+            () => refuseRegistryWrite(IPC_COMMANDS.deleteProfile),
+            { profileId },
+        );
+    },
+
+    /** Sets the active profile for a project. */
+    setProjectProfile(request: SetProjectProfileRequestDto): Promise<SetProjectProfileResponseDto> {
+        return invokeCommand<SetProjectProfileResponseDto>(
+            IPC_COMMANDS.setProjectProfile,
+            () => refuseRegistryWrite(IPC_COMMANDS.setProjectProfile),
+            { request },
         );
     },
 };

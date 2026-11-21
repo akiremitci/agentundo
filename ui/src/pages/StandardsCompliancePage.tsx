@@ -11,6 +11,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 
 import { useI18n } from '../i18n';
 import { ipc, isTauriRuntime } from '../ipc/client';
+import { ProfileSelector } from '../components/StandardsProfiles';
 import type { ProjectSummary, StandardsScanReportDto } from '../ipc/types';
 
 function messageOf(cause: unknown): string {
@@ -25,6 +26,7 @@ export function StandardsCompliancePage() {
     const [registryError, setRegistryError] = useState<string | null>(null);
 
     const [selectedProjectId, setSelectedProjectId] = useState<number | null>(null);
+    const [selectedProfileId, setSelectedProfileId] = useState<string | null>(null);
     const [report, setReport] = useState<StandardsScanReportDto | null>(null);
     const [scanError, setScanError] = useState<string | null>(null);
 
@@ -59,6 +61,7 @@ export function StandardsCompliancePage() {
         setScanLoading(true);
         setScanError(null);
         try {
+            // TODO: When backend supports profile-specific scan, pass selectedProfileId
             const result = await ipc.standardsScan(selectedProjectId);
             if (scanRequestRef.current !== request) {
                 return;
@@ -76,7 +79,7 @@ export function StandardsCompliancePage() {
                 setScanLoading(false);
             }
         }
-    }, [selectedProjectId]);
+    }, [selectedProjectId, selectedProfileId]);
 
     const handleRefresh = async () => {
         setRefreshing(true);
@@ -159,24 +162,31 @@ export function StandardsCompliancePage() {
                             {t('projects.noProjects')}
                         </p>
                     ) : (
-                        <label className="recovery-field">
-                            <span>{t('standards.projectTitle')}</span>
-                            <select
-                                value={selectedProjectId ?? ''}
-                                onChange={(event) =>
-                                    setSelectedProjectId(
-                                        event.target.value ? Number(event.target.value) : null,
-                                    )
-                                }
+                        <>
+                            <label className="recovery-field">
+                                <span>{t('standards.projectTitle')}</span>
+                                <select
+                                    value={selectedProjectId ?? ''}
+                                    onChange={(event) =>
+                                        setSelectedProjectId(
+                                            event.target.value ? Number(event.target.value) : null,
+                                        )
+                                    }
+                                    disabled={scanLoading}
+                                >
+                                    {projects.map((project) => (
+                                        <option key={project.id} value={project.id}>
+                                            {project.name}
+                                        </option>
+                                    ))}
+                                </select>
+                            </label>
+                            <ProfileSelector
+                                projectId={selectedProjectId!}
+                                onProfileChange={setSelectedProfileId}
                                 disabled={scanLoading}
-                            >
-                                {projects.map((project) => (
-                                    <option key={project.id} value={project.id}>
-                                        {project.name}
-                                    </option>
-                                ))}
-                            </select>
-                        </label>
+                            />
+                        </>
                     )}
                 </section>
 
