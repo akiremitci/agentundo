@@ -27,6 +27,7 @@ import {
     type RecoveryScopeRequestDto,
     type RecoverySessionDto,
     type RecoveryStatusDto,
+    type StandardsScanReportDto,
     type StorageInfoDto,
 } from './types';
 
@@ -84,6 +85,18 @@ export const BROWSER_PREVIEW_VERSION = {
 export const BROWSER_PREVIEW_STORAGE_INFO: StorageInfoDto = {
     dataDir: 'browser-preview://no-data-directory',
     exists: false,
+};
+
+/** Preview report served outside the desktop shell. */
+export const BROWSER_PREVIEW_STANDARDS_REPORT: StandardsScanReportDto = {
+    projectId: 0,
+    root: 'browser-preview://no-project',
+    scannedFiles: 0,
+    skippedFiles: 0,
+    findings: [],
+    rules: [],
+    counts: { errors: 0, warnings: 0 },
+    truncated: false,
 };
 
 /** Number of recovery history rows requested by the browser preview. */
@@ -209,6 +222,11 @@ export const ipc = {
      */
     storageInfo(): Promise<StorageInfoDto> {
         return invokeCommand(IPC_COMMANDS.storageInfo, () => BROWSER_PREVIEW_STORAGE_INFO);
+    },
+
+    /** Scans a project against the default standards profile. */
+    standardsScan(projectId: number): Promise<StandardsScanReportDto> {
+        return invokeCommand(IPC_COMMANDS.standardsScan, () => BROWSER_PREVIEW_STANDARDS_REPORT, { projectId });
     },
 
     /** Lists the active projects of the registry. */

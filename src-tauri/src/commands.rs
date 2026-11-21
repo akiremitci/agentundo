@@ -7,9 +7,12 @@
 
 use std::path::PathBuf;
 
+use agentundo_ai::standards::{ScanLimits, ScanReport};
 use agentundo_core::{CoreError, Project, ProjectId, ProjectName, ProjectRepository};
 use agentundo_storage::{DataPaths, Storage};
 use serde::Serialize;
+
+use crate::recovery::load_project;
 
 use crate::state::AppState;
 
@@ -239,6 +242,129 @@ fn map_registration_error(error: CoreError) -> String {
     }
 }
 
+/// Result of the `standards_scan` command.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StandardsScanReportDto {
+    /// Stable numeric project identifier.
+    pub project_id: i64,
+    /// Absolute project root as a string.
+    pub root: String,
+    /// Number of supported files whose header was inspected.
+    pub scanned_files: usize,
+    /// Files that could not be read or were left out by a limit.
+    pub skipped_files: usize,
+    /// Deviations found by the scan.
+    pub findings: Vec<StandardsFindingDto>,
+    /// Rule definitions of the profile that was used.
+    pub rules: Vec<StandardsRuleDto>,
+    /// Finding counts per severity.
+    pub counts: StandardsCountsDto,
+    /// Whether a limit stopped the walk or the finding list early.
+    pub truncated: bool,
+}
+
+/// One deviation found by the scan.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StandardsFindingDto {
+    /// Stable rule identifier.
+    pub rule_id: String,
+    /// Severity of the rule.
+    pub severity: String,
+    /// Project-relative path in portable form.
+    pub path: String,
+    /// 1-based line of the offending content, when the rule has one.
+    pub line: Option<usize>,
+    /// Readable English explanation.
+    pub message: String,
+}
+
+/// One rule of the profile, for the screen's rule catalogue.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StandardsRuleDto {
+    /// Stable rule identifier.
+    pub id: String,
+    /// Short English title shown next to a finding.
+    pub title: String,
+    /// What the rule requires, in one or two sentences.
+    pub description: String,
+    /// Severity of the findings the rule produces.
+    pub severity: String,
+}
+
+/// Finding counts per severity.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StandardsCountsDto {
+    /// Findings of severity `error`.
+    pub errors: usize,
+    /// Findings of severity `warning`.
+    pub warnings: usize,
+}
+
+/// Converts the internal scan report into the IPC DTO.
+fn scan_report_to_dto(project_id: i64, report: ScanReport) -> StandardsScanReportDto {
+    StandardsScanReportDto {
+        project_id,
+        root: report.root.to_string_lossy().into_owned(),
+        scanned_files: report.scanned_files,
+        skipped_files: report.skipped_files,
+        findings: report
+            .findings
+            .into_iter()
+            .map(|finding| StandardsFindingDto {
+                rule_id: finding.rule.as_str().to_owned(),
+                severity: finding.severity.as_str().to_owned(),
+                path: finding.path,
+                line: finding.line,
+                message: finding.message,
+            })
+            .collect(),
+        rules: agentundo_ai::standards::default_profile()
+            .iter()
+            .map(|rule| StandardsRuleDto {
+                id: rule.id.as_str().to_owned(),
+                title: rule.title.to_owned(),
+                description: rule.description.to_owned(),
+                severity: rule.severity.as_str().to_owned(),
+            })
+            .collect(),
+        counts: StandardsCountsDto {
+            errors: report.counts.errors,
+            warnings: report.counts.warnings,
+        },
+        truncated: report.truncated,
+    }
+}
+
+/// Scans the project against the default standards profile.
+///
+/// The scan is read-only and bounded; it never follows symlinks, never enters
+/// dependency or build directories, and caps the number of files, bytes per
+/// file and findings so a large repository cannot cause unbounded work.
+#[tauri::command]
+pub async fn standards_scan(
+    state: tauri::State<'_, AppState>,
+    project_id: i64,
+) -> Result<StandardsScanReportDto, String> {
+    let storage = state.storage()?.clone();
+    let project = load_project(&storage, project_id)?;
+    let root = project.root;
+
+    // The scan runs on Tauri's blocking thread pool because it reads the
+    // filesystem and must not block the IPC thread.
+    let report = tauri::async_runtime::spawn_blocking(move || {
+        agentundo_ai::standards::scan_project(&root, &ScanLimits::default())
+    })
+    .await
+    .map_err(|error| format!("standards task could not be completed: {error}"))?
+    .map_err(|error| format!("cannot scan project {}: {error}", project_id))?;
+
+    Ok(scan_report_to_dto(project_id, report))
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -435,6 +561,72 @@ mod tests {
         assert_eq!(json["version"], "0.1.0-alpha");
         assert_eq!(json["tauriVersion"], "2.12.5");
         assert!(json.get("tauri_version").is_none());
+    }
+
+    #[test]
+    fn standards_scan_uses_the_frontend_field_names() {
+        // Build a minimal internal report with one finding of each severity.
+        use agentundo_ai::standards::{Finding, RuleId, ScanCounts, ScanReport};
+
+        let report = ScanReport {
+            root: PathBuf::from("/tmp/project"),
+            scanned_files: 10,
+            skipped_files: 2,
+            findings: vec![
+                Finding::new(
+                    RuleId::FileHeader,
+                    "src/main.rs",
+                    Some(1),
+                    "missing Copyright",
+                ),
+                Finding::new(RuleId::LicenseFile, "LICENSE", None, "no LICENSE file"),
+            ],
+            counts: ScanCounts {
+                errors: 2,
+                warnings: 0,
+            },
+            truncated: false,
+        };
+
+        let dto = scan_report_to_dto(42, report);
+
+        let json = serde_json::to_value(&dto).expect("serialises");
+
+        // Exact key set: adding a field to the DTO must fail here.
+        let mut keys: Vec<&str> = json
+            .as_object()
+            .expect("the payload is an object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "counts",
+                "findings",
+                "projectId",
+                "root",
+                "rules",
+                "scannedFiles",
+                "skippedFiles",
+                "truncated"
+            ]
+        );
+
+        assert_eq!(json["projectId"], 42);
+        assert_eq!(json["scannedFiles"], 10);
+        assert_eq!(json["skippedFiles"], 2);
+        assert_eq!(json["counts"]["errors"], 2);
+        assert_eq!(json["counts"]["warnings"], 0);
+        assert!(!json["truncated"].as_bool().expect("bool"));
+        assert_eq!(json["findings"].as_array().expect("array").len(), 2);
+        assert_eq!(json["rules"].as_array().expect("array").len(), 4);
+        // The rules carry the four default profile rules in order.
+        assert_eq!(json["rules"][0]["id"], "AU-HDR-001");
+        assert_eq!(json["rules"][1]["id"], "AU-HDR-002");
+        assert_eq!(json["rules"][2]["id"], "AU-REPO-001");
+        assert_eq!(json["rules"][3]["id"], "AU-REPO-002");
     }
 
     #[test]

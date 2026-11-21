@@ -70,6 +70,11 @@ describe('application shell', () => {
                 expect(
                     await screen.findByRole('region', { name: 'Safety safeguards' }),
                 ).toBeInTheDocument();
+            } else if (label === 'Standards Compliance') {
+                // The standards screen is now implemented and shows the empty project state.
+                expect(
+                    await screen.findByText('No projects are registered yet. Register a project in the Projects screen, then refresh.'),
+                ).toBeInTheDocument();
             } else {
                 expect(screen.getByText('Coming in a later phase')).toBeInTheDocument();
             }

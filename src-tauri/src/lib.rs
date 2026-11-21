@@ -22,8 +22,9 @@ pub use activity::{
     ActivityFileDto, ActivityPageDto, ActivityRequestDto,
 };
 pub use commands::{
-    app_version, list_projects, register_project, remove_project, storage_info, AppVersionInfo,
-    ProjectRemovalSummary, ProjectSummary, StorageInfoDto,
+    app_version, list_projects, register_project, remove_project, standards_scan, storage_info,
+    AppVersionInfo, ProjectRemovalSummary, ProjectSummary, StandardsCountsDto, StandardsFindingDto,
+    StandardsRuleDto, StandardsScanReportDto, StorageInfoDto,
 };
 pub use recovery::{
     list_sessions, recovery_apply, recovery_crash_recover, recovery_history, recovery_plan,
@@ -45,6 +46,7 @@ pub fn run() {
             commands::list_projects,
             commands::register_project,
             commands::remove_project,
+            commands::standards_scan,
             activity::activity_page,
             activity::activity_detail,
             activity::activity_agents,

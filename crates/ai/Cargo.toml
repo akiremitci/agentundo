@@ -1,0 +1,21 @@
+# Copyright (c) 2026 Ahmet Kiremitci.
+# Licensed under the Apache License, Version 2.0.
+#
+# File: Cargo.toml
+# Author: Ahmet Kiremitci
+# Description: Manifest of the AgentUndo standards and AI module crate
+
+[package]
+name = "agentundo-ai"
+version.workspace = true
+edition = "2021"
+license = "Apache-2.0"
+authors = ["Ahmet Kiremitci"]
+description = "Deterministic standards compliance checks; AI review lands in later phases"
+publish = false
+
+[dependencies]
+agentundo-core.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
