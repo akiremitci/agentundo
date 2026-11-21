@@ -16,6 +16,12 @@ publish = false
 
 [dependencies]
 agentundo-core.workspace = true
+async-trait = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["sync", "macros", "rt-multi-thread"] }
+tokio-util = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
 
 [dev-dependencies]
 tempfile.workspace = true
+tokio = { workspace = true, features = ["sync", "macros", "rt-multi-thread", "test-util"] }
