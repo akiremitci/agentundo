@@ -64,6 +64,12 @@ describe('application shell', () => {
                 expect(
                     await screen.findByText('No agent operation has been recorded yet.'),
                 ).toBeInTheDocument();
+            } else if (label === 'Settings') {
+                // The settings screen is real; its read-only safeguards panel is
+                // always rendered, in the browser preview as well.
+                expect(
+                    await screen.findByRole('region', { name: 'Safety safeguards' }),
+                ).toBeInTheDocument();
             } else {
                 expect(screen.getByText('Coming in a later phase')).toBeInTheDocument();
             }

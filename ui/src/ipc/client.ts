@@ -27,6 +27,7 @@ import {
     type RecoveryScopeRequestDto,
     type RecoverySessionDto,
     type RecoveryStatusDto,
+    type StorageInfoDto,
 } from './types';
 
 /** Thrown when an IPC command fails inside the desktop shell. */
@@ -72,6 +73,18 @@ export const BROWSER_PREVIEW_VERSION = {
     version: '0.0.0-browser',
     tauriVersion: null,
 } as unknown as AppVersionInfo;
+
+/**
+ * Storage information used when no desktop shell is attached.
+ *
+ * A plain browser has no AgentUndo data directory at all, so the preview
+ * reports a clearly marked placeholder path and `exists: false` instead of a
+ * plausible-looking local path that would never be read or written.
+ */
+export const BROWSER_PREVIEW_STORAGE_INFO: StorageInfoDto = {
+    dataDir: 'browser-preview://no-data-directory',
+    exists: false,
+};
 
 /** Number of recovery history rows requested by the browser preview. */
 export const DEFAULT_RECOVERY_HISTORY_LIMIT = 50;
@@ -186,6 +199,16 @@ export const ipc = {
     /** Reads the application and Tauri versions. */
     appVersion(): Promise<AppVersionInfo> {
         return invokeCommand(IPC_COMMANDS.appVersion, () => BROWSER_PREVIEW_VERSION);
+    },
+
+    /**
+     * Reads the resolved data directory and whether it exists on disk.
+     *
+     * The backend reports the path only; resolving it never creates the
+     * directory and never opens the database.
+     */
+    storageInfo(): Promise<StorageInfoDto> {
+        return invokeCommand(IPC_COMMANDS.storageInfo, () => BROWSER_PREVIEW_STORAGE_INFO);
     },
 
     /** Lists the active projects of the registry. */

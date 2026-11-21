@@ -73,8 +73,54 @@ export const tr: Translations = {
         },
         settings: {
             title: 'Ayarlar',
-            description: 'Tema, arayüz dili, veri klasörü ve güvenlik tercihlerini düzenleyin.',
+            description:
+                'Temayı ve arayüz dilini ayarlayın, veri klasörünü inceleyin ve güvenlik korumalarını gözden geçirin.',
         },
+    },
+    settings: {
+        eyebrow: 'Tercihler',
+        refresh: 'Yenile',
+        refreshing: 'Yenileniyor…',
+        browserPreviewNote:
+            'Masaüstü arka ucu bağlı değil; sürüm ve veri klasörü bilgileri önizleme değerleridir.',
+        themeTitle: 'Renk teması',
+        themeLegend: 'Bir tema seçin',
+        themeHint:
+            'Hem burada hem üst çubuktaki anahtarda hemen uygulanır ve bu makinede saklanır.',
+        languageTitle: 'Arayüz dili',
+        languageLegend: 'Bir dil seçin',
+        languageHint:
+            'Hem burada hem üst çubuktaki seçicide hemen uygulanır ve bu makinede saklanır.',
+        appInfoTitle: 'Uygulama bilgileri',
+        appInfoLoading: 'Uygulama bilgileri yükleniyor…',
+        appInfoErrorTitle: 'Uygulama bilgileri okunamadı',
+        productName: 'Ürün',
+        version: 'Sürüm',
+        tauriVersion: 'Tauri çalışma zamanı',
+        tauriUnavailable: 'Bildirilmedi',
+        dataTitle: 'Veri klasörü',
+        dataHint:
+            'AgentUndo veritabanını ve anlık görüntülerini burada tutar. Bu ekran yalnızca konumu bildirir; hiçbir şey oluşturmaz veya değiştirmez.',
+        dataLoading: 'Veri klasörü çözümleniyor…',
+        dataErrorTitle: 'Veri klasörü okunamadı',
+        dataPath: 'Yol',
+        dataState: 'Durum',
+        dataPresent: 'Mevcut',
+        dataMissing: 'Yok',
+        dataMissingHint:
+            'Klasör diskte yok. AgentUndo onu ilk kez veri yazdığında oluşturur; bu ekranı açmak hiçbir şey oluşturmaz.',
+        retry: 'Yeniden dene',
+        policyTitle: 'Güvenlik korumaları',
+        policyIntro:
+            'Her uygulama aynı denetimlerden geçer. AgentUndo içindeki hiçbir ekran veya tercih bu korumaları kapatamaz.',
+        policyConfirm:
+            'Açık onay: bir plan ancak incelediğinizi onayladıktan sonra uygulanır.',
+        policyFingerprint:
+            'Parmak izi denetimi: uygulama, önizlediğiniz planın parmak izine bağlıdır ve plan bu arada değiştiyse reddedilir.',
+        policyResolutions:
+            'Dosya bazında çakışmalar: her çakışan dosya ayrı ayrı, mevcut içeriği koru, yine de geri yükle veya iptal et olarak çözülür.',
+        policyFooter:
+            'Bu korumaları bu ekran değil, arka uç uygular. Hiçbir ayar, anahtar veya tercih bunları zayıflatmaz.',
     },
     dashboard: {
         eyebrow: 'Genel Bakış',

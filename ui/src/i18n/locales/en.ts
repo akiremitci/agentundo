@@ -72,8 +72,53 @@ export const en = {
         settings: {
             title: 'Settings',
             description:
-                'Adjust the theme, the interface language, the data directory and the safety preferences.',
+                'Adjust the theme and the interface language, inspect the data directory and review the safety safeguards.',
         },
+    },
+    settings: {
+        eyebrow: 'Preferences',
+        refresh: 'Refresh',
+        refreshing: 'Refreshing…',
+        browserPreviewNote:
+            'The desktop backend is not attached; version and data directory details are preview values.',
+        themeTitle: 'Color theme',
+        themeLegend: 'Choose a theme',
+        themeHint:
+            'Applies immediately, here and in the header toggle, and is stored on this machine.',
+        languageTitle: 'Interface language',
+        languageLegend: 'Choose a language',
+        languageHint:
+            'Applies immediately, here and in the header switcher, and is stored on this machine.',
+        appInfoTitle: 'Application information',
+        appInfoLoading: 'Loading application information…',
+        appInfoErrorTitle: 'Application information could not be read',
+        productName: 'Product',
+        version: 'Version',
+        tauriVersion: 'Tauri runtime',
+        tauriUnavailable: 'Not reported',
+        dataTitle: 'Data directory',
+        dataHint:
+            'AgentUndo keeps its database and snapshots here. This screen only reports the location; it never creates or changes anything.',
+        dataLoading: 'Resolving the data directory…',
+        dataErrorTitle: 'The data directory could not be read',
+        dataPath: 'Path',
+        dataState: 'Status',
+        dataPresent: 'Present',
+        dataMissing: 'Missing',
+        dataMissingHint:
+            'The directory does not exist on disk. AgentUndo creates it the first time it stores data; opening this screen creates nothing.',
+        retry: 'Retry',
+        policyTitle: 'Safety safeguards',
+        policyIntro:
+            'Every apply goes through the same checks. No screen or preference in AgentUndo can switch them off.',
+        policyConfirm:
+            'Explicit confirmation: a plan is applied only after you confirm that you reviewed it.',
+        policyFingerprint:
+            'Fingerprint check: an apply is bound to the fingerprint of the plan you previewed and is refused when the plan changed in the meantime.',
+        policyResolutions:
+            'Per-file conflicts: each conflicted file is resolved on its own as keep current, restore anyway or abort.',
+        policyFooter:
+            'These safeguards are enforced by the backend, not by this screen. No setting, toggle or preference weakens them.',
     },
     dashboard: {
         eyebrow: 'Overview',
