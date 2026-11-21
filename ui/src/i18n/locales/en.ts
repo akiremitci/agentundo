@@ -74,7 +74,32 @@ export const en = {
             description:
                 'Adjust the theme and the interface language, inspect the data directory and review the safety safeguards.',
         },
-    },
+            eyebrow: 'Standards',
+            scan: 'Scan',
+            scanning: 'Scanning…',
+            refresh: 'Refresh',
+            refreshing: 'Refreshing…',
+            browserPreviewNote:
+                'The desktop backend is not attached; standards scan results are preview values.',
+            projectTitle: 'Project',
+            projectHint: 'Choose a registered project to scan.',
+            summaryTitle: 'Summary',
+            scannedFiles: 'Files inspected',
+            skippedFiles: 'Files skipped',
+            errors: 'Errors',
+            warnings: 'Warnings',
+            truncated: 'Report truncated by limit',
+            noFindings: 'No deviations found.',
+            findingsTitle: 'Findings',
+            findingsEmpty: 'The scan found no deviations for the selected project.',
+            ruleCatalogTitle: 'Rule catalogue',
+            ruleCatalogHint:
+                'The four rules below are the default profile shipped with AgentUndo. No overall compliance score is shown; a percentage over an incomplete rule set would overstate what was checked.',
+            rulesNotChecked:
+                'The following AgentUndo standards are not checked by this scan: commit message format (Conventional Commits), language rules, file headers on auto-generated files, and ownership/migration rules.',
+            scanErrorTitle: 'Standards scan could not be read',
+            retry: 'Retry',
+        },
     settings: {
         eyebrow: 'Preferences',
         refresh: 'Refresh',
@@ -119,6 +144,33 @@ export const en = {
             'Per-file conflicts: each conflicted file is resolved on its own as keep current, restore anyway or abort.',
         policyFooter:
             'These safeguards are enforced by the backend, not by this screen. No setting, toggle or preference weakens them.',
+    },
+    standards: {
+        eyebrow: 'Standards',
+        scan: 'Scan',
+        scanning: 'Scanning…',
+        refresh: 'Refresh',
+        refreshing: 'Refreshing…',
+        browserPreviewNote:
+            'The desktop backend is not attached; standards scan results are preview values.',
+        projectTitle: 'Project',
+        projectHint: 'Choose a registered project to scan.',
+        summaryTitle: 'Summary',
+        scannedFiles: 'Files inspected',
+        skippedFiles: 'Files skipped',
+        errors: 'Errors',
+        warnings: 'Warnings',
+        truncated: 'Report truncated by limit',
+        noFindings: 'No deviations found.',
+        findingsTitle: 'Findings',
+        findingsEmpty: 'The scan found no deviations for the selected project.',
+        ruleCatalogTitle: 'Rule catalogue',
+        ruleCatalogHint:
+            'The four rules below are the default profile shipped with AgentUndo. No overall compliance score is shown; a percentage over an incomplete rule set would overstate what was checked.',
+        rulesNotChecked:
+            'The following AgentUndo standards are not checked by this scan: commit message format (Conventional Commits), language rules, file headers on auto-generated files, and ownership/migration rules.',
+        scanErrorTitle: 'Standards scan could not be read',
+        retry: 'Retry',
     },
     dashboard: {
         eyebrow: 'Overview',
@@ -190,6 +242,8 @@ export const en = {
         emptyTitle: 'No projects are registered yet.',
         emptyHint:
             'Register a folder above to start protecting it. Nothing is written into the folder when you register it.',
+        noProjects:
+            'No projects are registered yet. Register a project in the Projects screen, then refresh.',
         registeredAt: 'Registered',
         remove: 'Remove from registry',
         removeDialogTitle: 'Remove this project from the registry?',
@@ -430,6 +484,7 @@ export const en = {
         themeDark: 'Dark',
         themeToggleLabel: 'Toggle color theme',
         mainNavigationLabel: 'Main navigation',
+        line: 'line {line}',
     },
     footer: {
         phase: 'Phase 1 · Foundation',

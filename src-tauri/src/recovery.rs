@@ -776,7 +776,7 @@ fn build_plan(
 }
 
 /// Loads the registered project and rejects unknown identifiers.
-fn load_project(storage: &Storage, project_id: i64) -> Result<Project, String> {
+pub(crate) fn load_project(storage: &Storage, project_id: i64) -> Result<Project, String> {
     let id = ProjectId::new(project_id)
         .map_err(|_| format!("project id must be a positive number, got {project_id}"))?;
     storage

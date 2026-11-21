@@ -13,6 +13,7 @@
  * a renamed command fails at runtime, not at compile time.
  */
 export const IPC_COMMANDS = {
+    standardsScan: 'standards_scan',
     appVersion: 'app_version',
     storageInfo: 'storage_info',
     listProjects: 'list_projects',
@@ -48,6 +49,37 @@ export interface StorageInfoDto {
     dataDir: string;
     /** Whether the data directory currently exists on disk. */
     exists: boolean;
+}
+
+export interface StandardsFindingDto {
+    ruleId: string;
+    severity: 'error' | 'warning';
+    path: string;
+    line: number | null;
+    message: string;
+}
+
+export interface StandardsRuleDto {
+    id: string;
+    title: string;
+    description: string;
+    severity: 'error' | 'warning';
+}
+
+export interface StandardsCountsDto {
+    errors: number;
+    warnings: number;
+}
+
+export interface StandardsScanReportDto {
+    projectId: number;
+    root: string;
+    scannedFiles: number;
+    skippedFiles: number;
+    findings: readonly StandardsFindingDto[];
+    rules: readonly StandardsRuleDto[];
+    counts: StandardsCountsDto;
+    truncated: boolean;
 }
 
 /** Result rows of the `list_projects` command. */

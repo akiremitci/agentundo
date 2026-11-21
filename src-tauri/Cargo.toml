@@ -25,6 +25,7 @@ tauri-build.workspace = true
 agentundo-core.workspace = true
 agentundo-recovery.workspace = true
 agentundo-storage.workspace = true
+agentundo-ai.workspace = true
 serde.workspace = true
 tauri.workspace = true
 

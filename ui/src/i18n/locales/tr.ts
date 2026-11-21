@@ -7,13 +7,11 @@
  * Description: Placeholder Turkish translation dictionary
  */
 
-import type { Translations } from './en';
-
 /**
  * Second locale that proves the i18n plumbing works end to end. The wording is
  * provisional and will be reviewed by a native speaker before the first release.
  */
-export const tr: Translations = {
+export const tr = {
     app: {
         name: 'AgentUndo',
         slogan: 'Yapay Zeka Kodlama Ajanları için Bağımsız Güvenlik Katmanı',
@@ -76,7 +74,32 @@ export const tr: Translations = {
             description:
                 'Temayı ve arayüz dilini ayarlayın, veri klasörünü inceleyin ve güvenlik korumalarını gözden geçirin.',
         },
-    },
+            eyebrow: 'Standartlar',
+            scan: 'Tara',
+            scanning: 'Taranıyor…',
+            refresh: 'Yenile',
+            refreshing: 'Yenileniyor…',
+            browserPreviewNote:
+                'Masaüstü arka ucu bağlı değil; standart tarama sonuçları önizleme değerleridir.',
+            projectTitle: 'Proje',
+            projectHint: 'Taranacak kayıtlı bir proje seçin.',
+            summaryTitle: 'Özet',
+            scannedFiles: 'İncelenen dosyalar',
+            skippedFiles: 'Atlanan dosyalar',
+            errors: 'Hatalar',
+            warnings: 'Uyarılar',
+            truncated: 'Rapor limit tarafından kısaltıldı',
+            noFindings: 'Sapma bulunamadı.',
+            findingsTitle: 'Bulgular',
+            findingsEmpty: 'Tarama seçilen proje için hiç sapma bulmadı.',
+            ruleCatalogTitle: 'Kural kataloğu',
+            ruleCatalogHint:
+                'Aşağıdaki dört kural, AgentUndo ile gelen varsayılan profildir. Eksik bir kural seti üzerindeki bir yüzde, ne denetlendiğini abartır, bu yüzden genel bir uyum puanı gösterilmez.',
+            rulesNotChecked:
+                'Bu tarama aşağıdaki AgentUndo standartlarını denetlemez: git commit mesajı biçimi (Conventional Commits), dil kuralları, otomatik üretilen dosyalardaki dosya başlıkları ve sahiplik/geçiş kuralları.',
+            scanErrorTitle: 'Standart tarama okunamadı',
+            retry: 'Yeniden dene',
+        },
     settings: {
         eyebrow: 'Tercihler',
         refresh: 'Yenile',
@@ -121,6 +144,33 @@ export const tr: Translations = {
             'Dosya bazında çakışmalar: her çakışan dosya ayrı ayrı, mevcut içeriği koru, yine de geri yükle veya iptal et olarak çözülür.',
         policyFooter:
             'Bu korumaları bu ekran değil, arka uç uygular. Hiçbir ayar, anahtar veya tercih bunları zayıflatmaz.',
+    },
+    standards: {
+        eyebrow: 'Standartlar',
+        scan: 'Tara',
+        scanning: 'Taranıyor…',
+        refresh: 'Yenile',
+        refreshing: 'Yenileniyor…',
+        browserPreviewNote:
+            'Masaüstü arka ucu bağlı değil; standart tarama sonuçları önizleme değerleridir.',
+        projectTitle: 'Proje',
+        projectHint: 'Taranacak kayıtlı bir proje seçin.',
+        summaryTitle: 'Özet',
+        scannedFiles: 'İncelenen dosyalar',
+        skippedFiles: 'Atlanan dosyalar',
+        errors: 'Hatalar',
+        warnings: 'Uyarılar',
+        truncated: 'Rapor limit tarafından kısaltıldı',
+        noFindings: 'Sapma bulunamadı.',
+        findingsTitle: 'Bulgular',
+        findingsEmpty: 'Tarama seçilen proje için hiç sapma bulmadı.',
+        ruleCatalogTitle: 'Kural kataloğu',
+        ruleCatalogHint:
+            'Aşağıdaki dört kural, AgentUndo ile gelen varsayılan profildir. Eksik bir kural seti üzerindeki bir yüzde, ne denetlendiğini abartır, bu yüzden genel bir uyum puanı gösterilmez.',
+        rulesNotChecked:
+            'Bu tarama aşağıdaki AgentUndo standartlarını denetlemez: git commit mesajı biçimi (Conventional Commits), dil kuralları, otomatik üretilen dosyalardaki dosya başlıkları ve sahiplik/geçiş kuralları.',
+        scanErrorTitle: 'Standart tarama okunamadı',
+        retry: 'Yeniden dene',
     },
     dashboard: {
         eyebrow: 'Genel Bakış',
@@ -192,6 +242,8 @@ export const tr: Translations = {
         emptyTitle: 'Henüz kayıtlı proje yok.',
         emptyHint:
             'Korumaya başlamak için yukarıdan bir klasör kaydedin. Kayıt sırasında klasörün içine hiçbir şey yazılmaz.',
+        noProjects:
+            'Henüz kayıtlı proje yok. Projeler ekranında bir proje kaydedin, sonra yenileyin.',
         registeredAt: 'Kayıt',
         remove: 'Kayıttan kaldır',
         removeDialogTitle: 'Bu proje kayıttan kaldırılsın mı?',
@@ -431,9 +483,11 @@ export const tr: Translations = {
         themeDark: 'Koyu',
         themeToggleLabel: 'Renk temasını değiştir',
         mainNavigationLabel: 'Ana gezinme',
+        line: 'satır {line}',
     },
     footer: {
         phase: '1. Aşama · Temel',
         slogan: 'Anlık görüntüler ve geri yükleme bilgisayarınızda kalır.',
     },
 };
+
