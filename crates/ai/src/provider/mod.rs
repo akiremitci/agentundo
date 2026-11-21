@@ -144,6 +144,16 @@ pub struct ChatMessage {
     pub content: String,
 }
 
+impl ChatMessage {
+    /// Creates a new chat message.
+    pub fn new(role: ChatRole, content: impl Into<String>) -> Self {
+        Self {
+            role,
+            content: content.into(),
+        }
+    }
+}
+
 /// Role of a chat message author.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -155,7 +165,7 @@ pub enum ChatRole {
 }
 
 /// Request sent to a provider for a completion.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct CompletionRequest {
     /// Model identifier (must be one of [`ModelInfo::id`] from the provider).
     pub model: String,
@@ -431,10 +441,72 @@ pub enum ProviderRegistryError {
     DuplicateId(ProviderId),
 }
 
+/// Ollama HTTP API provider implementation.
+pub mod ollama;
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
     use tokio_util::sync::CancellationToken;
+
+    // Minimal test provider for registry tests - manually implements AiProvider
+    // without async_trait macro to avoid stack overflow in tests
+    struct TestProvider {
+        id: ProviderId,
+        name: &'static str,
+        model: &'static str,
+    }
+
+    impl TestProvider {
+        fn new(id: &str) -> Self {
+            Self {
+                id: ProviderId::new(id).unwrap(),
+                name: "Test Provider",
+                model: "test-model",
+            }
+        }
+    }
+
+    #[async_trait]
+    impl AiProvider for TestProvider {
+        fn id(&self) -> ProviderId {
+            self.id.clone()
+        }
+
+        fn name(&self) -> &str {
+            self.name
+        }
+
+        fn default_model(&self) -> &str {
+            self.model
+        }
+
+        fn capabilities(&self) -> ProviderCapabilities {
+            ProviderCapabilities::default()
+        }
+
+        async fn complete(
+            &self,
+            _request: CompletionRequest,
+            _cancellation: CancellationToken,
+        ) -> Result<CompletionResponse, ProviderError> {
+            Ok(CompletionResponse {
+                content: "test".into(),
+                usage: TokenUsage::default(),
+                model: self.model.into(),
+                finish_reason: FinishReason::Stop,
+            })
+        }
+
+        async fn list_models(&self) -> Result<Vec<ModelInfo>, ProviderError> {
+            Ok(vec![])
+        }
+
+        fn estimate_tokens(&self, _text: &str) -> usize {
+            0
+        }
+    }
 
     #[test]
     fn provider_id_new_valid() {
@@ -446,6 +518,66 @@ mod tests {
     fn provider_id_new_empty_fails() {
         assert_eq!(ProviderId::new(""), Err(ProviderIdError::Empty));
         assert_eq!(ProviderId::new("   "), Err(ProviderIdError::Empty));
+    }
+
+    #[test]
+    fn provider_registry_register_and_get() {
+        let mut registry = ProviderRegistry::new();
+        let provider = Arc::new(TestProvider::new("test:1"));
+        registry.register(provider.clone()).unwrap();
+
+        let got = registry.get(&ProviderId::new("test:1").unwrap()).unwrap();
+        assert_eq!(got.id().as_str(), "test:1");
+        assert_eq!(got.name(), "Test Provider");
+    }
+
+    #[test]
+    fn provider_registry_duplicate_id_fails() {
+        let mut registry = ProviderRegistry::new();
+        registry
+            .register(Arc::new(TestProvider::new("test:1")))
+            .unwrap();
+        let err = registry.register(Arc::new(TestProvider::new("test:1")));
+        assert!(err.is_err());
+        match err {
+            Err(ProviderRegistryError::DuplicateId(e)) => assert_eq!(e.as_str(), "test:1"),
+            _ => panic!("expected DuplicateId"),
+        }
+    }
+
+    #[test]
+    fn provider_registry_replace() {
+        let mut registry = ProviderRegistry::new();
+        registry
+            .register(Arc::new(TestProvider::new("test:1")))
+            .unwrap();
+        registry.replace(Arc::new(TestProvider::new("test:1")));
+        assert_eq!(registry.len(), 1);
+    }
+
+    #[test]
+    fn provider_registry_remove() {
+        let mut registry = ProviderRegistry::new();
+        let id = ProviderId::new("test:1").unwrap();
+        registry
+            .register(Arc::new(TestProvider::new("test:1")))
+            .unwrap();
+        assert!(registry.remove(&id));
+        assert!(!registry.remove(&id));
+        assert!(registry.get(&id).is_none());
+    }
+
+    #[test]
+    fn provider_registry_list_order() {
+        let mut registry = ProviderRegistry::new();
+        registry.register(Arc::new(TestProvider::new("a"))).unwrap();
+        registry.register(Arc::new(TestProvider::new("b"))).unwrap();
+        registry.register(Arc::new(TestProvider::new("c"))).unwrap();
+        let list = registry.list();
+        assert_eq!(list.len(), 3);
+        assert_eq!(list[0].as_str(), "a");
+        assert_eq!(list[1].as_str(), "b");
+        assert_eq!(list[2].as_str(), "c");
     }
 
     #[test]
