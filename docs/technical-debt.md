@@ -89,16 +89,24 @@ commit `d7b3447`. The items below are what remains open after that close-out.
 | P34-7 | NIT | OPEN | Refresh performs a redundant third bundle read | desktop-engineer |
 | P34-8 | NIT | ACCEPTED | Error alerts have Retry but no Dismiss | desktop-engineer |
 | P34-9 | NIT | OPEN | Registry-driven selection keeps the previous plan preview | desktop-engineer |
+| P35-1 | NIT | ACCEPTED | A failed Settings refresh clears the last read payload | desktop-engineer |
+| P35-2 | NIT | OPEN | Browser preview renders the real "missing directory" hint | desktop-engineer |
+| P35-3 | NIT | OPEN | Version error branch and clear-on-error unpinned by tests | desktop-engineer |
+| P35-4 | NIT | OPEN | `refreshing` flag is not token-guarded (defence-in-depth) | desktop-engineer |
 
 The `P31-*` rows come from the P3-1 review, the `P32-*` rows from the P3-2 review,
-the `P33-*` rows from the P3-3 review, and the `P34-*` rows from the P3-4 review
-(see the last four sections). The two MINOR items from the P3-1 review that were
+the `P33-*` rows from the P3-3 review, the `P34-*` rows from the P3-4 review, and
+the `P35-*` rows from the structured self-review of P3-5 (see the last five
+sections). The two MINOR items from the P3-1 review that were
 scheduled work rather than debt (`P31-S1`, `P31-S2`) are now CLOSED; they stay
 recorded in their own subsection there for traceability instead of being deleted.
 The `fix-round` rows `P32-9`..`P32-13` were added by the review of that fix round,
 the seven `P33-8`..`P33-14` rows by the re-review of the P3-3 fix round (range
 `33adc01..1bd95a3`), and the nine `P34-*` rows by the P3-4 review (range
-`7c3bebc..eed44a0`).
+`7c3bebc..eed44a0`). The four `P35-*` rows were added while closing P3-5
+(range `c4a290a..9fb2ed1`); that close-out used a structured self-review because
+the independent reviewer could not be delegated in that session, so those rows
+carry the self-review as their only provenance.
 
 ## Windows — open items
 
@@ -410,3 +418,28 @@ race hardening, test coverage of existing guards, refresh economy, and UI polish
 | P34-7 | NIT-5 | NIT | OPEN | `ui/src/pages/RecoveryPage.tsx` (~:818-826): Refresh now reads the registry and the journal bundle, and a registry-driven re-selection can trigger a third read. Correct by request tokens, but the extra IPC is redundant. Exit: skip the direct bundle read when the registry read already re-selected. |
 | P34-8 | NIT-6 | NIT | ACCEPTED | `ui/src/pages/RecoveryPage.tsx` (~:586-604, :836-856): the `projectsError`/`projectError` alerts offer Retry but no Dismiss, so the dismiss affordance of the old aggregated banner is gone. Consistent with the rule that a failed read must stay visible. Accepted; add Dismiss only if it cannot hide a failure permanently. |
 | P34-9 | P3-4 review | NIT | OPEN | `ui/src/pages/RecoveryPage.tsx` (~:287): a registry-driven project change (`loadProjects` setting `projectId`) does not call `resetPlan()`, so a previous project's plan preview or `crashResult` can stay on screen until the next user action; the backend fingerprint is the only guard and Apply refuses. Pre-existing — surfaced by this review, not introduced by the slice. Exit: reset the plan when the selection changes from the registry path. |
+
+## P3-5 close-out findings (recorded 2026-11-21)
+
+The P3-5 Settings slice (range `c4a290a..9fb2ed1`, backend `19fbc27`, frontend
+`001d9f1`) was closed after a structured self-review rather than an independent
+review: the reviewer subagent was unavailable in that session. The self-review
+checked the changed paths of both commits against their allowlists (exact), the
+merged gates (386 Rust / 169 UI, clippy, fmt, tsc and the production build), the
+`storage_info` contract, the reuse of the existing providers, and two mutation
+checks (removing the stale-response guard and disabling the error branch each
+turned a settings test red). No BLOCKER and no MAJOR were found, so the slice was
+closed per the user's instruction; the independent reviewer should still be run
+over `c4a290a..9fb2ed1` when it becomes available, and any finding it adds belongs
+in this section.
+
+The rows below are the residual findings of the self-review. None affects data
+safety or the recovery contract: the backend command is a pure read, and no
+mutating command is reachable from the screen.
+
+| Id | Review ref | Severity | Status | Item |
+| --- | --- | --- | --- | --- |
+| P35-1 | SELF-1 | NIT | ACCEPTED | `ui/src/pages/SettingsPage.tsx` (~:70-77, :95-102): a failed refresh clears the previously read payload, so the application-information and data-directory panels drop their last known values and show only the alert. Deliberate (a failed read must not keep stale values on screen) and consistent with the other pages; accepted, and the alert states the failure. Exit: only if a future UX decision prefers last-known values with an error banner. |
+| P35-2 | SELF-2 | NIT | OPEN | `ui/src/pages/SettingsPage.tsx` (~:318-326): in a plain browser the preview payload has `exists: false`, so the panel renders the real "the directory does not exist; AgentUndo creates it the first time it stores data" hint under the preview note. The note keeps it honest, but the hint describes a real directory that the preview never resolves. Exit: a preview-specific state or badge instead of the missing-directory hint. |
+| P35-3 | SELF-3 | NIT | OPEN | `ui/src/pages/SettingsPage.test.tsx`: the data-directory error branch is mutation-verified, but the application-information error branch and its clear-on-error path have no test, so disabling that branch would keep the suite green. Exit: an `appVersion` rejection test that fails when the version error branch is removed. |
+| P35-4 | SELF-4 | NIT | OPEN | `ui/src/pages/SettingsPage.tsx` (~:115-123): `handleRefresh` owns the `refreshing` flag without a monotonic token. The Refresh button is disabled while the flag is set, so the UI cannot start two refreshes; the guard would only matter for a programmatic caller. Defence-in-depth, same class as P34-2. Exit: a request token, or a test that pins the disabled state while refreshing. |
