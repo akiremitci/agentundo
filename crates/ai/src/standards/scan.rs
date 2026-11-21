@@ -113,8 +113,16 @@ impl Walker {
             && !is_regular_file(&self.root.join("LICENSE.txt"))
             && !is_regular_file(&self.root.join("LICENSE.md"))
         {
+            // Find the rule to get its severity from the profile
+            let rule_severity = self
+                .enabled_rules
+                .iter()
+                .find(|r| r.id == RuleId::LicenseFile.as_str())
+                .map(|r| r.severity)
+                .unwrap_or(agentundo_core::standards::Severity::Error);
             self.push(Finding::new(
                 RuleId::LicenseFile,
+                rule_severity,
                 "LICENSE",
                 None,
                 "the project has no LICENSE file at its root",
@@ -129,8 +137,16 @@ impl Walker {
             && !is_regular_file(&self.root.join("README"))
             && !is_regular_file(&self.root.join("README.txt"))
         {
+            // Find the rule to get its severity from the profile
+            let rule_severity = self
+                .enabled_rules
+                .iter()
+                .find(|r| r.id == RuleId::ReadmeFile.as_str())
+                .map(|r| r.severity)
+                .unwrap_or(agentundo_core::standards::Severity::Warning);
             self.push(Finding::new(
                 RuleId::ReadmeFile,
+                rule_severity,
                 "README.md",
                 None,
                 "the project has no README.md at its root",
@@ -234,8 +250,16 @@ impl Walker {
                     inspection.missing.join(", ")
                 )
             };
+            // Find the rule to get its severity from the profile
+            let rule_severity = self
+                .enabled_rules
+                .iter()
+                .find(|r| r.id == RuleId::FileHeader.as_str())
+                .map(|r| r.severity)
+                .unwrap_or(agentundo_core::standards::Severity::Error);
             self.push(Finding::new(
                 RuleId::FileHeader,
+                rule_severity,
                 portable.clone(),
                 Some(1),
                 message,
@@ -251,8 +275,16 @@ impl Walker {
             && !inspection.file_field_matches(name)
         {
             let reported = inspection.file_field.clone().unwrap_or_default();
+            // Find the rule to get its severity from the profile
+            let rule_severity = self
+                .enabled_rules
+                .iter()
+                .find(|r| r.id == RuleId::FileHeaderName.as_str())
+                .map(|r| r.severity)
+                .unwrap_or(agentundo_core::standards::Severity::Warning);
             self.push(Finding::new(
                 RuleId::FileHeaderName,
+                rule_severity,
                 portable,
                 inspection.file_field_line,
                 format!("the File field names \"{reported}\" but the file is \"{name}\""),

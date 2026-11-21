@@ -76,20 +76,21 @@ impl SqliteStandardsProfileRepository {
                 )
                 .optional()?;
 
-            if let Some(profile_id) = assigned {
-                if let Some(profile) = self.get(&profile_id)? {
-                    return Ok(profile);
-                }
-            }
+            let profile_id = assigned.unwrap_or_else(|| "agentundo-default".to_string());
 
-            // Fall back to default profile
-            let default =
-                self.get("agentundo-default")?
-                    .ok_or_else(|| StorageError::Corrupted {
-                        message: "default profile 'agentundo-default' not found in database"
-                            .to_string(),
-                    })?;
-            Ok(default)
+            // Load profile using the existing connection to avoid deadlock
+            let row = connection
+                .query_row(
+                    &format!("{SELECT_PROFILE_COLUMNS} WHERE id = ?1"),
+                    [&profile_id],
+                    read_profile_row,
+                )
+                .optional()?
+                .ok_or_else(|| StorageError::Corrupted {
+                    message: format!("profile '{}' not found in database", profile_id),
+                })?;
+
+            profile_from_row(row, connection)
         })
     }
 
@@ -176,8 +177,8 @@ impl SqliteStandardsProfileRepository {
                 ],
             )?;
 
-            // Insert rules
-            for rule in &profile.rules {
+            // Insert rules with proper order
+            for (index, rule) in profile.rules.iter().enumerate() {
                 let params_json = serde_json::to_string(&rule.params)
                     .map_err(|e| StorageError::Corrupted {
                         message: format!("failed to serialize rule params: {e}"),
@@ -194,7 +195,7 @@ impl SqliteStandardsProfileRepository {
                         &rule.description,
                         rule.category.as_str(),
                         &params_json,
-                        0, // rule_order - simplified for now
+                        index as i32 + 1, // rule_order starts at 1
                     ],
                 )?;
             }
@@ -251,8 +252,8 @@ impl SqliteStandardsProfileRepository {
                 [profile_id],
             )?;
 
-            // Insert new rules
-            for rule in &profile.rules {
+            // Insert new rules with proper order
+            for (index, rule) in profile.rules.iter().enumerate() {
                 let params_json = serde_json::to_string(&rule.params)
                     .map_err(|e| StorageError::Corrupted {
                         message: format!("failed to serialize rule params: {e}"),
@@ -269,7 +270,7 @@ impl SqliteStandardsProfileRepository {
                         &rule.description,
                         rule.category.as_str(),
                         &params_json,
-                        0,
+                        index as i32 + 1, // rule_order starts at 1
                     ],
                 )?;
             }

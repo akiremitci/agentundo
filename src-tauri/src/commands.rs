@@ -420,7 +420,11 @@ pub struct DeleteProfileResponseDto {
 }
 
 /// Converts the internal scan report into the IPC DTO.
-fn scan_report_to_dto(project_id: i64, report: ScanReport) -> StandardsScanReportDto {
+fn scan_report_to_dto(
+    project_id: i64,
+    report: ScanReport,
+    profile: &Profile,
+) -> StandardsScanReportDto {
     StandardsScanReportDto {
         project_id,
         root: report.root.to_string_lossy().into_owned(),
@@ -437,7 +441,7 @@ fn scan_report_to_dto(project_id: i64, report: ScanReport) -> StandardsScanRepor
                 message: finding.message,
             })
             .collect(),
-        rules: agentundo_ai::standards::default_profile()
+        rules: profile
             .enabled_rules()
             .map(|rule| StandardsRuleDto {
                 id: rule.id.as_str().to_owned(),
@@ -454,7 +458,7 @@ fn scan_report_to_dto(project_id: i64, report: ScanReport) -> StandardsScanRepor
     }
 }
 
-/// Scans the project against the default standards profile.
+/// Scans the project against its assigned standards profile (or default if none).
 ///
 /// The scan is read-only and bounded; it never follows symlinks, never enters
 /// dependency or build directories, and caps the number of files, bytes per
@@ -468,20 +472,23 @@ pub async fn standards_scan(
     let project = load_project(&storage, project_id)?;
     let root = project.root;
 
+    // Get the profile assigned to this project
+    let profiles_repo = SqliteStandardsProfileRepository::new(storage.database().clone());
+    let profile = profiles_repo
+        .get_for_project(project_id)
+        .map_err(|e| format!("cannot get project profile: {e}"))?;
+
     // The scan runs on Tauri's blocking thread pool because it reads the
     // filesystem and must not block the IPC thread.
+    let profile_for_scan = profile.clone();
     let report = tauri::async_runtime::spawn_blocking(move || {
-        agentundo_ai::standards::scan_project(
-            &root,
-            &ScanLimits::default(),
-            &agentundo_ai::standards::default_profile(),
-        )
+        agentundo_ai::standards::scan_project(&root, &ScanLimits::default(), &profile_for_scan)
     })
     .await
     .map_err(|error| format!("standards task could not be completed: {error}"))?
     .map_err(|error| format!("cannot scan project {}: {error}", project_id))?;
 
-    Ok(scan_report_to_dto(project_id, report))
+    Ok(scan_report_to_dto(project_id, report, &profile))
 }
 
 /// Lists all available profiles (built-in and custom) and the currently selected profile for a project.
@@ -670,6 +677,19 @@ pub async fn set_project_profile(
     request: SetProjectProfileRequestDto,
 ) -> Result<SetProjectProfileResponseDto, String> {
     let storage = state.storage()?.clone();
+
+    // Validate project exists
+    let project_id = agentundo_core::ProjectId::new(request.project_id)
+        .map_err(|e| format!("invalid project id: {e}"))?;
+    if storage
+        .projects()
+        .get(project_id)
+        .map_err(|e| format!("cannot verify project: {e}"))?
+        .is_none()
+    {
+        return Err(format!("project {} does not exist", request.project_id));
+    }
+
     let profiles_repo = SqliteStandardsProfileRepository::new(storage.database().clone());
 
     profiles_repo
@@ -919,11 +939,18 @@ mod tests {
             findings: vec![
                 Finding::new(
                     RuleId::FileHeader,
+                    agentundo_core::standards::Severity::Error,
                     "src/main.rs",
                     Some(1),
                     "missing Copyright",
                 ),
-                Finding::new(RuleId::LicenseFile, "LICENSE", None, "no LICENSE file"),
+                Finding::new(
+                    RuleId::LicenseFile,
+                    agentundo_core::standards::Severity::Error,
+                    "LICENSE",
+                    None,
+                    "no LICENSE file",
+                ),
             ],
             counts: ScanCounts {
                 errors: 2,
@@ -932,7 +959,9 @@ mod tests {
             truncated: false,
         };
 
-        let dto = scan_report_to_dto(42, report);
+        // Use default profile for test
+        let default_profile = agentundo_ai::standards::default_profile();
+        let dto = scan_report_to_dto(42, report, &default_profile);
 
         let json = serde_json::to_value(&dto).expect("serialises");
 

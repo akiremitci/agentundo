@@ -18,7 +18,7 @@ mod scan;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use agentundo_core::standards::Profile;
+use agentundo_core::standards::{Profile, Severity as CoreSeverity};
 use serde::{Deserialize, Serialize};
 
 /// Identifier of the built-in default profile shipped with AgentUndo.
@@ -139,7 +139,7 @@ pub struct Finding {
     /// Rule that produced the finding.
     pub rule: RuleId,
     /// Severity of the rule.
-    pub severity: Severity,
+    pub severity: CoreSeverity,
     /// Project-relative path in portable (forward slash) form.
     pub path: String,
     /// 1-based line of the offending content, when the rule has one.
@@ -151,13 +151,14 @@ pub struct Finding {
 impl Finding {
     pub fn new(
         rule: RuleId,
+        severity: CoreSeverity,
         path: impl Into<String>,
         line: Option<usize>,
         message: impl Into<String>,
     ) -> Self {
         Self {
             rule,
-            severity: rule.severity(),
+            severity,
             path: path.into(),
             line,
             message: message.into(),
@@ -179,8 +180,8 @@ impl ScanCounts {
         let mut counts = Self::default();
         for finding in findings {
             match finding.severity {
-                Severity::Error => counts.errors += 1,
-                Severity::Warning => counts.warnings += 1,
+                CoreSeverity::Error => counts.errors += 1,
+                CoreSeverity::Warning => counts.warnings += 1,
             }
         }
         counts
@@ -327,6 +328,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+    use agentundo_core::standards::Severity as CoreSeverity;
 
     /// Creates a project with the two required root files.
     fn project() -> TempDir {
@@ -449,7 +451,7 @@ mod tests {
         assert_eq!(report.findings.len(), 1);
         let finding = &report.findings[0];
         assert_eq!(finding.rule, RuleId::FileHeader);
-        assert_eq!(finding.severity, Severity::Error);
+        assert_eq!(finding.severity, CoreSeverity::Error);
         assert_eq!(finding.path, "src/main.rs");
         assert_eq!(finding.line, Some(1));
         assert!(finding.message.contains("Copyright"));
@@ -465,7 +467,7 @@ mod tests {
         let report = scan(temp.path());
         assert_eq!(rules(&report.findings), ["AU-HDR-002"]);
         let finding = &report.findings[0];
-        assert_eq!(finding.severity, Severity::Warning);
+        assert_eq!(finding.severity, CoreSeverity::Warning);
         assert_eq!(finding.path, "main.rs");
         assert_eq!(finding.line, Some(4));
         assert!(finding.message.contains("other.rs"));
@@ -679,8 +681,8 @@ mod tests {
 
     #[test]
     fn disabled_rules_produce_no_findings() {
-        use agentundo_core::standards::Profile;
-        use agentundo_core::standards::Severity;
+        use agentundo_core::standards::{Profile, Severity as CoreSeverity};
+
         use agentundo_core::Timestamp;
 
         let temp = project();
@@ -696,7 +698,7 @@ mod tests {
             rules: vec![
                 Rule {
                     id: RuleId::FileHeader.as_str().to_string(),
-                    severity: Severity::Error,
+                    severity: CoreSeverity::Error,
                     enabled: false, // DISABLED
                     title: "Missing source header".to_string(),
                     description: "...".to_string(),
@@ -705,7 +707,7 @@ mod tests {
                 },
                 Rule {
                     id: RuleId::FileHeaderName.as_str().to_string(),
-                    severity: Severity::Warning,
+                    severity: CoreSeverity::Warning,
                     enabled: true,
                     title: "Header names another file".to_string(),
                     description: "...".to_string(),

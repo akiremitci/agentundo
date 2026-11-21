@@ -50,6 +50,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "standards_profiles",
         sql: include_str!("migrations/005_standards_profiles.sql"),
     },
+    Migration {
+        version: 6,
+        name: "fix_rules_primary_key",
+        sql: include_str!("migrations/006_fix_rules_primary_key.sql"),
+    },
 ];
 
 const CREATE_SCHEMA_MIGRATIONS: &str = "
@@ -205,7 +210,7 @@ mod tests {
         // Migration 002 registers the Phase 2 recovery journal, 003 adds
         // recorded file permission bits and 004 adds the soft project removal
         // marker.
-        assert_eq!(latest_version(), 5);
+        assert_eq!(latest_version(), 6);
     }
 
     #[test]
@@ -444,6 +449,7 @@ mod tests {
                 (3, "file_permissions".to_string()),
                 (4, "project_removal".to_string()),
                 (5, "standards_profiles".to_string()),
+                (6, "fix_rules_primary_key".to_string()),
             ]
         );
     }
@@ -452,11 +458,11 @@ mod tests {
     fn file_permissions_migration_is_additive_and_adds_nullable_modes() {
         let connection = migrated_connection();
 
-        assert_eq!(latest_version(), 5);
+        assert_eq!(latest_version(), 6);
         assert_eq!(
             current_version(&connection).expect("version"),
-            5,
-            "every migration up to 005 must be applied"
+            6,
+            "every migration up to 006 must be applied"
         );
 
         // Both mode columns exist, are nullable and carry no default: NULL means
@@ -521,6 +527,7 @@ mod tests {
                 (3, "file_permissions".to_string()),
                 (4, "project_removal".to_string()),
                 (5, "standards_profiles".to_string()),
+                (6, "fix_rules_primary_key".to_string()),
             ]
         );
     }
@@ -561,7 +568,10 @@ mod tests {
             )
             .expect("legacy rows");
 
-        assert_eq!(apply(&mut connection).expect("applies 003, 004 and 005"), 5);
+        assert_eq!(
+            apply(&mut connection).expect("applies 003, 004, 005 and 006"),
+            6
+        );
 
         // The legacy row survived and its modes stayed NULL.
         let modes: (Option<i64>, Option<i64>) = connection
@@ -663,7 +673,7 @@ mod tests {
             )
             .expect("legacy rows");
 
-        assert_eq!(apply(&mut connection).expect("applies 004 and 005"), 5);
+        assert_eq!(apply(&mut connection).expect("applies 004, 005 and 006"), 6);
 
         // The existing project row is untouched and starts active: removal is a
         // marker, not a rewrite of the registry.
@@ -708,14 +718,14 @@ mod tests {
         assert_eq!(*default, None, "removed_at must have no default");
 
         // Reapplying is idempotent: no migration row is repeated and the
-        // version stays at 5.
-        assert_eq!(apply(&mut connection).expect("second apply"), 5);
+        // version stays at 6.
+        assert_eq!(apply(&mut connection).expect("second apply"), 6);
         let recorded: i64 = connection
             .query_row("SELECT COUNT(*) FROM schema_migrations", [], |row| {
                 row.get(0)
             })
             .expect("count");
-        assert_eq!(recorded, 5);
+        assert_eq!(recorded, 6);
     }
 
     #[test]
