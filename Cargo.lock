@@ -24,7 +24,6 @@ name = "agentundo-ai"
 version = "0.1.0-alpha"
 dependencies = [
  "agentundo-core",
- "agentundo-storage",
  "async-trait",
  "chrono",
  "dirs 5.0.1",
@@ -73,8 +72,11 @@ dependencies = [
 name = "agentundo-core"
 version = "0.1.0-alpha"
 dependencies = [
+ "serde",
+ "serde_json",
  "sha2 0.10.9",
  "tempfile",
+ "thiserror 1.0.69",
 ]
 
 [[package]]
@@ -106,6 +108,7 @@ version = "0.1.0-alpha"
 dependencies = [
  "agentundo-core",
  "rusqlite",
+ "serde_json",
  "tempfile",
 ]
 
