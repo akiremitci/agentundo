@@ -16,6 +16,7 @@ publish = false
 
 [dependencies]
 agentundo-core.workspace = true
+agentundo-storage.workspace = true
 async-trait = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["sync", "macros", "rt-multi-thread"] }
@@ -25,6 +26,11 @@ reqwest = { workspace = true }
 url = { workspace = true }
 futures-util = { workspace = true }
 serde_json = { workspace = true }
+keyring = { workspace = true }
+dirs = { workspace = true }
+chrono = { workspace = true }
+uuid = { workspace = true }
+tracing = { workspace = true }
 
 [dev-dependencies]
 tempfile.workspace = true
