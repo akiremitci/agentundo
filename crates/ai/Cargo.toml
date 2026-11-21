@@ -16,7 +16,6 @@ publish = false
 
 [dependencies]
 agentundo-core.workspace = true
-agentundo-storage.workspace = true
 async-trait = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["sync", "macros", "rt-multi-thread"] }

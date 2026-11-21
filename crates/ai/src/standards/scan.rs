@@ -3,18 +3,22 @@
 //
 // File: scan.rs
 // Author: Ahmet Kiremitci
-// Description: Bounded read-only directory walk of the standards scan
+// Description: Filesystem walk and rule evaluation for standards scanning
 
-//! Bounded, read-only directory walk of the standards scan.
+//! Filesystem walk and rule evaluation for standards scanning.
+//!
+//! The walk is deterministic: directories are read in sorted order, files are
+//! processed in sorted order, and the same project always produces the same
+//! report. The scan is read-only and never follows symlinks.
 
-use std::fs::{self, File};
+use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
+use crate::standards::header::{comment_styles, inspect_header};
+use crate::standards::{Finding, RuleId, ScanCounts, ScanLimits, ScanReport};
 use agentundo_core::path::to_portable_string;
-
-use super::header::{comment_styles, inspect_header};
-use super::{Finding, RuleId, ScanCounts, ScanLimits, ScanReport};
+use agentundo_core::standards::{Profile, Rule};
 
 /// Directory names that are never entered.
 ///
@@ -37,11 +41,15 @@ const SKIPPED_DIRECTORIES: &[&str] = &[
     ".cache",
 ];
 
-/// Runs the walk and assembles the final report.
-pub(crate) fn run(root: &Path, limits: &ScanLimits) -> ScanReport {
+/// Runs the scan against a specific profile.
+///
+/// Only rules with `enabled == true` are evaluated.
+pub fn run(root: &Path, limits: &ScanLimits, profile: &Profile) -> ScanReport {
+    let enabled_rules: Vec<Rule> = profile.enabled_rules().cloned().collect();
     let mut walker = Walker {
         root: root.to_path_buf(),
         limits: *limits,
+        enabled_rules,
         report: ScanReport {
             root: root.to_path_buf(),
             scanned_files: 0,
@@ -52,20 +60,16 @@ pub(crate) fn run(root: &Path, limits: &ScanLimits) -> ScanReport {
         },
     };
 
-    walker.require_root_file(
-        "LICENSE",
-        RuleId::LicenseFile,
-        "the project has no LICENSE file at its root",
-    );
-    walker.require_root_file(
-        "README.md",
-        RuleId::ReadmeFile,
-        "the project has no README.md at its root",
-    );
+    // Check required root files (LICENSE, README) if their rules are enabled
+    walker.require_root_files();
+
     walker.visit(Path::new(""), 0);
 
     let mut report = walker.report;
     report.counts = ScanCounts::from_findings(&report.findings);
+    let truncated =
+        report.findings.len() >= limits.max_findings || report.scanned_files >= limits.max_files;
+    report.truncated = truncated;
     report
 }
 
@@ -79,6 +83,7 @@ fn is_regular_file(path: &Path) -> bool {
 struct Walker {
     root: PathBuf,
     limits: ScanLimits,
+    enabled_rules: Vec<Rule>,
     report: ScanReport,
 }
 
@@ -97,10 +102,39 @@ impl Walker {
         }
     }
 
-    /// Adds a finding when a root-level required file is missing.
-    fn require_root_file(&mut self, relative: &str, rule: RuleId, message: &str) {
-        if !is_regular_file(&self.root.join(relative)) {
-            self.push(Finding::new(rule, relative, None, message));
+    /// Adds findings when root-level required files are missing.
+    fn require_root_files(&mut self) {
+        // Check LICENSE if rule is enabled
+        if self
+            .enabled_rules
+            .iter()
+            .any(|r| r.id == RuleId::LicenseFile.as_str())
+            && !is_regular_file(&self.root.join("LICENSE"))
+            && !is_regular_file(&self.root.join("LICENSE.txt"))
+            && !is_regular_file(&self.root.join("LICENSE.md"))
+        {
+            self.push(Finding::new(
+                RuleId::LicenseFile,
+                "LICENSE",
+                None,
+                "the project has no LICENSE file at its root",
+            ));
+        }
+        // Check README if rule is enabled
+        if self
+            .enabled_rules
+            .iter()
+            .any(|r| r.id == RuleId::ReadmeFile.as_str())
+            && !is_regular_file(&self.root.join("README.md"))
+            && !is_regular_file(&self.root.join("README"))
+            && !is_regular_file(&self.root.join("README.txt"))
+        {
+            self.push(Finding::new(
+                RuleId::ReadmeFile,
+                "README.md",
+                None,
+                "the project has no README.md at its root",
+            ));
         }
     }
 
@@ -168,7 +202,7 @@ impl Walker {
         self.report.scanned_files += 1;
 
         let path = self.root.join(relative);
-        let Ok(file) = File::open(&path) else {
+        let Ok(file) = fs::File::open(&path) else {
             self.report.skipped_files += 1;
             return;
         };
@@ -185,7 +219,13 @@ impl Walker {
         let inspection = inspect_header(&bytes, styles);
         let portable = to_portable_string(relative);
 
-        if !inspection.has_header {
+        // Check FileHeader rule if enabled
+        if self
+            .enabled_rules
+            .iter()
+            .any(|r| r.id == RuleId::FileHeader.as_str())
+            && !inspection.has_header
+        {
             let message = if inspection.missing.is_empty() {
                 "the file does not start with the required source header".to_owned()
             } else {
@@ -194,8 +234,22 @@ impl Walker {
                     inspection.missing.join(", ")
                 )
             };
-            self.push(Finding::new(RuleId::FileHeader, portable, Some(1), message));
-        } else if !inspection.file_field_matches(name) {
+            self.push(Finding::new(
+                RuleId::FileHeader,
+                portable.clone(),
+                Some(1),
+                message,
+            ));
+        }
+
+        // Check FileHeaderName rule if enabled
+        if self
+            .enabled_rules
+            .iter()
+            .any(|r| r.id == RuleId::FileHeaderName.as_str())
+            && inspection.has_header
+            && !inspection.file_field_matches(name)
+        {
             let reported = inspection.file_field.clone().unwrap_or_default();
             self.push(Finding::new(
                 RuleId::FileHeaderName,

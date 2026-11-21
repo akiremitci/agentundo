@@ -3,14 +3,14 @@
 //
 // File: mod.rs
 // Author: Ahmet Kiremitci
-// Description: Default standards profile, finding types and the read-only scan entry point
+// Description: Standards profiles, rules, findings and the read-only scan entry point
 
-//! Deterministic standards checks against the shipped default profile.
+//! Deterministic standards checks against configurable profiles.
 //!
 //! A scan is a pure read: it never writes, never follows a symlink and never
-//! enters dependency or build directories. The rules are declared once in
-//! [`DEFAULT_PROFILE`] so the desktop screen can show exactly what was checked;
-//! the scan only reports findings for those rules.
+//! enters dependency or build directories. The rules are declared in a
+//! [`Profile`] so the desktop screen can show exactly what was checked; the
+//! scan only reports findings for enabled rules in that profile.
 
 mod header;
 mod scan;
@@ -18,14 +18,18 @@ mod scan;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-/// Identifier of the standards profile shipped with AgentUndo.
-///
-/// A later phase can add more profiles next to this one; findings always name
-/// the rule they violate, so reports stay comparable across profiles.
+use agentundo_core::standards::Profile;
+use serde::{Deserialize, Serialize};
+
+/// Identifier of the built-in default profile shipped with AgentUndo.
 pub const DEFAULT_PROFILE_ID: &str = "agentundo-default";
 
+/// Identifier of the neutral profile (no checks).
+pub const NEUTRAL_PROFILE_ID: &str = "neutral";
+
 /// Severity of one rule and of the findings it produces.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Severity {
     /// A rule the project should fix; it breaks the shipped standard.
     Error,
@@ -44,7 +48,8 @@ impl Severity {
 }
 
 /// Stable identifier of one rule of the default profile.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum RuleId {
     /// A supported file does not start with the required header block.
     FileHeader,
@@ -76,7 +81,7 @@ impl RuleId {
     }
 }
 
-/// One rule of a standards profile.
+/// One rule of a standards profile (legacy definition for backward compat).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RuleDefinition {
     /// Stable rule identifier.
@@ -123,8 +128,8 @@ pub static DEFAULT_PROFILE: &[RuleDefinition] = &[
     },
 ];
 
-/// Returns the shipped default profile.
-pub fn default_profile() -> &'static [RuleDefinition] {
+/// Returns the shipped default profile as legacy definitions.
+pub fn default_profile_legacy() -> &'static [RuleDefinition] {
     DEFAULT_PROFILE
 }
 
@@ -204,8 +209,11 @@ impl ScanReport {
     ///
     /// A convenience for screens that render a finding next to its rule
     /// definition without a second lookup table.
-    pub fn rule_of(&self, finding: &Finding) -> Option<&'static RuleDefinition> {
-        DEFAULT_PROFILE.iter().find(|rule| rule.id == finding.rule)
+    pub fn rule_of<'a>(&'a self, finding: &Finding, profile: &'a Profile) -> Option<&'a Rule> {
+        profile
+            .rules
+            .iter()
+            .find(|rule| rule.id == finding.rule.as_str())
     }
 }
 
@@ -264,13 +272,19 @@ impl fmt::Display for ScanError {
 
 impl std::error::Error for ScanError {}
 
-/// Scans one project root against the default profile.
+/// Scans one project root against a specific profile.
 ///
 /// The scan is read-only: it opens files for reading, never creates or removes
 /// anything, and never follows a symlink. A root that is missing or not a
 /// directory is an error rather than an empty report, so the screen cannot show
 /// "no deviations" for a project it could not inspect.
-pub fn scan_project(root: &Path, limits: &ScanLimits) -> Result<ScanReport, ScanError> {
+///
+/// Only rules with `enabled == true` in the profile are evaluated.
+pub fn scan_project(
+    root: &Path,
+    limits: &ScanLimits,
+    profile: &Profile,
+) -> Result<ScanReport, ScanError> {
     let unavailable = || ScanError::RootUnavailable {
         path: root.to_path_buf(),
     };
@@ -280,8 +294,30 @@ pub fn scan_project(root: &Path, limits: &ScanLimits) -> Result<ScanReport, Scan
         return Err(unavailable());
     }
 
-    Ok(scan::run(root, limits))
+    Ok(scan::run(root, limits, profile))
 }
+
+/// Backward-compatible scan against the default profile.
+///
+/// This maintains the exact P3-6 behavior: the four AgentUndo rules are always
+/// checked. For projects without an explicit profile assignment, callers should
+/// use the neutral profile instead.
+pub fn scan_project_default(root: &Path, limits: &ScanLimits) -> Result<ScanReport, ScanError> {
+    let default = default_profile();
+    scan_project(root, limits, &default)
+}
+
+/// Scans with the neutral profile (no checks).
+pub fn scan_project_neutral(root: &Path, limits: &ScanLimits) -> Result<ScanReport, ScanError> {
+    let neutral = neutral_profile();
+    scan_project(root, limits, &neutral)
+}
+
+// Re-export profile types from core
+pub use agentundo_core::standards::{
+    default_profile, neutral_profile, CloneProfileError, ProfileId, ProfileIdError, ProfileName,
+    ProfileNameError, ProfileRegistry, RemoveProfileError, Rule, RuleCategory,
+};
 
 #[cfg(test)]
 mod tests {
@@ -356,7 +392,11 @@ mod tests {
     }
 
     fn scan(root: &Path) -> ScanReport {
-        scan_project(root, &ScanLimits::default()).expect("scans the project")
+        scan_project_default(root, &ScanLimits::default()).expect("scans the project")
+    }
+
+    fn scan_neutral(root: &Path) -> ScanReport {
+        scan_project_neutral(root, &ScanLimits::default()).expect("scans the project")
     }
 
     fn rules(findings: &[Finding]) -> Vec<&'static str> {
@@ -368,7 +408,7 @@ mod tests {
 
     #[test]
     fn default_profile_lists_the_four_shipped_rules() {
-        let profile = default_profile();
+        let profile = default_profile_legacy();
         assert_eq!(profile.len(), 4);
         assert_eq!(
             profile
@@ -520,7 +560,7 @@ mod tests {
             max_files: 2,
             ..ScanLimits::default()
         };
-        let report = scan_project(temp.path(), &limits).expect("scans");
+        let report = scan_project_default(temp.path(), &limits).expect("scans");
 
         assert_eq!(report.scanned_files, 2);
         assert_eq!(report.findings.len(), 1);
@@ -539,7 +579,7 @@ mod tests {
             max_findings: 1,
             ..ScanLimits::default()
         };
-        let report = scan_project(temp.path(), &limits).expect("scans");
+        let report = scan_project_default(temp.path(), &limits).expect("scans");
 
         assert_eq!(report.findings.len(), 1);
         assert_eq!(report.findings[0].path, "a.rs");
@@ -555,7 +595,7 @@ mod tests {
             bytes_per_file: 32,
             ..ScanLimits::default()
         };
-        let report = scan_project(temp.path(), &limits).expect("scans");
+        let report = scan_project_default(temp.path(), &limits).expect("scans");
 
         // The README is cut at the same limit, so only the file under test is
         // asserted; with the default limit it carries a complete header.
@@ -589,7 +629,8 @@ mod tests {
     #[test]
     fn rejects_a_missing_root() {
         let missing = PathBuf::from("/does/not/exist/agentundo-standards-test");
-        let error = scan_project(&missing, &ScanLimits::default()).expect_err("missing root");
+        let error =
+            scan_project_default(&missing, &ScanLimits::default()).expect_err("missing root");
         assert!(matches!(error, ScanError::RootUnavailable { .. }));
         assert!(error.to_string().contains("not a readable directory"));
     }
@@ -598,8 +639,91 @@ mod tests {
     fn rejects_a_file_as_root() {
         let temp = project();
         let file = temp.path().join("README.md");
-        let error = scan_project(&file, &ScanLimits::default()).expect_err("file root");
+        let error = scan_project_default(&file, &ScanLimits::default()).expect_err("file root");
         assert!(matches!(error, ScanError::RootUnavailable { .. }));
+    }
+
+    // New tests for profile-based scanning
+
+    #[test]
+    fn neutral_profile_produces_no_findings() {
+        let temp = project();
+        write_file(temp.path(), "src/main.rs", "fn main() {}\n"); // missing header
+        write_file(temp.path(), "other.rs", "fn other() {}\n"); // missing header
+
+        let report = scan_neutral(temp.path());
+        assert!(
+            report.findings.is_empty(),
+            "neutral profile should produce no findings: {:?}",
+            report.findings
+        );
+        assert_eq!(report.scanned_files, 3); // README + 2 source files
+        assert_eq!(report.counts, ScanCounts::default());
+    }
+
+    #[test]
+    fn default_profile_produces_findings_neutral_does_not() {
+        let temp = tempfile::tempdir().expect("creates an empty project");
+
+        let default_report =
+            scan_project_default(temp.path(), &ScanLimits::default()).expect("scan");
+        let neutral_report = scan_neutral(temp.path());
+
+        assert_eq!(default_report.counts.errors, 1); // LICENSE missing
+        assert_eq!(default_report.counts.warnings, 1); // README missing
+        assert!(
+            neutral_report.findings.is_empty(),
+            "neutral should have no findings"
+        );
+    }
+
+    #[test]
+    fn disabled_rules_produce_no_findings() {
+        use agentundo_core::standards::Profile;
+        use agentundo_core::standards::Severity;
+        use agentundo_core::Timestamp;
+
+        let temp = project();
+        write_file(temp.path(), "src/main.rs", "fn main() {}\n"); // missing header
+
+        // Create a profile with FileHeader rule disabled
+        let profile = Profile {
+            id: ProfileId::new("test-no-header").unwrap(),
+            name: ProfileName::new("Test No Header").unwrap(),
+            description: "Test".to_string(),
+            version: 1,
+            base_profile: None,
+            rules: vec![
+                Rule {
+                    id: RuleId::FileHeader.as_str().to_string(),
+                    severity: Severity::Error,
+                    enabled: false, // DISABLED
+                    title: "Missing source header".to_string(),
+                    description: "...".to_string(),
+                    category: RuleCategory::FileHeader,
+                    params: serde_json::Value::Null,
+                },
+                Rule {
+                    id: RuleId::FileHeaderName.as_str().to_string(),
+                    severity: Severity::Warning,
+                    enabled: true,
+                    title: "Header names another file".to_string(),
+                    description: "...".to_string(),
+                    category: RuleCategory::FileHeader,
+                    params: serde_json::Value::Null,
+                },
+            ],
+            is_builtin: false,
+            created_at: Timestamp::now().as_millis(),
+            updated_at: Timestamp::now().as_millis(),
+        };
+
+        let report = scan_project(temp.path(), &ScanLimits::default(), &profile).expect("scan");
+        assert!(
+            report.findings.is_empty(),
+            "disabled rule should produce no findings: {:?}",
+            report.findings
+        );
     }
 
     /// Collects every path, size and content below the root for change checks.
