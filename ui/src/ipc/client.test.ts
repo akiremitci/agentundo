@@ -15,6 +15,7 @@ vi.mock('@tauri-apps/api/core', () => ({ invoke: invokeMock }));
 
 import {
     BROWSER_PREVIEW_APPLY_OUTCOME,
+    BROWSER_PREVIEW_STORAGE_INFO,
     BROWSER_PREVIEW_VERSION,
     DEFAULT_RECOVERY_HISTORY_LIMIT,
     IpcError,
@@ -47,6 +48,24 @@ describe('ipc client', () => {
         await expect(ipc.appVersion()).resolves.toEqual(BROWSER_PREVIEW_VERSION);
         await expect(ipc.listProjects()).resolves.toEqual([]);
         expect(invokeMock).not.toHaveBeenCalled();
+    });
+
+    it('marks the preview data directory as absent instead of inventing one', async () => {
+        await expect(ipc.storageInfo()).resolves.toEqual(BROWSER_PREVIEW_STORAGE_INFO);
+        expect(BROWSER_PREVIEW_STORAGE_INFO.exists).toBe(false);
+        expect(BROWSER_PREVIEW_STORAGE_INFO.dataDir).toContain('browser-preview');
+        expect(invokeMock).not.toHaveBeenCalled();
+    });
+
+    it('reads the data directory through the registered command name', async () => {
+        enterTauriRuntime();
+        invokeMock.mockResolvedValue({ dataDir: '/data/agentundo', exists: true });
+
+        await expect(ipc.storageInfo()).resolves.toEqual({
+            dataDir: '/data/agentundo',
+            exists: true,
+        });
+        expect(invokeMock).toHaveBeenLastCalledWith('storage_info');
     });
 
     it('calls the registered command names inside the desktop shell', async () => {

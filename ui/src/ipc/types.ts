@@ -14,6 +14,7 @@
  */
 export const IPC_COMMANDS = {
     appVersion: 'app_version',
+    storageInfo: 'storage_info',
     listProjects: 'list_projects',
     registerProject: 'register_project',
     removeProject: 'remove_project',
@@ -39,6 +40,14 @@ export interface AppVersionInfo {
     version: string;
     /** Tauri runtime version reported by the shell. */
     tauriVersion: string;
+}
+
+/** Result of the `storage_info` command. */
+export interface StorageInfoDto {
+    /** Absolute path of the AgentUndo data directory as resolved by the shell. */
+    dataDir: string;
+    /** Whether the data directory currently exists on disk. */
+    exists: boolean;
 }
 
 /** Result rows of the `list_projects` command. */
