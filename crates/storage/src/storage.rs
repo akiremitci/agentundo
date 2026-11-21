@@ -12,6 +12,7 @@ use crate::error::StorageResult;
 use crate::project_repository::SqliteProjectRepository;
 use crate::recovery_journal::SqliteRecoveryJournalStore;
 use crate::snapshot_store::{FileSnapshotStore, SqliteSnapshotStore};
+use crate::standards_profiles::SqliteStandardsProfileRepository;
 
 /// Entry point to all persistent AgentUndo state.
 ///
@@ -68,6 +69,11 @@ impl Storage {
     pub fn changes(&self) -> SqliteChangeRepository {
         SqliteChangeRepository::new(&self.database)
     }
+
+    /// Returns the standards profiles repository.
+    pub fn standards_profiles(&self) -> SqliteStandardsProfileRepository {
+        SqliteStandardsProfileRepository::new(self.database.clone())
+    }
 }
 
 #[cfg(test)]
@@ -121,6 +127,19 @@ mod tests {
             .latest_change_set_id(ProjectId::new(1).expect("id"))
             .expect("reads")
             .is_none());
+    }
+
+    #[test]
+    fn standards_profiles_is_available_through_the_facade() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let paths = DataPaths::from_root(temp.path().join("data")).expect("valid paths");
+        let storage = Storage::open(paths).expect("opens");
+
+        let profiles = storage.standards_profiles();
+        let list = profiles.list().expect("lists profiles");
+        // Should have at least the two built-in profiles
+        assert!(list.iter().any(|p| p.id.as_str() == "agentundo-default"));
+        assert!(list.iter().any(|p| p.id.as_str() == "neutral"));
     }
 
     #[test]
