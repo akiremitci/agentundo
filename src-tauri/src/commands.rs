@@ -365,6 +365,16 @@ pub struct CreateProfileRequestDto {
     pub rules: Vec<ProfileRuleDto>,
 }
 
+/// Request payload for duplicating a profile into a new custom profile.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DuplicateProfileRequestDto {
+    /// Identifier of the profile to copy.
+    pub profile_id: String,
+    /// Identifier the copy is created under.
+    pub new_id: String,
+}
+
 /// Request payload for updating a custom profile.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -385,7 +395,10 @@ pub struct UpdateProfileRequestDto {
 pub struct ListProfilesResponseDto {
     /// All available profiles.
     pub profiles: Vec<StandardsProfileDto>,
-    /// Currently selected profile for the project (null = default profile).
+    /// The raw profile assignment of the project (null = no profile assigned).
+    ///
+    /// Any identifier is an explicit choice, including `neutral` and
+    /// `agentundo-default`; only `null` means the user has not picked a profile.
     pub selected_profile_id: Option<String>,
 }
 
@@ -458,7 +471,11 @@ fn scan_report_to_dto(
     }
 }
 
-/// Scans the project against its assigned standards profile (or default if none).
+/// Scans the project against the standards profile assigned to it.
+///
+/// The profile is the one recorded for the project. A project without an
+/// explicit assignment is scanned with the neutral profile, which carries no
+/// rules, so it receives no findings until a profile is chosen for it.
 ///
 /// The scan is read-only and bounded; it never follows symlinks, never enters
 /// dependency or build directories, and caps the number of files, bytes per
@@ -491,32 +508,41 @@ pub async fn standards_scan(
     Ok(scan_report_to_dto(project_id, report, &profile))
 }
 
-/// Lists all available profiles (built-in and custom) and the currently selected profile for a project.
+/// Lists all available profiles (built-in and custom) and the profile assigned
+/// to a project.
 #[tauri::command]
 pub async fn list_profiles(
     state: tauri::State<'_, AppState>,
     project_id: i64,
 ) -> Result<ListProfilesResponseDto, String> {
     let storage = state.storage()?.clone();
+    list_profiles_for(&storage, project_id)
+}
+
+/// Lists the profiles and the raw project assignment against an explicit handle.
+///
+/// The assignment is reported exactly as stored: `None` means no profile was
+/// chosen for the project, while any identifier — including `neutral` and
+/// `agentundo-default` — is an explicit choice the screen must show as such.
+/// The neutral fallback used by [`standards_scan`] is deliberately not applied
+/// here, because it would make an untouched project look like an explicit
+/// selection.
+fn list_profiles_for(
+    storage: &Storage,
+    project_id: i64,
+) -> Result<ListProfilesResponseDto, String> {
     let profiles_repo = SqliteStandardsProfileRepository::new(storage.database().clone());
 
     let profiles = profiles_repo
         .list()
         .map_err(|e| format!("cannot list profiles: {e}"))?;
-    let assigned = profiles_repo
-        .get_for_project(project_id)
+    let selected_profile_id = profiles_repo
+        .project_profile_id(project_id)
         .map_err(|e| format!("cannot get project profile: {e}"))?;
 
-    let dto_profiles: Vec<StandardsProfileDto> =
-        profiles.into_iter().map(|p| profile_to_dto(&p)).collect();
-
     Ok(ListProfilesResponseDto {
-        profiles: dto_profiles,
-        selected_profile_id: if assigned.id.as_str() == "agentundo-default" {
-            None
-        } else {
-            Some(assigned.id.as_str().to_owned())
-        },
+        profiles: profiles.iter().map(profile_to_dto).collect(),
+        selected_profile_id,
     })
 }
 
@@ -527,42 +553,24 @@ pub async fn create_profile(
     request: CreateProfileRequestDto,
 ) -> Result<StandardsProfileDto, String> {
     let storage = state.storage()?.clone();
+    create_profile_for(&storage, request)
+}
+
+/// Creates a custom profile against an explicit storage handle.
+///
+/// Kept separate from the command so the validation can be exercised with a
+/// real database without constructing a Tauri application.
+fn create_profile_for(
+    storage: &Storage,
+    request: CreateProfileRequestDto,
+) -> Result<StandardsProfileDto, String> {
     let profiles_repo = SqliteStandardsProfileRepository::new(storage.database().clone());
 
-    // Validate ID format
     let profile_id = ProfileId::new(&request.id).map_err(|e| format!("invalid profile ID: {e}"))?;
-
     let profile_name =
         ProfileName::new(&request.name).map_err(|e| format!("invalid profile name: {e}"))?;
-
     let base_profile = request.base_profile.and_then(|bp| ProfileId::new(bp).ok());
-
-    let mut rules = Vec::new();
-    for r in request.rules {
-        let severity = match r.severity.as_str() {
-            "error" => agentundo_core::standards::Severity::Error,
-            "warning" => agentundo_core::standards::Severity::Warning,
-            _ => return Err("invalid severity".to_string()),
-        };
-        let category = match r.category.as_str() {
-            "file-header" => RuleCategory::FileHeader,
-            "repository" => RuleCategory::Repository,
-            "commit-message" => RuleCategory::CommitMessage,
-            "language" => RuleCategory::Language,
-            "security" => RuleCategory::Security,
-            "custom" => RuleCategory::Custom,
-            _ => return Err("invalid category".to_string()),
-        };
-        rules.push(Rule {
-            id: r.id,
-            severity,
-            enabled: r.enabled,
-            title: r.title,
-            description: r.description,
-            category,
-            params: r.params,
-        });
-    }
+    let rules = rules_from_dto(request.rules)?;
 
     let now = agentundo_core::Timestamp::now().as_millis();
     let profile = Profile {
@@ -584,6 +592,69 @@ pub async fn create_profile(
     Ok(profile_to_dto(&profile))
 }
 
+/// Copies a profile, including its rules, into a new custom profile.
+///
+/// Duplicating is the supported way to derive a custom profile from a built-in
+/// one: the copy is always custom and therefore editable, while the source —
+/// built-in or custom — is never written. The copy keeps the source's name,
+/// description and rule order, and starts again at version 1 so it has its own
+/// history.
+#[tauri::command]
+pub async fn duplicate_profile(
+    state: tauri::State<'_, AppState>,
+    request: DuplicateProfileRequestDto,
+) -> Result<StandardsProfileDto, String> {
+    let storage = state.storage()?.clone();
+    duplicate_profile_for(&storage, &request.profile_id, &request.new_id)
+}
+
+/// Duplicates a profile against an explicit storage handle.
+///
+/// A source that does not exist and a target identifier that is already taken
+/// are both rejected; a rejected duplicate writes nothing.
+fn duplicate_profile_for(
+    storage: &Storage,
+    source_id: &str,
+    new_id: &str,
+) -> Result<StandardsProfileDto, String> {
+    let new_profile_id = ProfileId::new(new_id).map_err(|e| format!("invalid profile ID: {e}"))?;
+    let profiles_repo = SqliteStandardsProfileRepository::new(storage.database().clone());
+
+    let source = profiles_repo
+        .get(source_id)
+        .map_err(|e| format!("cannot read profile '{source_id}': {e}"))?
+        .ok_or_else(|| format!("profile '{source_id}' not found"))?;
+
+    // Checked before the insert so the caller gets a readable conflict instead
+    // of a raw constraint failure.
+    if profiles_repo
+        .get(new_profile_id.as_str())
+        .map_err(|e| format!("cannot check profile '{new_id}': {e}"))?
+        .is_some()
+    {
+        return Err(format!("profile '{new_id}' already exists"));
+    }
+
+    let now = agentundo_core::Timestamp::now().as_millis();
+    let copy = Profile {
+        id: new_profile_id,
+        name: source.name.clone(),
+        description: source.description.clone(),
+        version: 1,
+        base_profile: source.base_profile.clone(),
+        rules: source.rules.clone(),
+        is_builtin: false,
+        created_at: now,
+        updated_at: now,
+    };
+
+    profiles_repo
+        .create(&copy)
+        .map_err(|e| format!("cannot duplicate profile '{source_id}': {e}"))?;
+
+    Ok(profile_to_dto(&copy))
+}
+
 /// Updates an existing custom profile.
 #[tauri::command]
 pub async fn update_profile(
@@ -592,43 +663,28 @@ pub async fn update_profile(
     request: UpdateProfileRequestDto,
 ) -> Result<StandardsProfileDto, String> {
     let storage = state.storage()?.clone();
+    update_profile_for(&storage, &profile_id, request)
+}
+
+/// Updates a custom profile against an explicit storage handle.
+///
+/// Built-in profiles are rejected by the repository, so this helper never has
+/// to duplicate that rule.
+fn update_profile_for(
+    storage: &Storage,
+    profile_id: &str,
+    request: UpdateProfileRequestDto,
+) -> Result<StandardsProfileDto, String> {
     let profiles_repo = SqliteStandardsProfileRepository::new(storage.database().clone());
 
     let profile_name =
         ProfileName::new(&request.name).map_err(|e| format!("invalid profile name: {e}"))?;
-
     let base_profile = request.base_profile.and_then(|bp| ProfileId::new(bp).ok());
-
-    let mut rules = Vec::new();
-    for r in request.rules {
-        let severity = match r.severity.as_str() {
-            "error" => agentundo_core::standards::Severity::Error,
-            "warning" => agentundo_core::standards::Severity::Warning,
-            _ => return Err("invalid severity".to_string()),
-        };
-        let category = match r.category.as_str() {
-            "file-header" => RuleCategory::FileHeader,
-            "repository" => RuleCategory::Repository,
-            "commit-message" => RuleCategory::CommitMessage,
-            "language" => RuleCategory::Language,
-            "security" => RuleCategory::Security,
-            "custom" => RuleCategory::Custom,
-            _ => return Err("invalid category".to_string()),
-        };
-        rules.push(Rule {
-            id: r.id,
-            severity,
-            enabled: r.enabled,
-            title: r.title,
-            description: r.description,
-            category,
-            params: r.params,
-        });
-    }
+    let rules = rules_from_dto(request.rules)?;
 
     let now = agentundo_core::Timestamp::now().as_millis();
     let profile = Profile {
-        id: ProfileId::new(&profile_id).map_err(|e| format!("invalid profile ID: {e}"))?,
+        id: ProfileId::new(profile_id).map_err(|e| format!("invalid profile ID: {e}"))?,
         name: profile_name,
         description: request.description,
         version: 2, // Increment version on update
@@ -640,11 +696,11 @@ pub async fn update_profile(
     };
 
     profiles_repo
-        .update(&profile_id, &profile)
+        .update(profile_id, &profile)
         .map_err(|e| format!("cannot update profile: {e}"))?;
 
     let updated = profiles_repo
-        .get(&profile_id)
+        .get(profile_id)
         .map_err(|e| format!("cannot get updated profile: {e}"))?
         .ok_or_else(|| "profile not found after update".to_string())?;
 
@@ -658,14 +714,22 @@ pub async fn delete_profile(
     profile_id: String,
 ) -> Result<DeleteProfileResponseDto, String> {
     let storage = state.storage()?.clone();
+    delete_profile_for(&storage, &profile_id)
+}
+
+/// Deletes a custom profile against an explicit storage handle.
+fn delete_profile_for(
+    storage: &Storage,
+    profile_id: &str,
+) -> Result<DeleteProfileResponseDto, String> {
     let profiles_repo = SqliteStandardsProfileRepository::new(storage.database().clone());
 
     let deleted = profiles_repo
-        .delete(&profile_id)
+        .delete(profile_id)
         .map_err(|e| format!("cannot delete profile: {e}"))?;
 
     Ok(DeleteProfileResponseDto {
-        id: profile_id,
+        id: profile_id.to_owned(),
         deleted,
     })
 }
@@ -677,8 +741,18 @@ pub async fn set_project_profile(
     request: SetProjectProfileRequestDto,
 ) -> Result<SetProjectProfileResponseDto, String> {
     let storage = state.storage()?.clone();
+    set_project_profile_for(&storage, request)
+}
 
-    // Validate project exists
+/// Sets the active profile against an explicit storage handle.
+///
+/// The project must exist in the active registry: an assignment for an unknown
+/// or removed project would be unreachable data, so it is rejected with the
+/// same wording the Projects screen shows for other registry errors.
+fn set_project_profile_for(
+    storage: &Storage,
+    request: SetProjectProfileRequestDto,
+) -> Result<SetProjectProfileResponseDto, String> {
     let project_id = agentundo_core::ProjectId::new(request.project_id)
         .map_err(|e| format!("invalid project id: {e}"))?;
     if storage
@@ -700,6 +774,41 @@ pub async fn set_project_profile(
         project_id: request.project_id,
         profile_id: request.profile_id,
     })
+}
+
+/// Validates and converts the request rules into core domain rules.
+///
+/// The order of the incoming list is preserved, which is what the repository
+/// turns into `rule_order`.
+fn rules_from_dto(rules: Vec<ProfileRuleDto>) -> Result<Vec<Rule>, String> {
+    let mut converted = Vec::with_capacity(rules.len());
+    for r in rules {
+        let severity = match r.severity.as_str() {
+            "error" => agentundo_core::standards::Severity::Error,
+            "warning" => agentundo_core::standards::Severity::Warning,
+            _ => return Err("invalid severity".to_string()),
+        };
+        let category = match r.category.as_str() {
+            "file-header" => RuleCategory::FileHeader,
+            "repository" => RuleCategory::Repository,
+            "commit-message" => RuleCategory::CommitMessage,
+            "language" => RuleCategory::Language,
+            "security" => RuleCategory::Security,
+            "custom" => RuleCategory::Custom,
+            _ => return Err("invalid category".to_string()),
+        };
+        converted.push(Rule {
+            id: r.id,
+            severity,
+            enabled: r.enabled,
+            title: r.title,
+            description: r.description,
+            category,
+            params: r.params,
+        });
+    }
+
+    Ok(converted)
 }
 
 /// Converts a core Profile to the IPC DTO.
@@ -732,7 +841,7 @@ fn profile_to_dto(profile: &Profile) -> StandardsProfileDto {
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use agentundo_core::{ProjectId, ProjectName, Timestamp};
@@ -1049,6 +1158,401 @@ mod tests {
         assert!(
             !paths.database_path().exists(),
             "storage_info must not open the database"
+        );
+    }
+
+    /// Registers a project folder with the fixture storage and returns its id.
+    fn register_project_for_test(storage: &Storage, root: &Path) -> i64 {
+        register_for(storage, root.to_str().expect("utf-8 root"), None)
+            .expect("registers the project")
+            .id
+    }
+
+    /// Repository view over the fixture storage.
+    fn profiles_repo(storage: &Storage) -> SqliteStandardsProfileRepository {
+        SqliteStandardsProfileRepository::new(storage.database().clone())
+    }
+
+    /// Builds one enabled rule for a request payload.
+    fn rule_dto(id: &str, severity: &str, category: &str) -> ProfileRuleDto {
+        ProfileRuleDto {
+            id: id.to_owned(),
+            severity: severity.to_owned(),
+            enabled: true,
+            title: format!("{id} title"),
+            description: format!("{id} description"),
+            category: category.to_owned(),
+            params: serde_json::Value::Null,
+        }
+    }
+
+    /// Request payload that creates a profile with the given rules.
+    fn create_request(id: &str, rules: Vec<ProfileRuleDto>) -> CreateProfileRequestDto {
+        CreateProfileRequestDto {
+            id: id.to_owned(),
+            name: format!("{id} name"),
+            description: format!("{id} description"),
+            base_profile: None,
+            rules,
+        }
+    }
+
+    /// Assigns a profile to a project through the command helper.
+    fn assign(storage: &Storage, project_id: i64, profile_id: Option<&str>) {
+        set_project_profile_for(
+            storage,
+            SetProjectProfileRequestDto {
+                project_id,
+                profile_id: profile_id.map(str::to_owned),
+            },
+        )
+        .expect("assigns the profile");
+    }
+
+    #[test]
+    fn profile_listing_reports_the_raw_assignment() {
+        let (_temp, storage, root) = fixture("raw-assignment");
+        let project_id = register_project_for_test(&storage, &root);
+
+        // No row at all: the project has made no choice, which is `null` on the
+        // wire and must not be confused with the neutral fallback.
+        let unassigned = list_profiles_for(&storage, project_id).expect("lists profiles");
+        assert_eq!(unassigned.selected_profile_id, None);
+        assert!(
+            unassigned
+                .profiles
+                .iter()
+                .any(|profile| profile.id == "neutral"),
+            "the neutral profile is still offered in the catalogue"
+        );
+
+        // An explicit assignment to the built-in default is a choice.
+        assign(&storage, project_id, Some("agentundo-default"));
+        assert_eq!(
+            list_profiles_for(&storage, project_id)
+                .expect("lists profiles")
+                .selected_profile_id,
+            Some("agentundo-default".to_owned())
+        );
+
+        // So is an explicit assignment to the neutral profile, which used to be
+        // indistinguishable from "no selection".
+        assign(&storage, project_id, Some("neutral"));
+        assert_eq!(
+            list_profiles_for(&storage, project_id)
+                .expect("lists profiles")
+                .selected_profile_id,
+            Some("neutral".to_owned())
+        );
+
+        // Clearing the assignment returns to `null`.
+        assign(&storage, project_id, None);
+        assert_eq!(
+            list_profiles_for(&storage, project_id)
+                .expect("lists profiles")
+                .selected_profile_id,
+            None
+        );
+    }
+
+    #[test]
+    fn duplicating_a_custom_profile_copies_its_rules_in_order() {
+        let (_temp, storage, _root) = fixture("duplicate-custom");
+        let source = create_profile_for(
+            &storage,
+            create_request(
+                "team-rules",
+                vec![
+                    rule_dto("AU-HDR-001", "error", "file-header"),
+                    rule_dto("TEAM-001", "warning", "custom"),
+                ],
+            ),
+        )
+        .expect("creates the source profile");
+        assert_eq!(source.rules.len(), 2);
+
+        let copy = duplicate_profile_for(&storage, "team-rules", "team-rules-copy")
+            .expect("duplicates the profile");
+
+        assert_eq!(copy.id, "team-rules-copy");
+        assert_eq!(copy.name, source.name);
+        assert_eq!(copy.description, source.description);
+        assert_eq!(copy.version, 1);
+        assert!(!copy.is_builtin);
+        assert_eq!(copy.created_at, copy.updated_at);
+        assert!(copy.created_at > 0);
+        let copied_ids: Vec<&str> = copy.rules.iter().map(|rule| rule.id.as_str()).collect();
+        assert_eq!(copied_ids, ["AU-HDR-001", "TEAM-001"]);
+
+        // The stored copy matches the response, so the rules survived the round
+        // trip through SQLite in the same order.
+        let stored = profiles_repo(&storage)
+            .get("team-rules-copy")
+            .expect("reads the copy")
+            .expect("the copy exists");
+        let stored_ids: Vec<&str> = stored.rules.iter().map(|rule| rule.id.as_str()).collect();
+        assert_eq!(stored_ids, ["AU-HDR-001", "TEAM-001"]);
+
+        // The source is untouched.
+        let original = profiles_repo(&storage)
+            .get("team-rules")
+            .expect("reads the source")
+            .expect("the source exists");
+        assert_eq!(original.name.as_str(), "team-rules name");
+        assert_eq!(original.description, source.description);
+        assert_eq!(original.rules.len(), 2);
+        assert_eq!(original.version, 1);
+
+        // The copy is part of the catalogue the screen lists.
+        let listed = list_profiles_for(&storage, 0).expect("lists profiles");
+        assert!(
+            listed
+                .profiles
+                .iter()
+                .any(|profile| profile.id == "team-rules-copy"),
+            "a successful duplicate must be visible in the profile list"
+        );
+
+        // The copy is ordinary custom data: it can be deleted again.
+        let deleted = delete_profile_for(&storage, "team-rules-copy").expect("deletes the copy");
+        assert!(deleted.deleted);
+        assert!(profiles_repo(&storage)
+            .get("team-rules-copy")
+            .expect("reads the copy")
+            .is_none());
+        assert!(
+            profiles_repo(&storage)
+                .get("team-rules")
+                .expect("reads the source")
+                .is_some(),
+            "deleting the copy must never remove the source"
+        );
+    }
+
+    #[test]
+    fn duplicating_a_builtin_profile_yields_an_editable_custom_copy() {
+        let (_temp, storage, _root) = fixture("duplicate-builtin");
+
+        let copy = duplicate_profile_for(&storage, "agentundo-default", "my-default")
+            .expect("duplicates the built-in profile");
+
+        assert_eq!(copy.id, "my-default");
+        assert!(!copy.is_builtin);
+        let copied_ids: Vec<&str> = copy.rules.iter().map(|rule| rule.id.as_str()).collect();
+        assert_eq!(
+            copied_ids,
+            ["AU-HDR-001", "AU-HDR-002", "AU-REPO-001", "AU-REPO-002"]
+        );
+
+        // The copy is editable …
+        let updated = update_profile_for(
+            &storage,
+            "my-default",
+            UpdateProfileRequestDto {
+                name: "My Default".to_owned(),
+                description: "House rules".to_owned(),
+                base_profile: None,
+                rules: vec![rule_dto("AU-HDR-001", "error", "file-header")],
+            },
+        )
+        .expect("updates the copy");
+        assert_eq!(updated.name, "My Default");
+        assert_eq!(updated.rules.len(), 1);
+
+        // … while the built-in source keeps its four rules and its flag.
+        let builtin = profiles_repo(&storage)
+            .get("agentundo-default")
+            .expect("reads the built-in profile")
+            .expect("the built-in profile exists");
+        assert!(builtin.is_builtin);
+        assert_eq!(builtin.rules.len(), 4);
+        assert_eq!(builtin.name.as_str(), "AgentUndo Default");
+    }
+
+    #[test]
+    fn duplicating_rejects_bad_sources_targets_and_ids() {
+        let (_temp, storage, _root) = fixture("duplicate-errors");
+        create_profile_for(&storage, create_request("source-rules", vec![]))
+            .expect("creates the source profile");
+
+        let conflict = duplicate_profile_for(&storage, "source-rules", "source-rules")
+            .expect_err("an existing target must be rejected");
+        assert!(conflict.contains("already exists"), "{conflict}");
+
+        let builtin_target = duplicate_profile_for(&storage, "source-rules", "neutral")
+            .expect_err("built-in identifiers are taken too");
+        assert!(
+            builtin_target.contains("already exists"),
+            "{builtin_target}"
+        );
+
+        let missing = duplicate_profile_for(&storage, "missing-profile", "some-copy")
+            .expect_err("an unknown source must be rejected");
+        assert!(missing.contains("not found"), "{missing}");
+
+        let invalid = duplicate_profile_for(&storage, "source-rules", "Bad Id")
+            .expect_err("an invalid target identifier must be rejected");
+        assert!(invalid.contains("invalid profile ID"), "{invalid}");
+
+        // Nothing was written by the rejected calls.
+        assert!(profiles_repo(&storage)
+            .get("some-copy")
+            .expect("reads the target")
+            .is_none());
+    }
+
+    #[test]
+    fn profile_assignment_drives_the_standards_scan() {
+        let (_temp, storage, root) = fixture("scan-assignment");
+        // A source file without the header block, and neither LICENSE nor
+        // README, so both header and repository rules would fire.
+        fs::write(root.join("main.rs"), b"fn main() {}\n").expect("writes a source file");
+        let project_id = register_project_for_test(&storage, &root);
+        let repo = profiles_repo(&storage);
+
+        // Unassigned project: the neutral fallback carries no rules.
+        let neutral = repo.get_for_project(project_id).expect("neutral profile");
+        assert_eq!(neutral.id.as_str(), "neutral");
+        let report = agentundo_ai::standards::scan_project(&root, &ScanLimits::default(), &neutral)
+            .expect("scans the project");
+        assert!(
+            report.findings.is_empty(),
+            "an unassigned project must not be scanned with AgentUndo conventions"
+        );
+
+        // One enabled custom rule: only that rule may produce findings.
+        create_profile_for(
+            &storage,
+            create_request(
+                "readme-only",
+                vec![rule_dto("AU-REPO-002", "warning", "repository")],
+            ),
+        )
+        .expect("creates the single-rule profile");
+        assign(&storage, project_id, Some("readme-only"));
+        let custom = repo.get_for_project(project_id).expect("custom profile");
+        let report = agentundo_ai::standards::scan_project(&root, &ScanLimits::default(), &custom)
+            .expect("scans the project");
+        assert!(!report.findings.is_empty(), "the README rule must fire");
+        assert!(
+            report
+                .findings
+                .iter()
+                .all(|finding| finding.rule.as_str() == "AU-REPO-002"),
+            "only the enabled rule may produce findings"
+        );
+
+        // An explicit assignment to the built-in default applies its rules.
+        assign(&storage, project_id, Some("agentundo-default"));
+        let builtin = repo.get_for_project(project_id).expect("built-in profile");
+        let report = agentundo_ai::standards::scan_project(&root, &ScanLimits::default(), &builtin)
+            .expect("scans the project");
+        let rule_ids: Vec<&str> = report
+            .findings
+            .iter()
+            .map(|finding| finding.rule.as_str())
+            .collect();
+        assert!(rule_ids.contains(&"AU-HDR-001"), "{rule_ids:?}");
+        assert!(rule_ids.contains(&"AU-REPO-001"), "{rule_ids:?}");
+    }
+
+    #[test]
+    fn profile_helpers_validate_create_update_delete_and_assignment() {
+        let (_temp, storage, root) = fixture("profile-validation");
+        let project_id = register_project_for_test(&storage, &root);
+
+        // Create rejects identifiers the core domain refuses.
+        let invalid_id = create_profile_for(&storage, create_request("Bad Id", vec![]))
+            .expect_err("an invalid id must be rejected");
+        assert!(invalid_id.contains("invalid profile ID"), "{invalid_id}");
+
+        // Create → update → get keeps the rule order the caller sent.
+        create_profile_for(
+            &storage,
+            create_request(
+                "ordered-rules",
+                vec![
+                    rule_dto("ZZ-9", "error", "custom"),
+                    rule_dto("AA-1", "warning", "custom"),
+                ],
+            ),
+        )
+        .expect("creates the profile");
+        update_profile_for(
+            &storage,
+            "ordered-rules",
+            UpdateProfileRequestDto {
+                name: "Ordered".to_owned(),
+                description: "Ordered rules".to_owned(),
+                base_profile: None,
+                rules: vec![
+                    rule_dto("ZZ-9", "error", "custom"),
+                    rule_dto("MM-5", "warning", "custom"),
+                    rule_dto("AA-1", "warning", "custom"),
+                ],
+            },
+        )
+        .expect("updates the profile");
+        let fetched = list_profiles_for(&storage, project_id)
+            .expect("lists profiles")
+            .profiles
+            .into_iter()
+            .find(|profile| profile.id == "ordered-rules")
+            .expect("the profile is listed");
+        let ids: Vec<&str> = fetched.rules.iter().map(|rule| rule.id.as_str()).collect();
+        assert_eq!(ids, ["ZZ-9", "MM-5", "AA-1"]);
+        assert_eq!(fetched.version, 2);
+
+        // Built-in profiles are protected from update and delete.
+        let builtin_update = update_profile_for(
+            &storage,
+            "agentundo-default",
+            UpdateProfileRequestDto {
+                name: "Renamed".to_owned(),
+                description: String::new(),
+                base_profile: None,
+                rules: vec![],
+            },
+        )
+        .expect_err("a built-in profile cannot be updated");
+        assert!(builtin_update.contains("built-in"), "{builtin_update}");
+
+        let builtin_delete = delete_profile_for(&storage, "agentundo-default")
+            .expect_err("a built-in profile cannot be deleted");
+        assert!(builtin_delete.contains("built-in"), "{builtin_delete}");
+
+        // Assignment rejects a project that is not in the registry.
+        let unknown_project = set_project_profile_for(
+            &storage,
+            SetProjectProfileRequestDto {
+                project_id: 999,
+                profile_id: Some("neutral".to_owned()),
+            },
+        )
+        .expect_err("an unknown project must be rejected");
+        assert!(
+            unknown_project.contains("does not exist"),
+            "{unknown_project}"
+        );
+
+        // Assigning an unknown profile is rejected as well, without a row.
+        let unknown_profile = set_project_profile_for(
+            &storage,
+            SetProjectProfileRequestDto {
+                project_id,
+                profile_id: Some("no-such-profile".to_owned()),
+            },
+        )
+        .expect_err("an unknown profile must be rejected");
+        assert!(
+            unknown_profile.contains("cannot set project profile"),
+            "{unknown_profile}"
+        );
+        assert_eq!(
+            list_profiles_for(&storage, project_id)
+                .expect("lists profiles")
+                .selected_profile_id,
+            None
         );
     }
 }

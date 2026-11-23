@@ -22,12 +22,13 @@ pub use activity::{
     ActivityFileDto, ActivityPageDto, ActivityRequestDto,
 };
 pub use commands::{
-    app_version, create_profile, delete_profile, list_profiles, list_projects, register_project,
-    remove_project, set_project_profile, standards_scan, storage_info, update_profile,
-    AppVersionInfo, CreateProfileRequestDto, DeleteProfileResponseDto, ListProfilesResponseDto,
-    ProfileRuleDto, ProjectRemovalSummary, ProjectSummary, SetProjectProfileRequestDto,
-    SetProjectProfileResponseDto, StandardsCountsDto, StandardsFindingDto, StandardsProfileDto,
-    StandardsRuleDto, StandardsScanReportDto, StorageInfoDto, UpdateProfileRequestDto,
+    app_version, create_profile, delete_profile, duplicate_profile, list_profiles, list_projects,
+    register_project, remove_project, set_project_profile, standards_scan, storage_info,
+    update_profile, AppVersionInfo, CreateProfileRequestDto, DeleteProfileResponseDto,
+    DuplicateProfileRequestDto, ListProfilesResponseDto, ProfileRuleDto, ProjectRemovalSummary,
+    ProjectSummary, SetProjectProfileRequestDto, SetProjectProfileResponseDto, StandardsCountsDto,
+    StandardsFindingDto, StandardsProfileDto, StandardsRuleDto, StandardsScanReportDto,
+    StorageInfoDto, UpdateProfileRequestDto,
 };
 pub use recovery::{
     list_sessions, recovery_apply, recovery_crash_recover, recovery_history, recovery_plan,
@@ -52,6 +53,7 @@ pub fn run() {
             commands::standards_scan,
             commands::list_profiles,
             commands::create_profile,
+            commands::duplicate_profile,
             commands::update_profile,
             commands::delete_profile,
             commands::set_project_profile,
