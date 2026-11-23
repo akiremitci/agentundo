@@ -7,5 +7,6 @@
  * Description: Export Standards Profiles components
  */
 
-export { ProfileSelector } from './ProfileSelector';
+export { ProfileSelector, NEUTRAL_PROFILE_ID } from './ProfileSelector';
+export type { ProfileChangeOrigin } from './ProfileSelector';
 export { ProfileManager } from './ProfileManager';

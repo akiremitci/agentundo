@@ -33,6 +33,7 @@ export const IPC_COMMANDS = {
     createProfile: 'create_profile',
     updateProfile: 'update_profile',
     deleteProfile: 'delete_profile',
+    duplicateProfile: 'duplicate_profile',
     setProjectProfile: 'set_project_profile',
 } as const;
 
@@ -575,11 +576,37 @@ export interface UpdateProfileRequestDto {
     rules: ProfileRuleDto[];
 }
 
+/**
+ * Request payload for duplicating a profile.
+ *
+ * The source may be built-in or custom; the backend copies its name,
+ * description and rules into a new custom profile and never modifies the
+ * source itself.
+ */
+export interface DuplicateProfileRequestDto {
+    /** Identifier of the profile to copy. */
+    profileId: string;
+    /** Identifier of the new custom profile (slug-like, user-provided). */
+    newId: string;
+    /**
+     * Optional name of the copy; when omitted the backend keeps the source
+     * name. A provided value must be non-empty.
+     */
+    name?: string | null;
+}
+
+/** Response of the duplicate command: the newly created profile. */
+export type DuplicateProfileResponseDto = StandardsProfileDto;
+
 /** Response of the profile list command. */
 export interface ListProfilesResponseDto {
     /** All available profiles. */
     profiles: StandardsProfileDto[];
-    /** Currently selected profile for the project (null = default profile). */
+    /**
+     * The project's stored assignment as returned by `list_profiles`:
+     * `null` means no profile is assigned (the project is not configured for
+     * standards checks); any ID, including `neutral`, is an explicit assignment.
+     */
     selectedProfileId: string | null;
 }
 
@@ -587,7 +614,7 @@ export interface ListProfilesResponseDto {
 export interface SetProjectProfileRequestDto {
     /** Project identifier. */
     projectId: number;
-    /** Profile ID to assign, or null to use default. */
+    /** Profile ID to assign, or `null` to clear the assignment (project becomes not configured). */
     profileId: string | null;
 }
 
@@ -595,7 +622,7 @@ export interface SetProjectProfileRequestDto {
 export interface SetProjectProfileResponseDto {
     /** The project that was updated. */
     projectId: number;
-    /** The profile ID that was assigned (null = default). */
+    /** The profile ID that was assigned (null = the assignment was cleared). */
     profileId: string | null;
 }
 
