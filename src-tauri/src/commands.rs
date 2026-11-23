@@ -373,6 +373,13 @@ pub struct DuplicateProfileRequestDto {
     pub profile_id: String,
     /// Identifier the copy is created under.
     pub new_id: String,
+    /// Optional name for the copy; the source name is reused when omitted.
+    ///
+    /// The field is optional on the wire so an older client that sends only the
+    /// two identifiers still duplicates correctly instead of failing to
+    /// deserialize.
+    #[serde(default)]
+    pub name: Option<String>,
 }
 
 /// Request payload for updating a custom profile.
@@ -597,29 +604,45 @@ fn create_profile_for(
 ///
 /// Duplicating is the supported way to derive a custom profile from a built-in
 /// one: the copy is always custom and therefore editable, while the source —
-/// built-in or custom — is never written. The copy keeps the source's name,
-/// description and rule order, and starts again at version 1 so it has its own
-/// history.
+/// built-in or custom — is never written. The copy keeps the source's
+/// description and rule order, starts again at version 1 so it has its own
+/// history, and takes the requested name when one is supplied.
 #[tauri::command]
 pub async fn duplicate_profile(
     state: tauri::State<'_, AppState>,
     request: DuplicateProfileRequestDto,
 ) -> Result<StandardsProfileDto, String> {
     let storage = state.storage()?.clone();
-    duplicate_profile_for(&storage, &request.profile_id, &request.new_id)
+    duplicate_profile_for(
+        &storage,
+        &request.profile_id,
+        &request.new_id,
+        request.name.as_deref(),
+    )
 }
 
 /// Duplicates a profile against an explicit storage handle.
 ///
-/// A source that does not exist and a target identifier that is already taken
-/// are both rejected; a rejected duplicate writes nothing.
+/// A source that does not exist, a target identifier that is already taken and
+/// an unusable override name are all rejected; a rejected duplicate writes
+/// nothing.
 fn duplicate_profile_for(
     storage: &Storage,
     source_id: &str,
     new_id: &str,
+    name: Option<&str>,
 ) -> Result<StandardsProfileDto, String> {
     let new_profile_id = ProfileId::new(new_id).map_err(|e| format!("invalid profile ID: {e}"))?;
     let profiles_repo = SqliteStandardsProfileRepository::new(storage.database().clone());
+
+    // The override is validated before anything is read or written, so an
+    // unusable name fails fast and leaves no trace.
+    let name_override = match name {
+        Some(name) => {
+            Some(ProfileName::new(name).map_err(|e| format!("invalid profile name: {e}"))?)
+        }
+        None => None,
+    };
 
     let source = profiles_repo
         .get(source_id)
@@ -636,10 +659,14 @@ fn duplicate_profile_for(
         return Err(format!("profile '{new_id}' already exists"));
     }
 
+    // An explicit name wins; otherwise the copy keeps the source's name, which
+    // is always valid because it was validated when the source was created.
+    let name = name_override.unwrap_or_else(|| source.name.clone());
+
     let now = agentundo_core::Timestamp::now().as_millis();
     let copy = Profile {
         id: new_profile_id,
-        name: source.name.clone(),
+        name,
         description: source.description.clone(),
         version: 1,
         base_profile: source.base_profile.clone(),
@@ -1309,14 +1336,19 @@ mod tests {
                     "team-rules",
                     vec![
                         rule_dto("AU-HDR-001", "error", "file-header"),
-                        rule_dto("TEAM-001", "warning", "custom"),
+                        // A parametric rule proves `params` is copied, not just
+                        // that two nulls compare equal.
+                        ProfileRuleDto {
+                            params: serde_json::json!({ "maxLines": 120 }),
+                            ..rule_dto("TEAM-001", "warning", "custom")
+                        },
                     ],
                 )
             },
         )
         .expect("creates the source profile");
 
-        let copy = duplicate_profile_for(&storage, "team-rules", "team-rules-copy")
+        let copy = duplicate_profile_for(&storage, "team-rules", "team-rules-copy", None)
             .expect("duplicates the profile");
 
         assert_eq!(copy.id, "team-rules-copy");
@@ -1349,6 +1381,11 @@ mod tests {
         assert_rules_match(&original.rules, &stored.rules);
         assert_eq!(stored.base_profile, original.base_profile);
         assert_eq!(stored.description, original.description);
+        // The parametrised rule really carried its params through the copy.
+        assert_eq!(
+            stored.rules[1].params,
+            serde_json::json!({ "maxLines": 120 })
+        );
 
         // The copy is part of the catalogue the screen lists.
         let listed = list_profiles_for(&storage, 0).expect("lists profiles");
@@ -1380,7 +1417,7 @@ mod tests {
     fn duplicating_a_builtin_profile_yields_an_editable_custom_copy() {
         let (_temp, storage, _root) = fixture("duplicate-builtin");
 
-        let copy = duplicate_profile_for(&storage, "agentundo-default", "my-default")
+        let copy = duplicate_profile_for(&storage, "agentundo-default", "my-default", None)
             .expect("duplicates the built-in profile");
 
         assert_eq!(copy.id, "my-default");
@@ -1437,22 +1474,22 @@ mod tests {
         create_profile_for(&storage, create_request("source-rules", vec![]))
             .expect("creates the source profile");
 
-        let conflict = duplicate_profile_for(&storage, "source-rules", "source-rules")
+        let conflict = duplicate_profile_for(&storage, "source-rules", "source-rules", None)
             .expect_err("an existing target must be rejected");
         assert!(conflict.contains("already exists"), "{conflict}");
 
-        let builtin_target = duplicate_profile_for(&storage, "source-rules", "neutral")
+        let builtin_target = duplicate_profile_for(&storage, "source-rules", "neutral", None)
             .expect_err("built-in identifiers are taken too");
         assert!(
             builtin_target.contains("already exists"),
             "{builtin_target}"
         );
 
-        let missing = duplicate_profile_for(&storage, "missing-profile", "some-copy")
+        let missing = duplicate_profile_for(&storage, "missing-profile", "some-copy", None)
             .expect_err("an unknown source must be rejected");
         assert!(missing.contains("not found"), "{missing}");
 
-        let invalid = duplicate_profile_for(&storage, "source-rules", "Bad Id")
+        let invalid = duplicate_profile_for(&storage, "source-rules", "Bad Id", None)
             .expect_err("an invalid target identifier must be rejected");
         assert!(invalid.contains("invalid profile ID"), "{invalid}");
 
@@ -1461,6 +1498,84 @@ mod tests {
             .get("some-copy")
             .expect("reads the target")
             .is_none());
+    }
+
+    #[test]
+    fn duplicating_honours_an_optional_name_override() {
+        let (_temp, storage, _root) = fixture("duplicate-name");
+        create_profile_for(&storage, create_request("named-source", vec![]))
+            .expect("creates the source profile");
+
+        // A supplied name is applied to the copy, and only to the copy.
+        let named = duplicate_profile_for(
+            &storage,
+            "named-source",
+            "named-copy",
+            Some("House Standards"),
+        )
+        .expect("duplicates with an explicit name");
+        assert_eq!(named.name, "House Standards");
+        assert_eq!(named.id, "named-copy");
+        assert_eq!(
+            profiles_repo(&storage)
+                .get("named-copy")
+                .expect("reads the copy")
+                .expect("the copy exists")
+                .name
+                .as_str(),
+            "House Standards"
+        );
+        assert_eq!(
+            profiles_repo(&storage)
+                .get("named-source")
+                .expect("reads the source")
+                .expect("the source exists")
+                .name
+                .as_str(),
+            "named-source name",
+            "the source keeps its own name"
+        );
+
+        // No override keeps the source name, which is the historical behaviour.
+        let unnamed = duplicate_profile_for(&storage, "named-source", "unnamed-copy", None)
+            .expect("duplicates without an explicit name");
+        assert_eq!(unnamed.name, "named-source name");
+
+        // The DTO accepts the field as optional on the wire: an older client
+        // that sends only the two identifiers still deserialises.
+        let legacy: DuplicateProfileRequestDto = serde_json::from_value(serde_json::json!({
+            "profileId": "named-source",
+            "newId": "wire-copy",
+        }))
+        .expect("a payload without a name deserialises");
+        assert!(legacy.name.is_none());
+        let camel: DuplicateProfileRequestDto = serde_json::from_value(serde_json::json!({
+            "profileId": "named-source",
+            "newId": "wire-named-copy",
+            "name": "Wire Name",
+        }))
+        .expect("a payload with a name deserialises");
+        assert_eq!(camel.name.as_deref(), Some("Wire Name"));
+
+        // An unusable override is rejected before anything is written.
+        let empty = duplicate_profile_for(&storage, "named-source", "rejected-copy", Some("   "))
+            .expect_err("an empty name must be rejected");
+        assert!(empty.contains("invalid profile name"), "{empty}");
+        let too_long = duplicate_profile_for(
+            &storage,
+            "named-source",
+            "rejected-copy",
+            Some(&"n".repeat(200)),
+        )
+        .expect_err("an oversized name must be rejected");
+        assert!(too_long.contains("invalid profile name"), "{too_long}");
+        assert!(
+            profiles_repo(&storage)
+                .get("rejected-copy")
+                .expect("reads the rejected target")
+                .is_none(),
+            "a rejected duplicate must write nothing"
+        );
     }
 
     #[test]
