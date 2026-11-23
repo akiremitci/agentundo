@@ -191,6 +191,8 @@ export function ProfileManager({ projectId, onRefresh, isOpen, onClose }: Profil
         try {
             const result = await ipc.deleteProfile(profileId) as DeleteProfileResponseDto;
             if (result.deleted) {
+                // A successful delete clears the alert left by an earlier failure.
+                setError(null);
                 await loadProfiles();
                 onRefresh();
             } else {
@@ -243,6 +245,8 @@ export function ProfileManager({ projectId, onRefresh, isOpen, onClose }: Profil
                 newId,
                 name: name === '' ? null : name,
             });
+            // A successful copy clears the alert left by an earlier failure.
+            setError(null);
             setDuplicatingProfile(null);
             await loadProfiles();
             onRefresh();
