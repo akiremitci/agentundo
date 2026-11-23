@@ -579,7 +579,11 @@ export interface UpdateProfileRequestDto {
 export interface ListProfilesResponseDto {
     /** All available profiles. */
     profiles: StandardsProfileDto[];
-    /** Currently selected profile for the project (null = default profile). */
+    /**
+     * The project's stored assignment as returned by `list_profiles`:
+     * `null` means no profile is assigned (the project is not configured for
+     * standards checks); any ID, including `neutral`, is an explicit assignment.
+     */
     selectedProfileId: string | null;
 }
 
@@ -587,7 +591,7 @@ export interface ListProfilesResponseDto {
 export interface SetProjectProfileRequestDto {
     /** Project identifier. */
     projectId: number;
-    /** Profile ID to assign, or null to use default. */
+    /** Profile ID to assign, or `null` to clear the assignment (project becomes not configured). */
     profileId: string | null;
 }
 
@@ -595,7 +599,7 @@ export interface SetProjectProfileRequestDto {
 export interface SetProjectProfileResponseDto {
     /** The project that was updated. */
     projectId: number;
-    /** The profile ID that was assigned (null = default). */
+    /** The profile ID that was assigned (null = the assignment was cleared). */
     profileId: string | null;
 }
 

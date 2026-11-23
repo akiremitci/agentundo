@@ -4,21 +4,26 @@
  *
  * File: StandardsCompliancePage.tsx
  * Author: Ahmet Kiremitci
- * Description: Standards compliance screen — scan a project against the default profile
+ * Description: Standards compliance screen — scan a project against its assigned standards profile
  */
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 
 import { useI18n } from '../i18n';
 import { ipc, isTauriRuntime } from '../ipc/client';
-import { ProfileSelector } from '../components/StandardsProfiles';
+import { ProfileManager } from '../components/StandardsProfiles';
+import {
+    NEUTRAL_PROFILE_ID,
+    ProfileSelector,
+    type ProfileChangeOrigin,
+} from '../components/StandardsProfiles/ProfileSelector';
 import type { ProjectSummary, StandardsScanReportDto } from '../ipc/types';
 
 function messageOf(cause: unknown): string {
     return cause instanceof Error ? cause.message : String(cause);
 }
 
-/** Standards compliance screen: scan a project against the default profile. */
+/** Standards compliance screen: scan a project against its assigned standards profile. */
 export function StandardsCompliancePage() {
     const { t } = useI18n();
 
@@ -27,8 +32,15 @@ export function StandardsCompliancePage() {
 
     const [selectedProjectId, setSelectedProjectId] = useState<number | null>(null);
     const [selectedProfileId, setSelectedProfileId] = useState<string | null>(null);
+    /** Whether the selector has reported the project's stored assignment. */
+    const [profileResolved, setProfileResolved] = useState(false);
+    /** Load error of the selector; a failed load must never look like a clean scan. */
+    const [profileError, setProfileError] = useState<string | null>(null);
     const [report, setReport] = useState<StandardsScanReportDto | null>(null);
     const [scanError, setScanError] = useState<string | null>(null);
+    const [managerOpen, setManagerOpen] = useState(false);
+    /** Bumped after profile changes so the selector reloads its list. */
+    const [selectorRefreshToken, setSelectorRefreshToken] = useState(0);
 
     const [scanLoading, setScanLoading] = useState(false);
     const [refreshing, setRefreshing] = useState(false);
@@ -61,7 +73,6 @@ export function StandardsCompliancePage() {
         setScanLoading(true);
         setScanError(null);
         try {
-            // TODO: When backend supports profile-specific scan, pass selectedProfileId
             const result = await ipc.standardsScan(selectedProjectId);
             if (scanRequestRef.current !== request) {
                 return;
@@ -79,7 +90,42 @@ export function StandardsCompliancePage() {
                 setScanLoading(false);
             }
         }
-    }, [selectedProjectId, selectedProfileId]);
+    }, [selectedProjectId]);
+
+    /**
+     * Tracks the assignment reported by the selector. `null` (unassigned) and the
+     * explicitly neutral profile both mean the project has no standards rules
+     * configured, which must never look like a clean scan.
+     */
+    const handleProfileChange = useCallback(
+        (profileId: string | null, origin: ProfileChangeOrigin) => {
+            setSelectedProfileId(profileId);
+            setProfileResolved(true);
+            // Only a user selection needs a new scan; the initial report must not
+            // double the automatic scan that already runs per project load.
+            if (origin === 'user') {
+                void runScan();
+            }
+        },
+        [runScan],
+    );
+
+    /** A selector load failure replaces any result with an explicit error state. */
+    const handleProfileError = useCallback((message: string | null) => {
+        setProfileError(message);
+        // A successful load always makes the assignment known, even when the
+        // reported value itself did not change after a retry.
+        setProfileResolved(message === null);
+    }, []);
+
+    const handleProjectChange = (projectId: number | null) => {
+        setSelectedProjectId(projectId);
+        // The assignment belongs to the previous project until the selector reloads.
+        setSelectedProfileId(null);
+        setProfileResolved(false);
+        setProfileError(null);
+        setReport(null);
+    };
 
     const handleRefresh = async () => {
         setRefreshing(true);
@@ -88,6 +134,12 @@ export function StandardsCompliancePage() {
         } finally {
             setRefreshing(false);
         }
+    };
+
+    /** Reloads the selector list and re-runs the scan after a profile changed. */
+    const handleProfilesChanged = () => {
+        setSelectorRefreshToken((token) => token + 1);
+        void handleRefresh();
     };
 
     useEffect(() => {
@@ -99,6 +151,13 @@ export function StandardsCompliancePage() {
             void runScan();
         }
     }, [selectedProjectId, runScan]);
+
+    const notConfigured =
+        profileResolved && (selectedProfileId === null || selectedProfileId === NEUTRAL_PROFILE_ID);
+    /** Whether a report may be presented as a successful scan. */
+    const resultsAllowed = profileResolved && !notConfigured;
+    /** A loaded report without rules means the project has no active checks. */
+    const reportHasNoActiveRules = report !== null && report.rules.length === 0;
 
     return (
         <section className="standards" aria-labelledby="standards-title">
@@ -168,7 +227,7 @@ export function StandardsCompliancePage() {
                                 <select
                                     value={selectedProjectId ?? ''}
                                     onChange={(event) =>
-                                        setSelectedProjectId(
+                                        handleProjectChange(
                                             event.target.value ? Number(event.target.value) : null,
                                         )
                                     }
@@ -183,186 +242,254 @@ export function StandardsCompliancePage() {
                             </label>
                             <ProfileSelector
                                 projectId={selectedProjectId!}
-                                onProfileChange={setSelectedProfileId}
+                                onProfileChange={handleProfileChange}
+                                onProfileError={handleProfileError}
+                                refreshToken={selectorRefreshToken}
                                 disabled={scanLoading}
+                            />
+                            <button
+                                type="button"
+                                className="recovery-button recovery-button--secondary"
+                                onClick={() => setManagerOpen(true)}
+                            >
+                                {t('standards.manager.openButton')}
+                            </button>
+                            <ProfileManager
+                                projectId={selectedProjectId!}
+                                isOpen={managerOpen}
+                                onClose={() => setManagerOpen(false)}
+                                onRefresh={handleProfilesChanged}
                             />
                         </>
                     )}
                 </section>
 
-                {selectedProjectId !== null && (
-                    <>
+                {selectedProjectId !== null &&
+                    (profileError !== null ? (
                         <section
                             className="recovery-panel standards-card standards-card--wide"
-                            aria-labelledby="standards-summary-title"
+                            aria-labelledby="standards-profile-error-title"
                         >
-                            <h2 className="recovery-panel__title" id="standards-summary-title">
+                            <h2
+                                className="recovery-panel__title"
+                                id="standards-profile-error-title"
+                            >
                                 {t('standards.summaryTitle')}
                             </h2>
-
-                            {scanLoading ? (
-                                <p className="recovery-empty" role="status">
-                                    {t('standards.scanning')}
-                                </p>
-                            ) : scanError !== null ? (
-                                <div className="recovery-alert" role="alert">
-                                    <div>
-                                        <strong>{t('standards.scanErrorTitle')}</strong>
-                                        <p>{scanError}</p>
-                                    </div>
-                                    <button
-                                        type="button"
-                                        className="recovery-button recovery-button--ghost"
-                                        onClick={() => void runScan()}
-                                    >
-                                        {t('settings.retry')}
-                                    </button>
+                            <div className="recovery-alert" role="alert">
+                                <div>
+                                    <strong>{t('standards.selector.errorTitle')}</strong>
+                                    <p>{profileError}</p>
                                 </div>
-                            ) : report !== null ? (
-                                <>
-                                    <dl className="recovery-meta standards-summary">
-                                        <div>
-                                            <dt>{t('standards.scannedFiles')}</dt>
-                                            <dd className="recovery-mono">
-                                                {report.scannedFiles}
-                                            </dd>
-                                        </div>
-                                        <div>
-                                            <dt>{t('standards.skippedFiles')}</dt>
-                                            <dd className="recovery-mono">
-                                                {report.skippedFiles}
-                                            </dd>
-                                        </div>
-                                        <div>
-                                            <dt>{t('standards.errors')}</dt>
-                                            <dd className="recovery-mono standards-badge--error">
-                                                {report.counts.errors}
-                                            </dd>
-                                        </div>
-                                        <div>
-                                            <dt>{t('standards.warnings')}</dt>
-                                            <dd className="recovery-mono standards-badge--warning">
-                                                {report.counts.warnings}
-                                            </dd>
-                                        </div>
-                                    </dl>
-                                    {report.truncated && (
-                                        <p className="recovery-panel__hint">
-                                            {t('standards.truncated')}
-                                        </p>
-                                    )}
-                                </>
-                            ) : null}
+                            </div>
                         </section>
+                    ) : resultsAllowed ? (
+                        <>
+                            <section
+                                className="recovery-panel standards-card standards-card--wide"
+                                aria-labelledby="standards-summary-title"
+                            >
+                                <h2 className="recovery-panel__title" id="standards-summary-title">
+                                    {t('standards.summaryTitle')}
+                                </h2>
 
-                        <section
-                            className="recovery-panel standards-card standards-card--wide"
-                            aria-labelledby="standards-findings-title"
-                        >
-                            <h2 className="recovery-panel__title" id="standards-findings-title">
-                                {t('standards.findingsTitle')}
-                            </h2>
-
-                            {scanLoading ? (
-                                <p className="recovery-empty" role="status">
-                                    {t('standards.scanning')}
-                                </p>
-                            ) : scanError !== null ? (
-                                <p className="recovery-panel__hint">
-                                    {t('standards.scanErrorTitle')}
-                                </p>
-                            ) : report !== null ? (
-                                report.findings.length === 0 ? (
-                                    <p className="recovery-empty standards-empty">
-                                        {t('standards.noFindings')}
+                                {scanLoading ? (
+                                    <p className="recovery-empty" role="status">
+                                        {t('standards.scanning')}
                                     </p>
+                                ) : scanError !== null ? (
+                                    <div className="recovery-alert" role="alert">
+                                        <div>
+                                            <strong>{t('standards.scanErrorTitle')}</strong>
+                                            <p>{scanError}</p>
+                                        </div>
+                                        <button
+                                            type="button"
+                                            className="recovery-button recovery-button--ghost"
+                                            onClick={() => void runScan()}
+                                        >
+                                            {t('settings.retry')}
+                                        </button>
+                                    </div>
+                                ) : report !== null ? (
+                                    <>
+                                        <dl className="recovery-meta standards-summary">
+                                            <div>
+                                                <dt>{t('standards.scannedFiles')}</dt>
+                                                <dd className="recovery-mono">
+                                                    {report.scannedFiles}
+                                                </dd>
+                                            </div>
+                                            <div>
+                                                <dt>{t('standards.skippedFiles')}</dt>
+                                                <dd className="recovery-mono">
+                                                    {report.skippedFiles}
+                                                </dd>
+                                            </div>
+                                            <div>
+                                                <dt>{t('standards.errors')}</dt>
+                                                <dd className="recovery-mono standards-badge--error">
+                                                    {report.counts.errors}
+                                                </dd>
+                                            </div>
+                                            <div>
+                                                <dt>{t('standards.warnings')}</dt>
+                                                <dd className="recovery-mono standards-badge--warning">
+                                                    {report.counts.warnings}
+                                                </dd>
+                                            </div>
+                                        </dl>
+                                        {report.truncated && (
+                                            <p className="recovery-panel__hint">
+                                                {t('standards.truncated')}
+                                            </p>
+                                        )}
+                                    </>
+                                ) : null}
+                            </section>
+
+                            <section
+                                className="recovery-panel standards-card standards-card--wide"
+                                aria-labelledby="standards-findings-title"
+                            >
+                                <h2 className="recovery-panel__title" id="standards-findings-title">
+                                    {t('standards.findingsTitle')}
+                                </h2>
+
+                                {scanLoading ? (
+                                    <p className="recovery-empty" role="status">
+                                        {t('standards.scanning')}
+                                    </p>
+                                ) : scanError !== null ? (
+                                    <p className="recovery-panel__hint">
+                                        {t('standards.scanErrorTitle')}
+                                    </p>
+                                ) : report !== null ? (
+                                    reportHasNoActiveRules ? (
+                                        <p className="recovery-note" role="note">
+                                            {t('standards.notConfiguredNotice')}
+                                        </p>
+                                    ) : report.findings.length === 0 ? (
+                                        <p className="recovery-empty standards-empty">
+                                            {t('standards.noFindings')}
+                                        </p>
+                                    ) : (
+                                        <ul className="standards-findings" role="list">
+                                            {report.findings.map((finding, index) => (
+                                                <li key={index} className="standards-finding">
+                                                    <div className="standards-finding__header">
+                                                        <span
+                                                            className={`standards-badge ${
+                                                                finding.severity === 'error'
+                                                                    ? 'standards-badge--error'
+                                                                    : 'standards-badge--warning'
+                                                            }`}
+                                                        >
+                                                            {finding.severity === 'error'
+                                                                ? t('standards.errors')
+                                                                : t('standards.warnings')}
+                                                        </span>
+                                                        <span className="standards-finding__rule">
+                                                            {finding.ruleId}
+                                                        </span>
+                                                    </div>
+                                                    <p className="standards-finding__path">
+                                                        <code>{finding.path}</code>
+                                                        {finding.line !== null && (
+                                                            <>
+                                                                {' '}:{' '}
+                                                                <span className="standards-finding__line">
+                                                                    {t('common.line').replace('{line}', String(finding.line))}
+                                                                </span>
+                                                            </>
+                                                        )}
+                                                    </p>
+                                                    <p className="standards-finding__message">
+                                                        {finding.message}
+                                                    </p>
+                                                </li>
+                                            ))}
+                                        </ul>
+                                    )
                                 ) : (
-                                    <ul className="standards-findings" role="list">
-                                        {report.findings.map((finding, index) => (
-                                            <li key={index} className="standards-finding">
-                                                <div className="standards-finding__header">
+                                    <p className="recovery-empty standards-empty">
+                                        {t('standards.findingsEmpty')}
+                                    </p>
+                                )}
+                            </section>
+
+                            <section
+                                className="recovery-panel standards-card standards-card--wide"
+                                aria-labelledby="standards-rules-title"
+                            >
+                                <h2 className="recovery-panel__title" id="standards-rules-title">
+                                    {t('standards.ruleCatalogTitle')}
+                                </h2>
+                                <p className="recovery-panel__hint">{t('standards.ruleCatalogHint')}</p>
+                                {report !== null && (
+                                    <ul className="standards-rules" role="list">
+                                        {report.rules.map((rule) => (
+                                            <li key={rule.id} className="standards-rule">
+                                                <div className="standards-rule__header">
                                                     <span
                                                         className={`standards-badge ${
-                                                            finding.severity === 'error'
+                                                            rule.severity === 'error'
                                                                 ? 'standards-badge--error'
                                                                 : 'standards-badge--warning'
                                                         }`}
                                                     >
-                                                        {finding.severity === 'error'
+                                                        {rule.severity === 'error'
                                                             ? t('standards.errors')
                                                             : t('standards.warnings')}
                                                     </span>
-                                                    <span className="standards-finding__rule">
-                                                        {finding.ruleId}
+                                                    <span className="standards-rule__id">{rule.id}</span>
+                                                    <span className="standards-rule__title">
+                                                        {rule.title}
                                                     </span>
                                                 </div>
-                                                <p className="standards-finding__path">
-                                                    <code>{finding.path}</code>
-                                                    {finding.line !== null && (
-                                                        <>
-                                                            {' '}:{' '}
-                                                            <span className="standards-finding__line">
-                                                                {t('common.line').replace('{line}', String(finding.line))}
-                                                            </span>
-                                                        </>
-                                                    )}
-                                                </p>
-                                                <p className="standards-finding__message">
-                                                    {finding.message}
+                                                <p className="standards-rule__description">
+                                                    {rule.description}
                                                 </p>
                                             </li>
                                         ))}
                                     </ul>
-                                )
-                            ) : (
-                                <p className="recovery-empty standards-empty">
-                                    {t('standards.findingsEmpty')}
-                                </p>
-                            )}
-                        </section>
-
+                                )}
+                                <details className="standards-unchecked">
+                                    <summary>{t('standards.rulesNotChecked')}</summary>
+                                </details>
+                            </section>
+                        </>
+                    ) : notConfigured ? (
                         <section
                             className="recovery-panel standards-card standards-card--wide"
-                            aria-labelledby="standards-rules-title"
+                            aria-labelledby="standards-not-configured-title"
                         >
-                            <h2 className="recovery-panel__title" id="standards-rules-title">
-                                {t('standards.ruleCatalogTitle')}
+                            <h2
+                                className="recovery-panel__title"
+                                id="standards-not-configured-title"
+                            >
+                                {t('standards.summaryTitle')}
                             </h2>
-                            <p className="recovery-panel__hint">{t('standards.ruleCatalogHint')}</p>
-                            {report !== null && (
-                                <ul className="standards-rules" role="list">
-                                    {report.rules.map((rule) => (
-                                        <li key={rule.id} className="standards-rule">
-                                            <div className="standards-rule__header">
-                                                <span
-                                                    className={`standards-badge ${
-                                                        rule.severity === 'error'
-                                                            ? 'standards-badge--error'
-                                                            : 'standards-badge--warning'
-                                                    }`}
-                                                >
-                                                    {rule.severity === 'error'
-                                                        ? t('standards.errors')
-                                                        : t('standards.warnings')}
-                                                </span>
-                                                <span className="standards-rule__id">{rule.id}</span>
-                                                <span className="standards-rule__title">
-                                                    {rule.title}
-                                                </span>
-                                            </div>
-                                            <p className="standards-rule__description">
-                                                {rule.description}
-                                            </p>
-                                        </li>
-                                    ))}
-                                </ul>
-                            )}
-                            <details className="standards-unchecked">
-                                <summary>{t('standards.rulesNotChecked')}</summary>
-                            </details>
+                            <p className="recovery-note" role="note">
+                                {t('standards.notConfiguredNotice')}
+                            </p>
                         </section>
-                    </>
-                )}
+                    ) : (
+                        <section
+                            className="recovery-panel standards-card standards-card--wide"
+                            aria-labelledby="standards-profile-pending-title"
+                        >
+                            <h2
+                                className="recovery-panel__title"
+                                id="standards-profile-pending-title"
+                            >
+                                {t('standards.summaryTitle')}
+                            </h2>
+                            <p className="recovery-empty" role="status">
+                                {t('standards.selector.loading')}
+                            </p>
+                        </section>
+                    ))}
             </div>
         </section>
     );
