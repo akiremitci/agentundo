@@ -408,7 +408,8 @@ pub struct ListProfilesResponseDto {
 pub struct SetProjectProfileRequestDto {
     /// Project identifier.
     pub project_id: i64,
-    /// Profile ID to assign, or null to use default.
+    /// Profile ID to assign, or null to clear the assignment (the project
+    /// becomes unconfigured).
     pub profile_id: Option<String>,
 }
 
@@ -418,7 +419,7 @@ pub struct SetProjectProfileRequestDto {
 pub struct SetProjectProfileResponseDto {
     /// The project that was updated.
     pub project_id: i64,
-    /// The profile ID that was assigned (null = default).
+    /// The profile ID that was assigned (null = the assignment was cleared).
     pub profile_id: Option<String>,
 }
 
@@ -1255,28 +1256,73 @@ mod tests {
         );
     }
 
+    /// Asserts that two rule lists are identical field by field.
+    ///
+    /// Comparing ids and order alone would let a copy that silently drops the
+    /// severity, enabled flag, params, category, title or description pass, so
+    /// every field is compared explicitly.
+    fn assert_rules_match(expected: &[Rule], actual: &[Rule]) {
+        assert_eq!(actual.len(), expected.len(), "rule count differs");
+        for (index, (expected, actual)) in expected.iter().zip(actual).enumerate() {
+            assert_eq!(actual.id, expected.id, "rule {index}: id differs");
+            assert_eq!(
+                actual.severity, expected.severity,
+                "rule {index} ({}): severity differs",
+                expected.id
+            );
+            assert_eq!(
+                actual.enabled, expected.enabled,
+                "rule {index} ({}): enabled differs",
+                expected.id
+            );
+            assert_eq!(
+                actual.title, expected.title,
+                "rule {index} ({}): title differs",
+                expected.id
+            );
+            assert_eq!(
+                actual.description, expected.description,
+                "rule {index} ({}): description differs",
+                expected.id
+            );
+            assert_eq!(
+                actual.category, expected.category,
+                "rule {index} ({}): category differs",
+                expected.id
+            );
+            assert_eq!(
+                actual.params, expected.params,
+                "rule {index} ({}): params differs",
+                expected.id
+            );
+        }
+    }
+
     #[test]
     fn duplicating_a_custom_profile_copies_its_rules_in_order() {
         let (_temp, storage, _root) = fixture("duplicate-custom");
-        let source = create_profile_for(
+        create_profile_for(
             &storage,
-            create_request(
-                "team-rules",
-                vec![
-                    rule_dto("AU-HDR-001", "error", "file-header"),
-                    rule_dto("TEAM-001", "warning", "custom"),
-                ],
-            ),
+            CreateProfileRequestDto {
+                base_profile: Some("agentundo-default".to_owned()),
+                ..create_request(
+                    "team-rules",
+                    vec![
+                        rule_dto("AU-HDR-001", "error", "file-header"),
+                        rule_dto("TEAM-001", "warning", "custom"),
+                    ],
+                )
+            },
         )
         .expect("creates the source profile");
-        assert_eq!(source.rules.len(), 2);
 
         let copy = duplicate_profile_for(&storage, "team-rules", "team-rules-copy")
             .expect("duplicates the profile");
 
         assert_eq!(copy.id, "team-rules-copy");
-        assert_eq!(copy.name, source.name);
-        assert_eq!(copy.description, source.description);
+        assert_eq!(copy.name, "team-rules name");
+        assert_eq!(copy.description, "team-rules description");
+        assert_eq!(copy.base_profile, Some("agentundo-default".to_owned()));
         assert_eq!(copy.version, 1);
         assert!(!copy.is_builtin);
         assert_eq!(copy.created_at, copy.updated_at);
@@ -1284,24 +1330,25 @@ mod tests {
         let copied_ids: Vec<&str> = copy.rules.iter().map(|rule| rule.id.as_str()).collect();
         assert_eq!(copied_ids, ["AU-HDR-001", "TEAM-001"]);
 
-        // The stored copy matches the response, so the rules survived the round
-        // trip through SQLite in the same order.
-        let stored = profiles_repo(&storage)
-            .get("team-rules-copy")
-            .expect("reads the copy")
-            .expect("the copy exists");
-        let stored_ids: Vec<&str> = stored.rules.iter().map(|rule| rule.id.as_str()).collect();
-        assert_eq!(stored_ids, ["AU-HDR-001", "TEAM-001"]);
-
-        // The source is untouched.
+        // The source is untouched: the copy above never wrote to it.
         let original = profiles_repo(&storage)
             .get("team-rules")
             .expect("reads the source")
             .expect("the source exists");
         assert_eq!(original.name.as_str(), "team-rules name");
-        assert_eq!(original.description, source.description);
+        assert_eq!(original.description, "team-rules description");
         assert_eq!(original.rules.len(), 2);
         assert_eq!(original.version, 1);
+
+        // Every rule field survived both the copy and the round trip through
+        // SQLite: id, severity, enabled, title, description, category, params.
+        let stored = profiles_repo(&storage)
+            .get("team-rules-copy")
+            .expect("reads the copy")
+            .expect("the copy exists");
+        assert_rules_match(&original.rules, &stored.rules);
+        assert_eq!(stored.base_profile, original.base_profile);
+        assert_eq!(stored.description, original.description);
 
         // The copy is part of the catalogue the screen lists.
         let listed = list_profiles_for(&storage, 0).expect("lists profiles");
@@ -1344,6 +1391,20 @@ mod tests {
             ["AU-HDR-001", "AU-HDR-002", "AU-REPO-001", "AU-REPO-002"]
         );
 
+        // The copy carries the source's full rule payload, not just its ids.
+        let builtin = profiles_repo(&storage)
+            .get("agentundo-default")
+            .expect("reads the built-in profile")
+            .expect("the built-in profile exists");
+        let stored_copy = profiles_repo(&storage)
+            .get("my-default")
+            .expect("reads the copy")
+            .expect("the copy exists");
+        assert_rules_match(&builtin.rules, &stored_copy.rules);
+        assert_eq!(stored_copy.base_profile, builtin.base_profile);
+        assert_eq!(stored_copy.name.as_str(), builtin.name.as_str());
+        assert_eq!(stored_copy.description, builtin.description);
+
         // The copy is editable …
         let updated = update_profile_for(
             &storage,
@@ -1360,13 +1421,14 @@ mod tests {
         assert_eq!(updated.rules.len(), 1);
 
         // … while the built-in source keeps its four rules and its flag.
-        let builtin = profiles_repo(&storage)
+        let builtin_after = profiles_repo(&storage)
             .get("agentundo-default")
             .expect("reads the built-in profile")
             .expect("the built-in profile exists");
-        assert!(builtin.is_builtin);
-        assert_eq!(builtin.rules.len(), 4);
-        assert_eq!(builtin.name.as_str(), "AgentUndo Default");
+        assert!(builtin_after.is_builtin);
+        assert_eq!(builtin_after.rules.len(), 4);
+        assert_eq!(builtin_after.name.as_str(), "AgentUndo Default");
+        assert_rules_match(&builtin.rules, &builtin_after.rules);
     }
 
     #[test]
