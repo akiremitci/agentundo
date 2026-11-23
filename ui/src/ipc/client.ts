@@ -232,7 +232,12 @@ export const ipc = {
         return invokeCommand(IPC_COMMANDS.storageInfo, () => BROWSER_PREVIEW_STORAGE_INFO);
     },
 
-    /** Scans a project against the default standards profile. */
+    /**
+     * Scans a project against the standards profile assigned to it.
+     *
+     * The scan is read-only and bounded; the backend resolves which profile
+     * applies to the project, so the caller only supplies the project id.
+     */
     standardsScan(projectId: number): Promise<StandardsScanReportDto> {
         return invokeCommand(IPC_COMMANDS.standardsScan, () => BROWSER_PREVIEW_STANDARDS_REPORT, { projectId });
     },

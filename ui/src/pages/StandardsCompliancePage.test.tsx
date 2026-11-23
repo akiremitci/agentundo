@@ -365,7 +365,7 @@ describe('StandardsCompliancePage', () => {
         );
     });
 
-    it('duplicates a profile, re-fetches the list and shows the copy', async () => {
+    it('duplicates a profile with the typed name, re-fetches the list and shows the copy', async () => {
         const user = userEvent.setup();
         const copied: StandardsProfileDto = {
             id: 'agentundo-copy',
@@ -408,6 +408,7 @@ describe('StandardsCompliancePage', () => {
         const callsBefore = ipcMock.listProfiles.mock.calls.length;
         await user.click(within(dialog).getByRole('button', { name: 'Create Copy' }));
 
+        // A typed name travels in the request, so the copy takes that name.
         await waitFor(() =>
             expect(ipcMock.duplicateProfile).toHaveBeenCalledWith({
                 profileId: 'agentundo-default',
@@ -421,6 +422,118 @@ describe('StandardsCompliancePage', () => {
         );
         expect(await within(dialog).findByText('agentundo-copy')).toBeInTheDocument();
         expect(within(dialog).getByText('AgentUndo Copy')).toBeInTheDocument();
+    });
+
+    it('duplicates a profile with a cleared name and keeps the source name', async () => {
+        const user = userEvent.setup();
+        // The backend keeps the source name when the request omits it, which is
+        // what the copy below reports back.
+        const copied: StandardsProfileDto = {
+            id: 'agentundo-copy',
+            name: DEFAULT_PROFILE.name,
+            description: DEFAULT_PROFILE.description,
+            version: 1,
+            baseProfile: null,
+            isBuiltin: false,
+            createdAt: 1,
+            updatedAt: 1,
+            rules: [],
+        };
+
+        let duplicated = false;
+        ipcMock.listProfiles.mockImplementation(() =>
+            Promise.resolve({
+                profiles: duplicated
+                    ? [DEFAULT_PROFILE, NEUTRAL_PROFILE, copied]
+                    : [DEFAULT_PROFILE, NEUTRAL_PROFILE],
+                selectedProfileId: 'agentundo-default',
+            }),
+        );
+        ipcMock.duplicateProfile.mockImplementation(() => {
+            duplicated = true;
+            return Promise.resolve(copied);
+        });
+
+        renderPage();
+
+        await user.click(await screen.findByRole('button', { name: 'Manage profiles' }));
+        const dialog = await screen.findByRole('dialog');
+        await user.click(within(dialog).getAllByRole('button', { name: 'Duplicate' })[0]!);
+
+        await user.clear(within(dialog).getByLabelText('New profile ID'));
+        await user.type(within(dialog).getByLabelText('New profile ID'), 'agentundo-copy');
+        // An emptied name must not be sent as an empty string: `null` is the
+        // contract's "keep the source name" value.
+        await user.clear(within(dialog).getByLabelText('Profile Name'));
+
+        await user.click(within(dialog).getByRole('button', { name: 'Create Copy' }));
+
+        await waitFor(() =>
+            expect(ipcMock.duplicateProfile).toHaveBeenCalledWith({
+                profileId: 'agentundo-default',
+                newId: 'agentundo-copy',
+                name: null,
+            }),
+        );
+        // The copy exists and carries the source name, not an empty one.
+        expect(await within(dialog).findByText('agentundo-copy')).toBeInTheDocument();
+        const copyName = within(dialog)
+            .getAllByText(DEFAULT_PROFILE.name)
+            .filter(node => node.classList.contains('profile-item__name'));
+        expect(copyName).toHaveLength(2);
+    });
+
+    it('clears the failure alert after a duplicate retry succeeds', async () => {
+        const user = userEvent.setup();
+        const copied: StandardsProfileDto = {
+            id: 'agentundo-copy',
+            name: 'AgentUndo Copy',
+            description: 'Default AgentUndo standards.',
+            version: 1,
+            baseProfile: null,
+            isBuiltin: false,
+            createdAt: 1,
+            updatedAt: 1,
+            rules: [],
+        };
+
+        let duplicated = false;
+        ipcMock.listProfiles.mockImplementation(() =>
+            Promise.resolve({
+                profiles: duplicated
+                    ? [DEFAULT_PROFILE, NEUTRAL_PROFILE, copied]
+                    : [DEFAULT_PROFILE, NEUTRAL_PROFILE],
+                selectedProfileId: 'agentundo-default',
+            }),
+        );
+        ipcMock.duplicateProfile
+            .mockRejectedValueOnce(new Error("Profile 'agentundo-copy' already exists"))
+            .mockImplementation(() => {
+                duplicated = true;
+                return Promise.resolve(copied);
+            });
+
+        renderPage();
+
+        await user.click(await screen.findByRole('button', { name: 'Manage profiles' }));
+        const dialog = await screen.findByRole('dialog');
+        await user.click(within(dialog).getAllByRole('button', { name: 'Duplicate' })[0]!);
+
+        await user.clear(within(dialog).getByLabelText('New profile ID'));
+        await user.type(within(dialog).getByLabelText('New profile ID'), 'agentundo-copy');
+
+        await user.click(within(dialog).getByRole('button', { name: 'Create Copy' }));
+        expect(await within(dialog).findByRole('alert')).toHaveTextContent(
+            "Profile 'agentundo-copy' already exists",
+        );
+
+        // The form stays open on failure, so the retry can be submitted directly.
+        await user.click(within(dialog).getByRole('button', { name: 'Create Copy' }));
+
+        await waitFor(() =>
+            expect(within(dialog).queryByRole('alert')).not.toBeInTheDocument(),
+        );
+        expect(await within(dialog).findByText('AgentUndo Copy')).toBeInTheDocument();
     });
 
     it('surfaces a rejected duplicate and does not claim success', async () => {
