@@ -11,7 +11,7 @@ import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { NEUTRAL_PROFILE_ID } from '../components/StandardsProfiles/ProfileSelector';
+import { NEUTRAL_PROFILE_ID } from '../components/StandardsProfiles';
 import { I18nProvider } from '../i18n';
 import type {
     ListProfilesResponseDto,
@@ -30,6 +30,7 @@ const { ipcMock } = vi.hoisted(() => ({
         createProfile: vi.fn(),
         updateProfile: vi.fn(),
         deleteProfile: vi.fn(),
+        duplicateProfile: vi.fn(),
     },
 }));
 
@@ -118,7 +119,7 @@ const FINDINGS_REPORT: StandardsScanReportDto = {
 };
 
 const NOT_CONFIGURED =
-    'Standards checks are not configured for this project. Select a profile to run them.';
+    'Standards checks are not configured for this project. Select a profile or enable a rule to run them.';
 
 function profileResponse(selectedProfileId: string | null): ListProfilesResponseDto {
     return {
@@ -336,5 +337,170 @@ describe('StandardsCompliancePage', () => {
 
         expect(await screen.findByText(NOT_CONFIGURED)).toBeInTheDocument();
         expect(screen.queryByText('No deviations found.')).not.toBeInTheDocument();
+    });
+
+    it('offers a duplicate action for built-in profiles without allowing edit or delete', async () => {
+        const user = userEvent.setup();
+        renderPage();
+
+        await user.click(await screen.findByRole('button', { name: 'Manage profiles' }));
+        const dialog = await screen.findByRole('dialog');
+
+        // Both listed profiles are built-in; both may be duplicated.
+        const duplicateButtons = within(dialog).getAllByRole('button', { name: 'Duplicate' });
+        expect(duplicateButtons).toHaveLength(2);
+        expect(within(dialog).queryByRole('button', { name: 'Edit' })).not.toBeInTheDocument();
+        expect(within(dialog).queryByRole('button', { name: 'Delete' })).not.toBeInTheDocument();
+
+        await user.click(duplicateButtons[0]!);
+
+        expect(await within(dialog).findByText('Duplicate Profile')).toBeInTheDocument();
+        expect(within(dialog).getByText('Source profile')).toBeInTheDocument();
+        expect(within(dialog).getByText('agentundo-default')).toBeInTheDocument();
+        expect(within(dialog).getByLabelText('New profile ID')).toHaveValue(
+            'agentundo-default-copy',
+        );
+        expect(within(dialog).getByLabelText('Profile Name')).toHaveValue(
+            'AgentUndo Default (copy)',
+        );
+    });
+
+    it('duplicates a profile, re-fetches the list and shows the copy', async () => {
+        const user = userEvent.setup();
+        const copied: StandardsProfileDto = {
+            id: 'agentundo-copy',
+            name: 'AgentUndo Copy',
+            description: 'Default AgentUndo standards.',
+            version: 1,
+            baseProfile: null,
+            isBuiltin: false,
+            createdAt: 1,
+            updatedAt: 1,
+            rules: [],
+        };
+
+        // The copied profile only appears once the backend accepted the request.
+        let duplicated = false;
+        ipcMock.listProfiles.mockImplementation(() =>
+            Promise.resolve({
+                profiles: duplicated
+                    ? [DEFAULT_PROFILE, NEUTRAL_PROFILE, copied]
+                    : [DEFAULT_PROFILE, NEUTRAL_PROFILE],
+                selectedProfileId: 'agentundo-default',
+            }),
+        );
+        ipcMock.duplicateProfile.mockImplementation(() => {
+            duplicated = true;
+            return Promise.resolve(copied);
+        });
+
+        renderPage();
+
+        await user.click(await screen.findByRole('button', { name: 'Manage profiles' }));
+        const dialog = await screen.findByRole('dialog');
+        await user.click(within(dialog).getAllByRole('button', { name: 'Duplicate' })[0]!);
+
+        await user.clear(within(dialog).getByLabelText('New profile ID'));
+        await user.type(within(dialog).getByLabelText('New profile ID'), 'agentundo-copy');
+        await user.clear(within(dialog).getByLabelText('Profile Name'));
+        await user.type(within(dialog).getByLabelText('Profile Name'), 'AgentUndo Copy');
+
+        const callsBefore = ipcMock.listProfiles.mock.calls.length;
+        await user.click(within(dialog).getByRole('button', { name: 'Create Copy' }));
+
+        await waitFor(() =>
+            expect(ipcMock.duplicateProfile).toHaveBeenCalledWith({
+                profileId: 'agentundo-default',
+                newId: 'agentundo-copy',
+                name: 'AgentUndo Copy',
+            }),
+        );
+        // The manager reloads its own list after a successful copy.
+        await waitFor(() =>
+            expect(ipcMock.listProfiles.mock.calls.length).toBeGreaterThan(callsBefore),
+        );
+        expect(await within(dialog).findByText('agentundo-copy')).toBeInTheDocument();
+        expect(within(dialog).getByText('AgentUndo Copy')).toBeInTheDocument();
+    });
+
+    it('surfaces a rejected duplicate and does not claim success', async () => {
+        const user = userEvent.setup();
+        ipcMock.duplicateProfile.mockRejectedValue(
+            new Error("Profile 'agentundo-default-copy' already exists"),
+        );
+
+        renderPage();
+
+        await user.click(await screen.findByRole('button', { name: 'Manage profiles' }));
+        const dialog = await screen.findByRole('dialog');
+        await user.click(within(dialog).getAllByRole('button', { name: 'Duplicate' })[0]!);
+
+        const callsBefore = ipcMock.listProfiles.mock.calls.length;
+        await user.click(within(dialog).getByRole('button', { name: 'Create Copy' }));
+
+        const alert = await within(dialog).findByRole('alert');
+        expect(alert).toHaveTextContent("Profile 'agentundo-default-copy' already exists");
+        // The form stays open and the list is not reloaded as if the copy existed.
+        expect(within(dialog).getByRole('button', { name: 'Create Copy' })).toBeInTheDocument();
+        expect(ipcMock.listProfiles.mock.calls.length).toBe(callsBefore);
+    });
+
+    it('refreshes the selector option list after a profile is created', async () => {
+        const user = userEvent.setup();
+        const created: StandardsProfileDto = {
+            id: 'team-profile',
+            name: 'Team Profile',
+            description: 'Team standards.',
+            version: 1,
+            baseProfile: null,
+            isBuiltin: false,
+            createdAt: 1,
+            updatedAt: 1,
+            rules: [],
+        };
+
+        let createdOnce = false;
+        ipcMock.listProfiles.mockImplementation(() =>
+            Promise.resolve({
+                profiles: createdOnce
+                    ? [DEFAULT_PROFILE, NEUTRAL_PROFILE, created]
+                    : [DEFAULT_PROFILE, NEUTRAL_PROFILE],
+                selectedProfileId: 'agentundo-default',
+            }),
+        );
+        ipcMock.createProfile.mockImplementation(() => {
+            createdOnce = true;
+            return Promise.resolve(created);
+        });
+
+        renderPage();
+
+        // The selector starts without the profile that is about to be created.
+        const selector = await screen.findByRole('combobox', { name: 'Standards Profile' });
+        expect(
+            within(selector).queryByRole('option', { name: 'Team Profile' }),
+        ).not.toBeInTheDocument();
+
+        await user.click(screen.getByRole('button', { name: 'Manage profiles' }));
+        const dialog = await screen.findByRole('dialog');
+        await user.click(within(dialog).getByRole('button', { name: '+ Create Custom Profile' }));
+
+        await user.type(within(dialog).getByLabelText('Profile ID'), 'team-profile');
+        await user.type(within(dialog).getByLabelText('Profile Name'), 'Team Profile');
+        const descriptionFields = within(dialog).getAllByLabelText('Description');
+        await user.type(descriptionFields[0]!, 'Team standards.');
+        await user.type(within(dialog).getByLabelText('Rule ID'), 'TEAM-001');
+        await user.type(within(dialog).getByLabelText('Title'), 'File header');
+        await user.type(descriptionFields[1]!, 'Every file starts with the project header.');
+
+        await user.click(within(dialog).getByRole('button', { name: 'Create Profile' }));
+
+        await waitFor(() => expect(ipcMock.createProfile).toHaveBeenCalledTimes(1));
+        // The refreshed selector lists the new profile without a full page reload.
+        await waitFor(() =>
+            expect(
+                within(selector).getByRole('option', { name: 'Team Profile' }),
+            ).toBeInTheDocument(),
+        );
     });
 });

@@ -165,7 +165,7 @@ export const en = {
         findingsTitle: 'Findings',
         findingsEmpty: 'The scan found no deviations for the selected project.',
         notConfiguredNotice:
-            'Standards checks are not configured for this project. Select a profile to run them.',
+            'Standards checks are not configured for this project. Select a profile or enable a rule to run them.',
         ruleCatalogTitle: 'Rule catalogue',
         ruleCatalogHint:
             'The rules below come from the profile assigned to this project; the list can be empty or differ per profile. No overall compliance score is shown; a percentage over an incomplete rule set would overstate what was checked.',
@@ -199,6 +199,19 @@ export const en = {
             builtIn: 'Built-in',
             edit: 'Edit',
             delete: 'Delete',
+            duplicate: 'Duplicate',
+            duplicateForm: {
+                title: 'Duplicate Profile',
+                sourceLabel: 'Source profile',
+                newIdLabel: 'New profile ID',
+                newIdPlaceholder: 'custom-profile-copy',
+                newIdHint: 'Lowercase, hyphens/underscores only. Must not already be taken.',
+                nameLabel: 'Profile Name',
+                namePlaceholder: 'My Custom Profile',
+                nameHint: 'Leave empty to keep the source profile name.',
+                submit: 'Create Copy',
+                validationId: 'A new profile ID is required.',
+            },
             form: {
                 idLabel: 'Profile ID',
                 idPlaceholder: 'custom-profile',

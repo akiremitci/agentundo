@@ -33,6 +33,7 @@ export const IPC_COMMANDS = {
     createProfile: 'create_profile',
     updateProfile: 'update_profile',
     deleteProfile: 'delete_profile',
+    duplicateProfile: 'duplicate_profile',
     setProjectProfile: 'set_project_profile',
 } as const;
 
@@ -574,6 +575,28 @@ export interface UpdateProfileRequestDto {
     /** Rules to include in the profile. */
     rules: ProfileRuleDto[];
 }
+
+/**
+ * Request payload for duplicating a profile.
+ *
+ * The source may be built-in or custom; the backend copies its name,
+ * description and rules into a new custom profile and never modifies the
+ * source itself.
+ */
+export interface DuplicateProfileRequestDto {
+    /** Identifier of the profile to copy. */
+    profileId: string;
+    /** Identifier of the new custom profile (slug-like, user-provided). */
+    newId: string;
+    /**
+     * Optional name of the copy; when omitted the backend keeps the source
+     * name. A provided value must be non-empty.
+     */
+    name?: string | null;
+}
+
+/** Response of the duplicate command: the newly created profile. */
+export type DuplicateProfileResponseDto = StandardsProfileDto;
 
 /** Response of the profile list command. */
 export interface ListProfilesResponseDto {

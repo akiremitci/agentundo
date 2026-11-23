@@ -78,6 +78,9 @@ export function ProfileManager({ projectId, onRefresh, isOpen, onClose }: Profil
     const [error, setError] = useState<string | null>(null);
     const [showCreate, setShowCreate] = useState(false);
     const [editingProfile, setEditingProfile] = useState<StandardsProfileDto | null>(null);
+    const [duplicatingProfile, setDuplicatingProfile] = useState<StandardsProfileDto | null>(null);
+    const [duplicateSubmitting, setDuplicateSubmitting] = useState(false);
+    const [duplicateForm, setDuplicateForm] = useState({ newId: '', name: '' });
 
     // Form state for create/edit
     const [form, setForm] = useState({
@@ -119,6 +122,7 @@ export function ProfileManager({ projectId, onRefresh, isOpen, onClose }: Profil
         if (isOpen) {
             setShowCreate(false);
             setEditingProfile(null);
+            setDuplicatingProfile(null);
             void loadProfiles();
         }
     }, [isOpen, loadProfiles]);
@@ -194,6 +198,58 @@ export function ProfileManager({ projectId, onRefresh, isOpen, onClose }: Profil
             }
         } catch (cause) {
             setError(cause instanceof Error ? cause.message : String(cause));
+        }
+    };
+
+    /** Opens the duplicate form, prefilled with a friendly copy of the source. */
+    const openDuplicate = (profile: StandardsProfileDto) => {
+        setError(null);
+        setShowCreate(false);
+        setEditingProfile(null);
+        setDuplicatingProfile(profile);
+        setDuplicateForm({
+            newId: `${profile.id}-copy`,
+            name: `${profile.name} (copy)`,
+        });
+    };
+
+    const closeDuplicate = () => {
+        setDuplicatingProfile(null);
+    };
+
+    /**
+     * Creates a copy of the selected profile.
+     *
+     * Both inputs are trimmed; a blank target identifier is rejected locally,
+     * and a blank name is sent as `null` so the backend keeps the source name
+     * instead of storing an empty one.
+     */
+    const handleDuplicateSubmit = async (event: React.FormEvent) => {
+        event.preventDefault();
+        if (!duplicatingProfile) {
+            return;
+        }
+        const newId = duplicateForm.newId.trim();
+        if (newId === '') {
+            setError(t('standards.manager.duplicateForm.validationId'));
+            return;
+        }
+        const name = duplicateForm.name.trim();
+
+        setDuplicateSubmitting(true);
+        try {
+            await ipc.duplicateProfile({
+                profileId: duplicatingProfile.id,
+                newId,
+                name: name === '' ? null : name,
+            });
+            setDuplicatingProfile(null);
+            await loadProfiles();
+            onRefresh();
+        } catch (cause) {
+            setError(cause instanceof Error ? cause.message : String(cause));
+        } finally {
+            setDuplicateSubmitting(false);
         }
     };
 
@@ -312,8 +368,11 @@ export function ProfileManager({ projectId, onRefresh, isOpen, onClose }: Profil
                             {form.rules.map((rule, index) => (
                                 <div key={index} className="rule-row">
                                     <div className="form-field rule-field">
-                                        <label>{t('standards.manager.form.ruleIdLabel')}</label>
+                                        <label htmlFor={`rule-${index}-id`}>
+                                            {t('standards.manager.form.ruleIdLabel')}
+                                        </label>
                                         <input
+                                            id={`rule-${index}-id`}
                                             type="text"
                                             value={rule.id}
                                             onChange={e => updateRule(index, 'id', e.target.value)}
@@ -322,8 +381,11 @@ export function ProfileManager({ projectId, onRefresh, isOpen, onClose }: Profil
                                         />
                                     </div>
                                     <div className="form-field rule-field">
-                                        <label>{t('standards.manager.form.severityLabel')}</label>
+                                        <label htmlFor={`rule-${index}-severity`}>
+                                            {t('standards.manager.form.severityLabel')}
+                                        </label>
                                         <select
+                                            id={`rule-${index}-severity`}
                                             value={rule.severity}
                                             onChange={e => updateRule(index, 'severity', e.target.value)}
                                         >
@@ -335,8 +397,11 @@ export function ProfileManager({ projectId, onRefresh, isOpen, onClose }: Profil
                                         </select>
                                     </div>
                                     <div className="form-field rule-field">
-                                        <label>{t('standards.manager.form.categoryLabel')}</label>
+                                        <label htmlFor={`rule-${index}-category`}>
+                                            {t('standards.manager.form.categoryLabel')}
+                                        </label>
                                         <select
+                                            id={`rule-${index}-category`}
                                             value={rule.category}
                                             onChange={e => updateRule(index, 'category', e.target.value)}
                                         >
@@ -348,9 +413,12 @@ export function ProfileManager({ projectId, onRefresh, isOpen, onClose }: Profil
                                         </select>
                                     </div>
                                     <div className="form-field rule-field rule-field--wide">
-                                        <label>{t('standards.manager.form.enabledLabel')}</label>
-                                        <label className="checkbox-label">
+                                        <label htmlFor={`rule-${index}-enabled`}>
+                                            {t('standards.manager.form.enabledLabel')}
+                                        </label>
+                                        <label className="checkbox-label" htmlFor={`rule-${index}-enabled`}>
                                             <input
+                                                id={`rule-${index}-enabled`}
                                                 type="checkbox"
                                                 checked={rule.enabled}
                                                 onChange={e => updateRule(index, 'enabled', e.target.checked)}
@@ -359,8 +427,11 @@ export function ProfileManager({ projectId, onRefresh, isOpen, onClose }: Profil
                                         </label>
                                     </div>
                                     <div className="form-field rule-field rule-field--wide">
-                                        <label>{t('standards.manager.form.titleLabel')}</label>
+                                        <label htmlFor={`rule-${index}-title`}>
+                                            {t('standards.manager.form.titleLabel')}
+                                        </label>
                                         <input
+                                            id={`rule-${index}-title`}
                                             type="text"
                                             value={rule.title}
                                             onChange={e => updateRule(index, 'title', e.target.value)}
@@ -369,8 +440,11 @@ export function ProfileManager({ projectId, onRefresh, isOpen, onClose }: Profil
                                         />
                                     </div>
                                     <div className="form-field rule-field rule-field--wide">
-                                        <label>{t('standards.manager.form.ruleDescriptionLabel')}</label>
+                                        <label htmlFor={`rule-${index}-description`}>
+                                            {t('standards.manager.form.ruleDescriptionLabel')}
+                                        </label>
                                         <input
+                                            id={`rule-${index}-description`}
                                             type="text"
                                             value={rule.description}
                                             onChange={e => updateRule(index, 'description', e.target.value)}
@@ -417,6 +491,74 @@ export function ProfileManager({ projectId, onRefresh, isOpen, onClose }: Profil
                             </button>
                         </div>
                     </form>
+                ) : duplicatingProfile ? (
+                    <form onSubmit={handleDuplicateSubmit} className="profile-form">
+                        <h3>{t('standards.manager.duplicateForm.title')}</h3>
+
+                        <div className="profile-item__identity">
+                            <span>{t('standards.manager.duplicateForm.sourceLabel')}</span>
+                            <span className="profile-item__id">{duplicatingProfile.id}</span>
+                            <span className="profile-item__name">{duplicatingProfile.name}</span>
+                            {duplicatingProfile.isBuiltin && (
+                                <span className="profile-badge profile-badge--builtin">
+                                    {t('standards.manager.builtIn')}
+                                </span>
+                            )}
+                        </div>
+
+                        <div className="form-field">
+                            <label htmlFor="duplicate-profile-id">
+                                {t('standards.manager.duplicateForm.newIdLabel')}
+                            </label>
+                            <input
+                                id="duplicate-profile-id"
+                                type="text"
+                                value={duplicateForm.newId}
+                                onChange={e =>
+                                    setDuplicateForm(prev => ({ ...prev, newId: e.target.value }))
+                                }
+                                required
+                                disabled={duplicateSubmitting}
+                                placeholder={t('standards.manager.duplicateForm.newIdPlaceholder')}
+                            />
+                            <small>{t('standards.manager.duplicateForm.newIdHint')}</small>
+                        </div>
+
+                        <div className="form-field">
+                            <label htmlFor="duplicate-profile-name">
+                                {t('standards.manager.duplicateForm.nameLabel')}
+                            </label>
+                            <input
+                                id="duplicate-profile-name"
+                                type="text"
+                                value={duplicateForm.name}
+                                onChange={e =>
+                                    setDuplicateForm(prev => ({ ...prev, name: e.target.value }))
+                                }
+                                disabled={duplicateSubmitting}
+                                placeholder={t('standards.manager.duplicateForm.namePlaceholder')}
+                            />
+                            <small>{t('standards.manager.duplicateForm.nameHint')}</small>
+                        </div>
+
+                        <div className="modal__actions">
+                            <button
+                                type="button"
+                                className="recovery-button recovery-button--ghost"
+                                onClick={closeDuplicate}
+                                disabled={duplicateSubmitting}
+                            >
+                                {t('standards.manager.cancel')}
+                            </button>
+                            <button
+                                type="submit"
+                                className="recovery-button"
+                                disabled={duplicateSubmitting}
+                            >
+                                {t('standards.manager.duplicateForm.submit')}
+                            </button>
+                        </div>
+                    </form>
                 ) : (
                     <>
                         <div className="profile-list-header">
@@ -449,6 +591,13 @@ export function ProfileManager({ projectId, onRefresh, isOpen, onClose }: Profil
                                                 )}
                                             </div>
                                             <div className="profile-item__actions">
+                                                <button
+                                                    type="button"
+                                                    className="recovery-button recovery-button--ghost recovery-button--small"
+                                                    onClick={() => openDuplicate(profile)}
+                                                >
+                                                    {t('standards.manager.duplicate')}
+                                                </button>
                                                 {!profile.isBuiltin && (
                                                     <>
                                                         <button

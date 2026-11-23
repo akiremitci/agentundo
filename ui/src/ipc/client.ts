@@ -17,6 +17,7 @@ import {
     type AppVersionInfo,
     type CreateProfileRequestDto,
     type DeleteProfileResponseDto,
+    type DuplicateProfileRequestDto,
     type IpcCommand,
     type ListProfilesResponseDto,
     type ProjectRemovalSummary,
@@ -407,6 +408,20 @@ export const ipc = {
             IPC_COMMANDS.deleteProfile,
             () => refuseRegistryWrite(IPC_COMMANDS.deleteProfile),
             { profileId },
+        );
+    },
+
+    /**
+     * Copies a profile (built-in or custom) into a new custom profile.
+     *
+     * The source profile is never modified; the backend rejects an invalid or
+     * already taken target identifier before writing anything.
+     */
+    duplicateProfile(request: DuplicateProfileRequestDto): Promise<StandardsProfileDto> {
+        return invokeCommand<StandardsProfileDto>(
+            IPC_COMMANDS.duplicateProfile,
+            () => refuseRegistryWrite(IPC_COMMANDS.duplicateProfile),
+            { ...request },
         );
     },
 

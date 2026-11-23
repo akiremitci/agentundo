@@ -11,12 +11,12 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 
 import { useI18n } from '../i18n';
 import { ipc, isTauriRuntime } from '../ipc/client';
-import { ProfileManager } from '../components/StandardsProfiles';
 import {
     NEUTRAL_PROFILE_ID,
+    ProfileManager,
     ProfileSelector,
     type ProfileChangeOrigin,
-} from '../components/StandardsProfiles/ProfileSelector';
+} from '../components/StandardsProfiles';
 import type { ProjectSummary, StandardsScanReportDto } from '../ipc/types';
 
 function messageOf(cause: unknown): string {

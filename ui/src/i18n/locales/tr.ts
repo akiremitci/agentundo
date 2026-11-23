@@ -165,7 +165,7 @@ export const tr = {
         findingsTitle: 'Bulgular',
         findingsEmpty: 'Tarama seçilen proje için hiç sapma bulmadı.',
         notConfiguredNotice:
-            'Bu proje için standart denetimi yapılandırılmamış. Denetim çalıştırmak için bir profil seçin.',
+            'Bu proje için standart denetimi yapılandırılmamış. Denetim çalıştırmak için bir profil seçin veya kural etkinleştirin.',
         ruleCatalogTitle: 'Kural kataloğu',
         ruleCatalogHint:
             'Aşağıdaki kurallar projeye atanan profilden gelir; liste boş olabilir veya profile göre değişebilir. Eksik bir kural seti üzerindeki bir yüzde, ne denetlendiğini abartır, bu yüzden genel bir uyum puanı gösterilmez.',
@@ -200,6 +200,20 @@ export const tr = {
             builtIn: 'Yerleşik',
             edit: 'Düzenle',
             delete: 'Sil',
+            duplicate: 'Çoğalt',
+            duplicateForm: {
+                title: 'Profili Çoğalt',
+                sourceLabel: 'Kaynak profil',
+                newIdLabel: 'Yeni profil kimliği',
+                newIdPlaceholder: 'ozel-profil-kopya',
+                newIdHint:
+                    'Yalnızca küçük harf, tire ve alt çizgi kullanın. Mevcut bir kimlik olamaz.',
+                nameLabel: 'Profil Adı',
+                namePlaceholder: 'Özel Profilim',
+                nameHint: 'Kaynak profilin adını korumak için boş bırakın.',
+                submit: 'Kopya Oluştur',
+                validationId: 'Yeni bir profil kimliği gereklidir.',
+            },
             form: {
                 idLabel: 'Profil Kimliği',
                 idPlaceholder: 'ozel-profil',
