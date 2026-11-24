@@ -18,6 +18,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+#### Foundation
+
 - Project-scoped OpenCode agent infrastructure and development standards.
 - Repository foundation: license, README, contributing and security policies.
 - Cargo workspace with core domain contracts, SQLite storage foundation
@@ -26,6 +28,83 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Tauri 2 desktop shell with IPC commands and a React + TypeScript frontend
   skeleton (design tokens, light/dark themes, en/tr i18n, nine-section
   navigation).
+- Soft project removal that preserves history and allows a safe re-add.
+
+#### Recovery and storage hardening
+
+- Anchored filesystem operations for the recovery module: path resolution is
+  anchored so a swapped parent directory cannot redirect a write.
+- Windows temporary-file creation through handle-relative `NtCreateFile`, and
+  correct classification of the post-delete re-check (`ERROR_DELETE_PENDING`).
+- Bounded snapshot inspection reads, plus end-to-end CLI and IPC recovery
+  regression suites covering plan fingerprint tampering.
+
+#### Desktop application screens
+
+- Projects screen with registry-only removal and a recovery readiness panel.
+- Activity History screen with filters, detail view, pagination and a hand-off
+  into the Recovery screen.
+- Dashboard overview composed from read-only IPC (projects, activity, recovery).
+- Recovery screen hardening: stale-response guards, crash recovery, plan
+  preview with dry run, fingerprint-bound apply, and explicit confirmation.
+- Settings screen with theme, language, application information, data
+  directory preview and the safety policy, backed by a read-only
+  `storage_info` IPC command.
+
+#### Standards compliance
+
+- Deterministic, offline standards scan over project files with bounded limits
+  (file count, per-file size, finding count, depth) and no model or network
+  use.
+- Standards profile domain: profile registry, built-in default profile, custom
+  profiles, and rules with stable identifiers, severities, categories and
+  parameters.
+- SQLite persistence for standards profiles, including a composite rule key
+  that keeps built-in profiles duplicable.
+- IPC commands for profile CRUD, duplication and per-project assignment.
+- Standards Compliance screen with a profile selector, a profile manager
+  (create, edit, duplicate, delete), and an explicit "checks not configured"
+  notice instead of a misleading empty scan result.
+- Neutral fallback: a project without an assigned profile resolves to the
+  `neutral` profile, so unassigned projects report no findings and are
+  distinguishable from an explicitly assigned default profile.
+
+#### AI provider infrastructure
+
+- Provider core: `AiProvider` trait, provider registry, chat/completion
+  contracts, token usage accounting and capability descriptors.
+- Ollama provider for local, free models, including streaming responses.
+- Consent manager with purposes, data scopes, expiry and revocation.
+- Quota manager and system keychain integration for stored credentials.
+- Execution service that ties provider calls to consent, quota and cancellation.
+
+### Changed
+
+- Standards scanning evaluates only the rules the assigned profile declares and
+  enables, instead of always running the full default rule set.
+- `list_profiles` reports the raw project assignment, so an unassigned project
+  is distinguishable from an explicit profile selection.
+- The standards scan client documentation now describes assignment-based
+  profile resolution.
+
+### Fixed
+
+- Unassigned projects fall back to the `neutral` profile rather than the
+  AgentUndo default, so an unconfigured project no longer produces findings it
+  never opted into.
+- `duplicate_profile` honours an optional copy name, validating it before any
+  write and falling back to the source name when absent.
+- The desktop build and dev hooks no longer fail with a missing
+  `ui/ui/package.json`; the Tauri hooks run with the UI directory as their
+  working directory.
+
+### Notes
+
+- Windows support is **compile-verified, runtime-unverified**. See
+  [docs/technical-debt.md](docs/technical-debt.md) (`WIN-2`) before relying on
+  a Windows build.
+- AI provider usage is optional; the recovery and standards features work
+  without any AI model or provider configured.
 
 ## [0.1.0-alpha] - Unreleased
 
