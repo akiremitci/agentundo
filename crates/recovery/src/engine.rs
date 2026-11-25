@@ -487,8 +487,10 @@ impl RecoveryEngine {
             .collect();
 
         if is_redo && change_sets.is_empty() {
-            plan.summary =
-                "redo plan: no change sets match a previously applied undo operation".to_string();
+            plan.summary = format!(
+                "{} redo plan: no change sets match a previously applied undo operation",
+                plan.selection.kind()
+            );
             plan.fingerprint =
                 PlanFingerprint::compute(&plan.selection, &plan.file_actions, plan.is_redo);
             return Ok(plan);
@@ -611,6 +613,24 @@ impl RecoveryEngine {
                     .change_set(change_set_id)?
                     .into_iter()
                     .collect()
+            }
+            Selection::SessionTree { root_session_id } => {
+                // The storage query walks `sessions.parent_session_id` inside
+                // `project_id` only, so a session that points at a parent in
+                // another project can never leak that project's history here.
+                let root = SessionId::new(to_sql_id(*root_session_id, "root session")?)?;
+                self.changes.change_sets_for_session_tree(
+                    project_id,
+                    root,
+                    MAX_SCOPE_CHANGE_SETS,
+                )?
+            }
+            Selection::Task { task_ref } => {
+                // Both the session and the change set must belong to the
+                // project, so two projects that use the same task reference
+                // never mix their histories.
+                self.changes
+                    .change_sets_for_task(project_id, task_ref, MAX_SCOPE_CHANGE_SETS)?
             }
         };
 
@@ -1620,7 +1640,8 @@ fn summarize(plan: &UndoPlan) -> String {
     }
 
     format!(
-        "{} plan: {} change set(s), {restore} restore, {delete} delete, {skipped} already at target, {} conflict(s), {keep} blocked",
+        "{} {} plan: {} change set(s), {restore} restore, {delete} delete, {skipped} already at target, {} conflict(s), {keep} blocked",
+        plan.selection.kind(),
         if plan.is_redo { "redo" } else { "undo" },
         plan.change_set_ids.len(),
         plan.conflicts.len()
@@ -1704,19 +1725,23 @@ fn display_line(line: &[u8]) -> String {
         .to_string()
 }
 
-/// Returns the selection with a file scope in normalized portable form.
+/// Returns the selection with a file scope in normalized portable form and a
+/// task scope trimmed.
 fn canonical_selection(selection: &Selection) -> RecoveryResult<Selection> {
-    match selection.file_path() {
-        Some(path) => {
-            let normalized =
-                selection
-                    .normalized_file_path()
-                    .ok_or_else(|| RecoveryError::PathEscape {
-                        path: path.to_string(),
-                    })?;
+    match selection {
+        Selection::File { path } => {
+            let normalized = selection
+                .normalized_file_path()
+                .ok_or_else(|| RecoveryError::PathEscape { path: path.clone() })?;
             Ok(Selection::File { path: normalized })
         }
-        None => Ok(selection.clone()),
+        // Storage compares task references after trimming, so the plan carries
+        // the same canonical form; the preview and fingerprint then agree with
+        // the change sets that were actually resolved.
+        Selection::Task { task_ref } => Ok(Selection::Task {
+            task_ref: task_ref.trim().to_string(),
+        }),
+        _ => Ok(selection.clone()),
     }
 }
 
