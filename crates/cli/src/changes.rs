@@ -112,30 +112,67 @@ pub(crate) fn record(storage: &Storage, start_dir: &Path, args: &RecordArgs) -> 
 
     let now = Timestamp::now();
     let changes_repository = storage.changes();
+
+    // A parent link and a task reference describe the session being created.
+    // Reusing an existing session cannot rewrite them, so passing either with
+    // `--session` is an error instead of being silently ignored.
+    if args.session.is_some() && (args.parent_session.is_some() || args.task.is_some()) {
+        return Err(CliError::command_failed(
+            "--parent-session and --task describe a new session and cannot be combined with --session",
+        ));
+    }
+    let parent_session = match args.parent_session {
+        Some(id) => Some(SessionId::new(sql_id(id, "parent session")?)?),
+        None => None,
+    };
+
     let session = match args.session {
         Some(id) => SessionId::new(sql_id(id, "session")?)?,
-        None => changes_repository.record_session(project.id, Some(&args.agent), None, now)?,
+        None => changes_repository.record_session_with_tracking(
+            project.id,
+            Some(&args.agent),
+            None,
+            parent_session,
+            args.task.as_deref(),
+            now,
+        )?,
     };
     let source = args.source.as_str();
-    let operation = changes_repository.record_operation(
+    let operation = changes_repository.record_operation_with_model(
         session,
         source,
         source,
         args.instruction.as_deref(),
+        args.provider.as_deref(),
+        args.model.as_deref(),
         now,
     )?;
 
     let change_set = ChangeSet::new(project.id, session, operation, now, changes.clone())?;
     let id = changes_repository.record_change_set(&change_set)?;
 
-    Ok(render_record(
-        &project,
-        id.get(),
-        session,
-        operation,
-        &changes,
-        &unchanged,
-    ))
+    let mut output = render_record(&project, id.get(), session, operation, &changes, &unchanged);
+
+    // Report what was actually stored, not what the flags said: a reused
+    // session may already carry a task or parent the caller did not pass.
+    if let Some(tracking) = changes_repository.session_tracking(session)? {
+        if let Some(task) = tracking.task_ref {
+            let _ = writeln!(output, "  task: {task}");
+        }
+        if let Some(parent) = tracking.parent_session_id {
+            let _ = writeln!(output, "  parent session: {}", parent.get());
+        }
+    }
+    if let Some(model) = changes_repository.operation_model(operation)? {
+        if let Some(provider) = model.provider {
+            let _ = writeln!(output, "  provider: {provider}");
+        }
+        if let Some(model) = model.model {
+            let _ = writeln!(output, "  model: {model}");
+        }
+    }
+
+    Ok(output)
 }
 
 /// Plans and optionally applies an undo operation.
@@ -1111,6 +1148,10 @@ mod tests {
             all_changed: false,
             source: OperationSource::Agent,
             instruction: None,
+            provider: None,
+            model: None,
+            task: None,
+            parent_session: None,
         }
     }
 
@@ -1734,6 +1775,117 @@ mod tests {
             output.contains(&format!("session: {}", session.get())),
             "{output}"
         );
+    }
+
+    #[test]
+    fn record_stores_tracking_and_model_flags() {
+        let fixture = Fixture::new();
+        let project = fixture.project();
+        fixture.write("src/a.rs", "alpha\n");
+
+        let mut root_args = record_args("codex", &["src/a.rs"]);
+        root_args.provider = Some("openai".to_string());
+        root_args.model = Some("gpt-5".to_string());
+        root_args.task = Some("AG-1".to_string());
+        let output = record(&fixture.storage, &fixture.root, &root_args).expect("records root");
+        assert!(output.contains("task: AG-1"), "{output}");
+        assert!(output.contains("provider: openai"), "{output}");
+        assert!(output.contains("model: gpt-5"), "{output}");
+
+        let root = fixture
+            .storage
+            .changes()
+            .change_sets_for_project(project.id, 1)
+            .expect("lists")
+            .into_iter()
+            .next()
+            .expect("recorded change set");
+        assert_eq!(
+            fixture
+                .storage
+                .changes()
+                .session_tracking(root.session())
+                .expect("reads tracking"),
+            Some(agentundo_storage::SessionTrackingRecord {
+                parent_session_id: None,
+                task_ref: Some("AG-1".to_string()),
+            })
+        );
+        assert_eq!(
+            fixture
+                .storage
+                .changes()
+                .operation_model(root.operation())
+                .expect("reads model"),
+            Some(agentundo_storage::OperationModelRecord {
+                provider: Some("openai".to_string()),
+                model: Some("gpt-5".to_string()),
+            })
+        );
+
+        // A sub-agent session links to the orchestrator session, which must
+        // exist and belong to the same project.
+        fixture.write("src/b.rs", "beta\n");
+        let mut child_args = record_args("codex", &["src/b.rs"]);
+        child_args.task = Some("AG-1".to_string());
+        child_args.parent_session = Some(u64::try_from(root.session().get()).expect("positive"));
+        let output = record(&fixture.storage, &fixture.root, &child_args).expect("records child");
+        assert!(
+            output.contains(&format!("parent session: {}", root.session().get())),
+            "{output}"
+        );
+        assert!(
+            !output.contains("provider:"),
+            "an omitted model is not printed: {output}"
+        );
+
+        let child = fixture
+            .storage
+            .changes()
+            .change_sets_for_project(project.id, 1)
+            .expect("lists")
+            .into_iter()
+            .next()
+            .expect("recorded change set");
+        assert_ne!(child.session(), root.session());
+        assert_eq!(
+            fixture
+                .storage
+                .changes()
+                .session_tracking(child.session())
+                .expect("reads tracking"),
+            Some(agentundo_storage::SessionTrackingRecord {
+                parent_session_id: Some(root.session()),
+                task_ref: Some("AG-1".to_string()),
+            })
+        );
+
+        // An unknown parent is reported instead of being stored.
+        fixture.write("src/c.rs", "gamma\n");
+        let mut unknown_parent = record_args("codex", &["src/c.rs"]);
+        unknown_parent.parent_session = Some(9_999);
+        let error = record(&fixture.storage, &fixture.root, &unknown_parent)
+            .expect_err("unknown parent must fail");
+        assert!(
+            error.to_string().contains("parent session not found"),
+            "{error}"
+        );
+
+        // The tracking flags describe a new session; they cannot silently do
+        // nothing when an existing session is reused.
+        let mut reused = record_args("codex", &["src/c.rs"]);
+        reused.session = Some(u64::try_from(root.session().get()).expect("positive"));
+        reused.task = Some("AG-2".to_string());
+        let error = record(&fixture.storage, &fixture.root, &reused)
+            .expect_err("task with --session must fail");
+        assert!(error.to_string().contains("cannot be combined"), "{error}");
+
+        let mut reused_parent = record_args("codex", &["src/c.rs"]);
+        reused_parent.session = Some(u64::try_from(root.session().get()).expect("positive"));
+        reused_parent.parent_session = Some(u64::try_from(root.session().get()).expect("positive"));
+        let error = record(&fixture.storage, &fixture.root, &reused_parent)
+            .expect_err("parent with --session must fail");
+        assert!(error.to_string().contains("cannot be combined"), "{error}");
     }
 
     #[test]

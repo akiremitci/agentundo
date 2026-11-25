@@ -47,6 +47,28 @@ pub struct ActivityQuery {
     /// the operations of every agent, including sessions recorded without an
     /// agent name.
     pub agent: Option<String>,
+    /// Restricts the history to one provider.
+    ///
+    /// Matching is an exact, case-sensitive comparison with the provider
+    /// recorded on the operation, after trimming surrounding whitespace. The
+    /// provider is stored per operation, so a session that switched providers
+    /// keeps both values. `None` keeps every provider, including operations
+    /// recorded without one.
+    pub provider: Option<String>,
+    /// Restricts the history to one model.
+    ///
+    /// Matching is an exact, case-sensitive comparison with the model recorded
+    /// on the operation, after trimming surrounding whitespace. `None` keeps
+    /// every model, including operations recorded without one.
+    pub model: Option<String>,
+    /// Restricts the history to one task reference.
+    ///
+    /// Matching is an exact, case-sensitive comparison with the task reference
+    /// recorded on the session, after trimming surrounding whitespace. `None`
+    /// keeps every session, including those recorded without a task. The
+    /// comparison is always scoped, so a filter alone spans each project's own
+    /// task references and never merges two projects that reuse one reference.
+    pub task_ref: Option<String>,
     /// Restricts the history to change sets that touched a matching file.
     ///
     /// The value is treated as a case-sensitive substring of a project-relative
@@ -246,6 +268,180 @@ impl ActivityPage {
     }
 }
 
+/// Dimension an activity statistic is grouped by.
+///
+/// The dimensions are independent: one operation contributes to exactly one
+/// bucket of each dimension, so the buckets of one dimension partition the
+/// operations of the queried scope.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ActivityDimension {
+    /// The agent name recorded on the session.
+    Agent,
+    /// The provider recorded on the operation.
+    Provider,
+    /// The model recorded on the operation.
+    Model,
+    /// The task reference recorded on the session.
+    Task,
+}
+
+impl ActivityDimension {
+    /// Every dimension, in report order.
+    pub const ALL: [Self; 4] = [Self::Agent, Self::Provider, Self::Model, Self::Task];
+
+    /// Stable index of the dimension inside [`ActivityStats`].
+    fn index(self) -> usize {
+        match self {
+            Self::Agent => 0,
+            Self::Provider => 1,
+            Self::Model => 2,
+            Self::Task => 3,
+        }
+    }
+}
+
+/// One labelled bucket of the activity statistics.
+///
+/// The label is the exact recorded value. A record without a value is reported
+/// as an unknown bucket ([`Self::label`] returns `None`) instead of being folded
+/// into a made-up label such as "unknown" or "default": the screen can render
+/// those differently and a future label of the same text must not be confused
+/// with them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActivityStatBucket {
+    label: Option<String>,
+    operation_count: usize,
+    change_set_count: usize,
+    file_count: usize,
+}
+
+impl ActivityStatBucket {
+    /// Builds one bucket.
+    ///
+    /// A blank label is rejected: it would render as an empty option, and a
+    /// record without a meaningful value belongs in the unknown bucket instead.
+    pub fn new(
+        label: Option<String>,
+        operation_count: usize,
+        change_set_count: usize,
+        file_count: usize,
+    ) -> CoreResult<Self> {
+        if let Some(label) = &label {
+            if label.trim().is_empty() {
+                return Err(CoreError::invalid_input(
+                    "activity statistic label must not be empty",
+                ));
+            }
+        }
+
+        Ok(Self {
+            label,
+            operation_count,
+            change_set_count,
+            file_count,
+        })
+    }
+
+    /// Recorded label, or `None` when the records of this bucket carry no value.
+    pub fn label(&self) -> Option<&str> {
+        self.label.as_deref()
+    }
+
+    /// `true` when this bucket collects records without a recorded value.
+    pub fn is_unknown(&self) -> bool {
+        self.label.is_none()
+    }
+
+    /// Number of operations in this bucket.
+    pub fn operation_count(&self) -> usize {
+        self.operation_count
+    }
+
+    /// Number of change sets recorded by those operations.
+    pub fn change_set_count(&self) -> usize {
+        self.change_set_count
+    }
+
+    /// Number of file changes recorded by those change sets.
+    pub fn file_count(&self) -> usize {
+        self.file_count
+    }
+}
+
+/// Aggregate activity counters for one scope.
+///
+/// The totals describe every operation matching the query; each dimension
+/// reports its own buckets, ordered largest first with the unknown bucket last.
+/// A bucket list may be shorter than the number of distinct labels when the
+/// caller bounded it, so the totals are not the sum of the buckets.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActivityStats {
+    operation_count: usize,
+    change_set_count: usize,
+    file_count: usize,
+    buckets: [Vec<ActivityStatBucket>; 4],
+}
+
+impl ActivityStats {
+    /// Builds the statistics from the totals and one bucket list per dimension.
+    ///
+    /// The lists are indexed by [`ActivityDimension::ALL`] order: agents,
+    /// providers, models and tasks.
+    pub fn new(
+        operation_count: usize,
+        change_set_count: usize,
+        file_count: usize,
+        buckets: [Vec<ActivityStatBucket>; 4],
+    ) -> Self {
+        Self {
+            operation_count,
+            change_set_count,
+            file_count,
+            buckets,
+        }
+    }
+
+    /// Number of operations in the scope.
+    pub fn operation_count(&self) -> usize {
+        self.operation_count
+    }
+
+    /// Number of change sets recorded by those operations.
+    pub fn change_set_count(&self) -> usize {
+        self.change_set_count
+    }
+
+    /// Number of file changes recorded by those change sets.
+    pub fn file_count(&self) -> usize {
+        self.file_count
+    }
+
+    /// Buckets of one dimension, largest first with the unknown bucket last.
+    pub fn buckets(&self, dimension: ActivityDimension) -> &[ActivityStatBucket] {
+        &self.buckets[dimension.index()]
+    }
+
+    /// Buckets grouped by agent name.
+    pub fn agents(&self) -> &[ActivityStatBucket] {
+        self.buckets(ActivityDimension::Agent)
+    }
+
+    /// Buckets grouped by provider.
+    pub fn providers(&self) -> &[ActivityStatBucket] {
+        self.buckets(ActivityDimension::Provider)
+    }
+
+    /// Buckets grouped by model.
+    pub fn models(&self) -> &[ActivityStatBucket] {
+        self.buckets(ActivityDimension::Model)
+    }
+
+    /// Buckets grouped by task reference.
+    pub fn tasks(&self) -> &[ActivityStatBucket] {
+        self.buckets(ActivityDimension::Task)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -333,5 +529,65 @@ mod tests {
         assert_eq!(empty.total(), 0);
 
         assert!(ActivityPage::new(vec![entry(1, 1, 0, 0).expect("entry")], 0).is_err());
+    }
+
+    #[test]
+    fn tracking_filters_default_to_unfiltered() {
+        let query = ActivityQuery::default();
+        assert_eq!(query.provider, None);
+        assert_eq!(query.model, None);
+        assert_eq!(query.task_ref, None);
+    }
+
+    #[test]
+    fn stat_buckets_report_unknown_instead_of_a_guessed_label() {
+        let known = ActivityStatBucket::new(Some("codex".to_string()), 3, 2, 5).expect("bucket");
+        assert_eq!(known.label(), Some("codex"));
+        assert!(!known.is_unknown());
+        assert_eq!(known.operation_count(), 3);
+        assert_eq!(known.change_set_count(), 2);
+        assert_eq!(known.file_count(), 5);
+
+        let unknown = ActivityStatBucket::new(None, 1, 1, 1).expect("unknown bucket");
+        assert_eq!(unknown.label(), None);
+        assert!(unknown.is_unknown());
+
+        // A blank label would render as an empty option; it belongs in the
+        // unknown bucket, so it is rejected instead of being stored.
+        assert!(ActivityStatBucket::new(Some("  ".to_string()), 0, 0, 0).is_err());
+        assert!(ActivityStatBucket::new(Some(String::new()), 0, 0, 0).is_err());
+    }
+
+    #[test]
+    fn stats_expose_every_dimension_and_the_totals() {
+        let agent =
+            vec![ActivityStatBucket::new(Some("codex".to_string()), 2, 2, 3).expect("bucket")];
+        let provider = vec![
+            ActivityStatBucket::new(Some("openai".to_string()), 1, 1, 2).expect("bucket"),
+            ActivityStatBucket::new(None, 1, 1, 1).expect("bucket"),
+        ];
+        let model = Vec::new();
+        let task =
+            vec![ActivityStatBucket::new(Some("AG-1".to_string()), 2, 2, 3).expect("bucket")];
+
+        let stats = ActivityStats::new(2, 2, 3, [agent, provider, model, task]);
+        assert_eq!(stats.operation_count(), 2);
+        assert_eq!(stats.change_set_count(), 2);
+        assert_eq!(stats.file_count(), 3);
+        assert_eq!(stats.agents().len(), 1);
+        assert_eq!(stats.providers().len(), 2);
+        assert!(stats.models().is_empty());
+        assert_eq!(stats.tasks()[0].label(), Some("AG-1"));
+
+        // `buckets` selects the same list as the named accessor.
+        for dimension in ActivityDimension::ALL {
+            let expected = match dimension {
+                ActivityDimension::Agent => stats.agents().len(),
+                ActivityDimension::Provider => stats.providers().len(),
+                ActivityDimension::Model => stats.models().len(),
+                ActivityDimension::Task => stats.tasks().len(),
+            };
+            assert_eq!(stats.buckets(dimension).len(), expected);
+        }
     }
 }

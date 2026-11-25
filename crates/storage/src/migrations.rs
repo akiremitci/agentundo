@@ -55,7 +55,28 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "fix_rules_primary_key",
         sql: include_str!("migrations/006_fix_rules_primary_key.sql"),
     },
+    Migration {
+        version: 7,
+        name: "agent_model_tracking",
+        sql: include_str!("migrations/007_agent_model_tracking.sql"),
+    },
 ];
+
+/// Version of the migration that declares "at most one change set per operation".
+const CHANGE_SET_UNIQUENESS_VERSION: u32 = 7;
+
+/// Index statement used when no operation has more than one change set.
+const CHANGE_SET_OPERATION_UNIQUE_INDEX_SQL: &str =
+    "CREATE UNIQUE INDEX change_sets_operation_unique ON change_sets (operation_id);";
+
+/// Fallback statement used when duplicate change sets already exist.
+///
+/// The rule cannot be enforced on such a database without deleting rows, and a
+/// migration must never destroy recorded history. The plain index under a
+/// separate name still accelerates the per-operation lookup and makes the
+/// skipped enforcement visible to anyone inspecting the schema.
+const CHANGE_SET_OPERATION_PLAIN_INDEX_SQL: &str =
+    "CREATE INDEX change_sets_operation_plain ON change_sets (operation_id);";
 
 const CREATE_SCHEMA_MIGRATIONS: &str = "
     CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -105,6 +126,7 @@ pub fn apply(connection: &mut Connection) -> StorageResult<u32> {
                 version: migration.version,
                 message: format!("{}: {source}", migration.name),
             })?;
+        apply_index_guards(&transaction, migration.version)?;
         transaction.execute(
             "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
             params![
@@ -148,6 +170,54 @@ fn validate_sequence() -> StorageResult<()> {
         }
     }
     Ok(())
+}
+
+/// Runs the extra, data-dependent statements of a migration.
+///
+/// Some schema rules can only be added when the existing rows already satisfy
+/// them. Such a rule is decided here, inside the migration's own transaction, so
+/// that a failed check rolls the migration back together with its bookkeeping
+/// row instead of leaving a half-applied schema.
+fn apply_index_guards(transaction: &rusqlite::Transaction<'_>, version: u32) -> StorageResult<()> {
+    if version != CHANGE_SET_UNIQUENESS_VERSION {
+        return Ok(());
+    }
+
+    let has_duplicates = has_duplicate_change_set_operations(transaction)?;
+    transaction.execute_batch(change_set_operation_index_sql(has_duplicates))?;
+    Ok(())
+}
+
+/// Chooses the index statement that records the "one change set per operation"
+/// rule.
+///
+/// A unique index is only created when every operation has at most one change
+/// set today. When duplicates already exist, the migration must not delete or
+/// rewrite them, so it creates the plain index instead and leaves the rule
+/// unenforced at the schema level. The caller decides `has_duplicates` from the
+/// stored rows, which keeps this decision testable without having to produce an
+/// already-broken database.
+fn change_set_operation_index_sql(has_duplicates: bool) -> &'static str {
+    if has_duplicates {
+        CHANGE_SET_OPERATION_PLAIN_INDEX_SQL
+    } else {
+        CHANGE_SET_OPERATION_UNIQUE_INDEX_SQL
+    }
+}
+
+/// Reports whether any operation is referenced by more than one change set.
+///
+/// The query only reads: it never repairs, merges or deletes anything, because a
+/// duplicate change set is still recorded history that the user may need.
+fn has_duplicate_change_set_operations(connection: &Connection) -> StorageResult<bool> {
+    let duplicates: bool = connection.query_row(
+        "SELECT EXISTS (
+             SELECT 1 FROM change_sets GROUP BY operation_id HAVING COUNT(*) > 1
+         )",
+        [],
+        |row| row.get(0),
+    )?;
+    Ok(duplicates)
 }
 
 #[cfg(test)]
@@ -208,9 +278,10 @@ mod tests {
     fn migrations_are_contiguous_starting_at_one() {
         validate_sequence().expect("valid sequence");
         // Migration 002 registers the Phase 2 recovery journal, 003 adds
-        // recorded file permission bits and 004 adds the soft project removal
-        // marker.
-        assert_eq!(latest_version(), 6);
+        // recorded file permission bits, 004 adds the soft project removal
+        // marker, 005 the standards profiles, 006 fixes their rules primary key
+        // and 007 adds agent, model and task tracking.
+        assert_eq!(latest_version(), 7);
     }
 
     #[test]
@@ -450,6 +521,7 @@ mod tests {
                 (4, "project_removal".to_string()),
                 (5, "standards_profiles".to_string()),
                 (6, "fix_rules_primary_key".to_string()),
+                (7, "agent_model_tracking".to_string()),
             ]
         );
     }
@@ -458,11 +530,11 @@ mod tests {
     fn file_permissions_migration_is_additive_and_adds_nullable_modes() {
         let connection = migrated_connection();
 
-        assert_eq!(latest_version(), 6);
+        assert_eq!(latest_version(), 7);
         assert_eq!(
             current_version(&connection).expect("version"),
-            6,
-            "every migration up to 006 must be applied"
+            7,
+            "every migration up to 007 must be applied"
         );
 
         // Both mode columns exist, are nullable and carry no default: NULL means
@@ -528,6 +600,7 @@ mod tests {
                 (4, "project_removal".to_string()),
                 (5, "standards_profiles".to_string()),
                 (6, "fix_rules_primary_key".to_string()),
+                (7, "agent_model_tracking".to_string()),
             ]
         );
     }
@@ -569,8 +642,8 @@ mod tests {
             .expect("legacy rows");
 
         assert_eq!(
-            apply(&mut connection).expect("applies 003, 004, 005 and 006"),
-            6
+            apply(&mut connection).expect("applies 003, 004, 005, 006 and 007"),
+            7
         );
 
         // The legacy row survived and its modes stayed NULL.
@@ -673,7 +746,10 @@ mod tests {
             )
             .expect("legacy rows");
 
-        assert_eq!(apply(&mut connection).expect("applies 004, 005 and 006"), 6);
+        assert_eq!(
+            apply(&mut connection).expect("applies 004, 005, 006 and 007"),
+            7
+        );
 
         // The existing project row is untouched and starts active: removal is a
         // marker, not a rewrite of the registry.
@@ -718,14 +794,14 @@ mod tests {
         assert_eq!(*default, None, "removed_at must have no default");
 
         // Reapplying is idempotent: no migration row is repeated and the
-        // version stays at 6.
-        assert_eq!(apply(&mut connection).expect("second apply"), 6);
+        // version stays at 7.
+        assert_eq!(apply(&mut connection).expect("second apply"), 7);
         let recorded: i64 = connection
             .query_row("SELECT COUNT(*) FROM schema_migrations", [], |row| {
                 row.get(0)
             })
             .expect("count");
-        assert_eq!(recorded, 6);
+        assert_eq!(recorded, 7);
     }
 
     #[test]
@@ -741,5 +817,300 @@ mod tests {
             )
             .expect_err("orphan session must be rejected");
         assert!(error.to_string().to_lowercase().contains("foreign key"));
+    }
+
+    /// Reads `(name, is_unique)` of every index on `table`.
+    fn table_indexes(connection: &Connection, table: &str) -> Vec<(String, i64)> {
+        let mut statement = connection
+            .prepare(&format!("PRAGMA index_list({table})"))
+            .expect("prepare index_list");
+        statement
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(1)?, row.get::<_, i64>(2)?))
+            })
+            .expect("query index_list")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("read index_list")
+    }
+
+    /// Builds a database exactly as an older build left it: every migration
+    /// below `stop` is applied and recorded, the rest are still pending.
+    fn connection_at_version(stop: u32) -> Connection {
+        let connection = Connection::open_in_memory().expect("in-memory database");
+        connection
+            .execute_batch(CREATE_SCHEMA_MIGRATIONS)
+            .expect("schema_migrations");
+        for migration in MIGRATIONS
+            .iter()
+            .filter(|migration| migration.version < stop)
+        {
+            connection
+                .execute_batch(migration.sql)
+                .expect("earlier migration");
+            connection
+                .execute(
+                    "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, 0)",
+                    params![i64::from(migration.version), migration.name],
+                )
+                .expect("record earlier migration");
+        }
+        assert_eq!(
+            current_version(&connection).expect("version"),
+            stop - 1,
+            "the fixture must stop before migration {stop}"
+        );
+        connection
+    }
+
+    /// Seeds one project, one session and one operation, then the requested
+    /// number of change sets that all reference that single operation.
+    fn seed_change_sets(connection: &Connection, same_operation: usize) {
+        connection
+            .execute_batch(
+                "PRAGMA foreign_keys = ON;
+                 INSERT INTO projects (id, name, root_path, created_at, updated_at)
+                     VALUES (1, 'demo', '/work/demo', 1, 1);
+                 INSERT INTO sessions (id, project_id, started_at) VALUES (1, 1, 1);
+                 INSERT INTO operations (id, session_id, kind, created_at)
+                     VALUES (1, 1, 'agent', 1);",
+            )
+            .expect("legacy owners");
+        for index in 0..same_operation {
+            connection
+                .execute(
+                    "INSERT INTO change_sets (project_id, session_id, operation_id, created_at)
+                     VALUES (1, 1, 1, ?1)",
+                    [i64::try_from(index).expect("fits")],
+                )
+                .expect("legacy change set");
+        }
+    }
+
+    /// Asserts that `table` carries the named index with the expected uniqueness.
+    fn assert_index(connection: &Connection, table: &str, name: &str, unique: i64) {
+        let indexes = table_indexes(connection, table);
+        let (_, is_unique) = indexes
+            .iter()
+            .find(|(index, _)| index == name)
+            .unwrap_or_else(|| panic!("{table} is missing index {name}; found {indexes:?}"));
+        assert_eq!(*is_unique, unique, "index {name} has the wrong uniqueness");
+    }
+
+    #[test]
+    fn agent_model_tracking_migration_adds_nullable_columns_and_the_unique_index() {
+        let connection = migrated_connection();
+
+        // Every new column is nullable and carries no default: an absent value
+        // means "not recorded" and must never be filled in with a guess.
+        for (table, column) in [
+            ("sessions", "parent_session_id"),
+            ("sessions", "task_ref"),
+            ("operations", "provider"),
+            ("operations", "model"),
+        ] {
+            let specs = table_column_specs(&connection, table);
+            let (_, notnull, default) = specs
+                .iter()
+                .find(|(name, _, _)| name == column)
+                .unwrap_or_else(|| panic!("{table} is missing column {column}"));
+            assert_eq!(*notnull, 0, "{table}.{column} must be nullable");
+            assert_eq!(*default, None, "{table}.{column} must have no default");
+        }
+
+        // The parent link is indexed so a session tree can be walked cheaply.
+        assert_index(&connection, "sessions", "sessions_parent_session_id_idx", 0);
+
+        // A fresh database has no duplicates, so the rule is enforced.
+        assert!(
+            !has_duplicate_change_set_operations(&connection).expect("reads duplicates"),
+            "a migrated empty database cannot hold duplicates"
+        );
+        assert_index(
+            &connection,
+            "change_sets",
+            "change_sets_operation_unique",
+            1,
+        );
+
+        // The columns migration 001 and 002 created are untouched.
+        let session_columns = table_columns(&connection, "sessions");
+        for column in [
+            "id",
+            "project_id",
+            "started_at",
+            "ended_at",
+            "agent_name",
+            "external_ref",
+        ] {
+            assert!(
+                session_columns.iter().any(|existing| existing == column),
+                "migration 007 dropped or renamed sessions.{column}"
+            );
+        }
+        let operation_columns = table_columns(&connection, "operations");
+        for column in [
+            "id",
+            "session_id",
+            "kind",
+            "created_at",
+            "source",
+            "instruction",
+        ] {
+            assert!(
+                operation_columns.iter().any(|existing| existing == column),
+                "migration 007 dropped or renamed operations.{column}"
+            );
+        }
+
+        // One operation may carry one change set, and the database says so.
+        seed_change_sets(&connection, 1);
+        let error = connection
+            .execute(
+                "INSERT INTO change_sets (project_id, session_id, operation_id, created_at)
+                 VALUES (1, 1, 1, 2)",
+                [],
+            )
+            .expect_err("a second change set for one operation must be rejected");
+        assert!(error.to_string().to_lowercase().contains("unique"));
+
+        // The recorded migration rows stay append-only in version order.
+        let recorded: Vec<(i64, String)> = connection
+            .prepare("SELECT version, name FROM schema_migrations ORDER BY version")
+            .expect("prepare")
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .expect("query")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("rows");
+        assert_eq!(
+            recorded,
+            vec![
+                (1, "initial_schema".to_string()),
+                (2, "recovery_journal".to_string()),
+                (3, "file_permissions".to_string()),
+                (4, "project_removal".to_string()),
+                (5, "standards_profiles".to_string()),
+                (6, "fix_rules_primary_key".to_string()),
+                (7, "agent_model_tracking".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_duplicate_guard_selects_the_index_for_both_outcomes() {
+        // No duplicates: the rule is enforced with the unique index.
+        let unique = change_set_operation_index_sql(false);
+        assert!(unique.contains("CREATE UNIQUE INDEX change_sets_operation_unique"));
+        assert!(unique.contains("ON change_sets (operation_id)"));
+
+        // Duplicates: the unique index is skipped entirely and a plain index
+        // under a distinct name is created instead.
+        let plain = change_set_operation_index_sql(true);
+        assert!(plain.contains("CREATE INDEX change_sets_operation_plain"));
+        assert!(!plain.contains("UNIQUE"));
+    }
+
+    #[test]
+    fn agent_model_tracking_migration_keeps_rows_and_skips_the_unique_index_on_duplicates() {
+        // A database written by an older build that already holds two change sets
+        // for one operation: the rule cannot be added without deleting rows.
+        let mut connection = connection_at_version(7);
+        seed_change_sets(&connection, 2);
+        assert!(has_duplicate_change_set_operations(&connection).expect("reads duplicates"));
+
+        assert_eq!(apply(&mut connection).expect("applies 007"), 7);
+
+        // Both rows are still there: a migration never destroys history.
+        let stored: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM change_sets WHERE operation_id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .expect("count");
+        assert_eq!(stored, 2);
+        let owners: (i64, i64) = connection
+            .query_row(
+                "SELECT MIN(project_id), MAX(session_id) FROM change_sets",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("row owners");
+        assert_eq!(owners, (1, 1));
+
+        // Only the unique statement was skipped: the plain index is in place.
+        assert_index(&connection, "change_sets", "change_sets_operation_plain", 0);
+        let indexes = table_indexes(&connection, "change_sets");
+        assert!(
+            !indexes
+                .iter()
+                .any(|(name, _)| name == "change_sets_operation_unique"),
+            "the unique index must be skipped when duplicates exist: {indexes:?}"
+        );
+
+        // The new columns still arrive, and legacy rows read as not recorded.
+        let specs = table_column_specs(&connection, "operations");
+        assert!(specs.iter().any(|(name, _, _)| name == "provider"));
+        assert!(specs.iter().any(|(name, _, _)| name == "model"));
+        let tracking: (Option<i64>, Option<String>, Option<String>, Option<String>) = connection
+            .query_row(
+                "SELECT s.parent_session_id, s.task_ref, o.provider, o.model
+                 FROM sessions s JOIN operations o ON o.session_id = s.id WHERE s.id = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .expect("legacy row is readable");
+        assert_eq!(tracking, (None, None, None, None));
+
+        // The schema admits another duplicate, matching the non-unique index:
+        // existing data is preserved, not retroactively constrained.
+        connection
+            .execute(
+                "INSERT INTO change_sets (project_id, session_id, operation_id, created_at)
+                 VALUES (1, 1, 1, 3)",
+                [],
+            )
+            .expect("a plain index does not reject a duplicate");
+
+        // Reapplying is idempotent and does not try the unique index again.
+        assert_eq!(apply(&mut connection).expect("second apply"), 7);
+    }
+
+    #[test]
+    fn agent_model_tracking_migration_upgrades_a_v6_database_without_rewriting_rows() {
+        // The normal upgrade path: a v6 database with one change set per
+        // operation, exactly what this build writes today.
+        let mut connection = connection_at_version(7);
+        seed_change_sets(&connection, 1);
+
+        assert_eq!(apply(&mut connection).expect("applies 007"), 7);
+
+        // The legacy row survived byte for byte and its new columns stay NULL.
+        let row: (i64, i64, i64, i64, Option<i64>, Option<String>) = connection
+            .query_row(
+                "SELECT cs.id, cs.project_id, cs.session_id, cs.operation_id,
+                        s.parent_session_id, s.task_ref
+                 FROM change_sets cs JOIN sessions s ON s.id = cs.session_id",
+                [],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                },
+            )
+            .expect("legacy row is readable after the upgrade");
+        assert_eq!(row, (1, 1, 1, 1, None, None));
+
+        // No duplicates existed, so the rule is enforced at the schema level.
+        assert_index(
+            &connection,
+            "change_sets",
+            "change_sets_operation_unique",
+            1,
+        );
     }
 }

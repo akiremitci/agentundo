@@ -186,6 +186,10 @@ fn record_command(agent: &str, files: &[&str]) -> ChangesCommand {
         all_changed: false,
         source: OperationSource::Agent,
         instruction: None,
+        provider: None,
+        model: None,
+        task: None,
+        parent_session: None,
     })
 }
 
@@ -225,6 +229,14 @@ fn parses_the_changes_command_family() {
         "cli",
         "--instruction",
         "rename the module",
+        "--provider",
+        "openai",
+        "--model",
+        "gpt-5",
+        "--task",
+        "AG-1",
+        "--parent-session",
+        "7",
     ])
     .expect("parses record");
     assert_eq!(
@@ -236,6 +248,10 @@ fn parses_the_changes_command_family() {
             ChangesCommand::Record(record) => {
                 assert_eq!(record.source, OperationSource::Cli);
                 assert_eq!(record.instruction.as_deref(), Some("rename the module"));
+                assert_eq!(record.provider.as_deref(), Some("openai"));
+                assert_eq!(record.model.as_deref(), Some("gpt-5"));
+                assert_eq!(record.task.as_deref(), Some("AG-1"));
+                assert_eq!(record.parent_session, Some(7));
             }
             other => panic!("unexpected command: {other:?}"),
         },
