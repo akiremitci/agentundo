@@ -36,7 +36,8 @@ pub mod snapshot_store;
 pub mod standards_profiles;
 pub mod storage;
 
-pub use change_repository::SqliteChangeRepository;
+pub use change_repository::{OperationModelRecord, SessionTrackingRecord, SqliteChangeRepository};
+
 pub use data_dir::{DataPaths, Platform, BLOBS_DIR_NAME, DATABASE_FILE_NAME, DATA_DIR_ENV_VAR};
 pub use database::Database;
 pub use error::{StorageError, StorageResult};
