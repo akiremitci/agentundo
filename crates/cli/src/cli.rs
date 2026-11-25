@@ -134,6 +134,38 @@ pub struct RecordArgs {
     /// User instruction that triggered the change.
     #[arg(long, value_name = "TEXT")]
     pub instruction: Option<String>,
+
+    /// Provider in use when the change was produced, for example `openai`.
+    ///
+    /// Stored on the operation, so a session that switches provider mid-run
+    /// keeps one value per operation. Omitted means "not recorded" and is
+    /// stored as NULL, never inferred.
+    #[arg(long, value_name = "NAME")]
+    pub provider: Option<String>,
+
+    /// Model in use when the change was produced, for example `gpt-5`.
+    ///
+    /// Stored on the operation, so a session that switches model mid-run keeps
+    /// one value per operation. Omitted means "not recorded" and is stored as
+    /// NULL, never inferred.
+    #[arg(long, value_name = "NAME")]
+    pub model: Option<String>,
+
+    /// Task reference this work belongs to, for example `AG-123`.
+    ///
+    /// Stored on the session and only accepted while a session is created, so
+    /// it cannot be combined with --session. Omitted means "not recorded" and
+    /// is stored as NULL, never inferred.
+    #[arg(long = "task", value_name = "REF")]
+    pub task: Option<String>,
+
+    /// Parent session that spawned this one, for example an orchestrator run.
+    ///
+    /// The parent must exist and belong to the same project. Only accepted
+    /// while a session is created, so it cannot be combined with --session.
+    /// Omitted means "not recorded" and is stored as NULL, never inferred.
+    #[arg(long = "parent-session", value_name = "ID")]
+    pub parent_session: Option<u64>,
 }
 
 /// Scope flags shared by `undo` and `redo`.
