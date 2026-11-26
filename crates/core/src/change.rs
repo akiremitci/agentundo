@@ -10,6 +10,8 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
+use serde::{Deserialize, Serialize};
+
 use crate::clock::Timestamp;
 use crate::error::{CoreError, CoreResult};
 use crate::hash::ContentHash;
@@ -158,6 +160,30 @@ impl FromStr for ChangeKind {
     }
 }
 
+/// Line-level size of one recorded change.
+///
+/// The values are computed from the exact before/after bytes when the change is
+/// observed. They are absent for a record written without content analysis (an
+/// older row or an importer that only had metadata), and an absent value is
+/// reported as unknown instead of being estimated from file sizes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LineStats {
+    /// Lines present only in the after content.
+    pub insertions: u32,
+    /// Lines present only in the before content.
+    pub deletions: u32,
+}
+
+impl LineStats {
+    /// Creates line counts.
+    pub fn new(insertions: u32, deletions: u32) -> Self {
+        Self {
+            insertions,
+            deletions,
+        }
+    }
+}
+
 /// Before/after record for one file.
 ///
 /// The fields are private because the before/after combination encodes the
@@ -168,6 +194,7 @@ pub struct FileChange {
     path: PathBuf,
     before: Option<FileState>,
     after: Option<FileState>,
+    line_stats: Option<LineStats>,
 }
 
 impl FileChange {
@@ -192,6 +219,7 @@ impl FileChange {
                 path,
                 before,
                 after,
+                line_stats: None,
             })),
         }
     }
@@ -222,6 +250,20 @@ impl FileChange {
     pub fn deleted(path: impl AsRef<Path>, before: FileState) -> CoreResult<Self> {
         Self::from_states(path, Some(before), None)?
             .ok_or_else(|| CoreError::invalid_input("deleted file must have a before state"))
+    }
+
+    /// Attaches the computed line counts to this change.
+    ///
+    /// The counts are metadata about the recorded content, never a replacement
+    /// for it: a change with unknown counts keeps working everywhere.
+    pub fn with_line_stats(mut self, stats: LineStats) -> Self {
+        self.line_stats = Some(stats);
+        self
+    }
+
+    /// Line counts observed for this change, when they were computed.
+    pub fn line_stats(&self) -> Option<LineStats> {
+        self.line_stats
     }
 
     /// Project-relative, normalized path.
