@@ -8,18 +8,20 @@
  */
 
 import { useEffect } from 'react';
-import { useLocation } from 'react-router-dom';
+import { useLocation, useNavigate } from 'react-router-dom';
 
 import { useI18n } from '../i18n';
+import { ipc, isTauriRuntime } from '../ipc/client';
 import { AppRoutes } from '../routes';
-import { findActiveSection } from '../sections';
+import { findActiveSection, SECTIONS } from '../sections';
 import { AppHeader } from './AppHeader';
 import { SidebarNav } from './SidebarNav';
 
 /** Renders the persistent shell around the routed section pages. */
 export function AppLayout() {
-    const { t } = useI18n();
+    const { t, locale } = useI18n();
     const location = useLocation();
+    const navigate = useNavigate();
     const section = findActiveSection(location.pathname);
 
     useEffect(() => {
@@ -28,6 +30,50 @@ export function AppLayout() {
         // `src-tauri/tauri.conf.json`; syncing the two is out of scope here.
         document.title = `${t(section.titleKey)} · ${t('app.name')}`;
     }, [section, t]);
+
+    // The tray menu is native, so it cannot read the interface language. The
+    // locale is mirrored to the backend here, which keeps the menu in the same
+    // language as the window even before the user opens Settings.
+    useEffect(() => {
+        if (!isTauriRuntime()) {
+            return;
+        }
+        void ipc.desktopSetLocale(locale).catch(() => {
+            // A missing bridge must not break the shell; the UI locale stands.
+        });
+    }, [locale]);
+
+    // The native tray can ask the window to open a page. The page never sends
+    // this event itself, so an unknown payload is ignored rather than guessed.
+    useEffect(() => {
+        if (!isTauriRuntime()) {
+            return;
+        }
+        let stop: (() => void) | undefined;
+        let cancelled = false;
+        void import('@tauri-apps/api/event')
+            .then(({ listen }) =>
+                listen<string>('agentundo://navigate', (event) => {
+                    if (event.payload === 'settings') {
+                        navigate(SECTIONS.settings.path);
+                    }
+                }),
+            )
+            .then((unlisten) => {
+                if (cancelled) {
+                    unlisten();
+                } else {
+                    stop = unlisten;
+                }
+            })
+            .catch(() => {
+                // A missing event bridge must not break the application shell.
+            });
+        return () => {
+            cancelled = true;
+            stop?.();
+        };
+    }, [navigate]);
 
     return (
         <div className="app-shell">

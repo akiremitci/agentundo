@@ -35,6 +35,13 @@ export const IPC_COMMANDS = {
     deleteProfile: 'delete_profile',
     duplicateProfile: 'duplicate_profile',
     setProjectProfile: 'set_project_profile',
+    // Desktop lifecycle (P3-9)
+    monitorStatus: 'monitor_status',
+    monitorSetPaused: 'monitor_set_paused',
+    monitorSetWatcher: 'monitor_set_watcher',
+    startupStatus: 'startup_status',
+    startupSetAutostart: 'startup_set_autostart',
+    desktopSetLocale: 'desktop_set_locale',
 } as const;
 
 /** Union of every exposed IPC command name. */
@@ -686,4 +693,37 @@ export interface DeleteProfileResponseDto {
     id: string;
     /** Whether the deletion succeeded. */
     deleted: boolean;
+}
+
+/**
+ * Global monitoring state.
+ *
+ * `paused` means no new changes are recorded; recorded history is untouched.
+ */
+export type MonitorStateDto = 'active' | 'paused';
+
+/** Snapshot of the background monitor. */
+export interface MonitorStatusDto {
+    /** Current global monitoring state. */
+    state: MonitorStateDto;
+    /** Whether the user enabled the experimental file watcher. */
+    watcherEnabled: boolean;
+    /** Whether the watcher thread is actually running. */
+    watcherRunning: boolean;
+    /** Number of project roots currently watched. */
+    watchedProjects: number;
+    /** RFC 3339 time of the newest change set the watcher recorded. */
+    lastRecordedAt: string | null;
+    /** Last watcher error, shown instead of hiding a failure. */
+    lastError: string | null;
+}
+
+/** Auto-start state as reported by the operating system. */
+export interface StartupStatusDto {
+    /** Whether the OS currently starts AgentUndo at login. */
+    autostartEnabled: boolean;
+    /** Whether the current platform supports the auto-start API. */
+    autostartSupported: boolean;
+    /** Diagnostic message when the OS check itself failed. */
+    message: string | null;
 }

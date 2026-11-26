@@ -38,6 +38,12 @@ const { ipcMock } = vi.hoisted(() => ({
         recoveryPlan: vi.fn(),
         recoveryApply: vi.fn(),
         recoveryCrashRecover: vi.fn(),
+        monitorStatus: vi.fn(),
+        monitorSetPaused: vi.fn(),
+        monitorSetWatcher: vi.fn(),
+        startupStatus: vi.fn(),
+        startupSetAutostart: vi.fn(),
+        desktopSetLocale: vi.fn(),
     },
 }));
 
@@ -88,6 +94,20 @@ function renderPage() {
 beforeEach(() => {
     ipcMock.appVersion.mockResolvedValue(VERSION);
     ipcMock.storageInfo.mockResolvedValue(STORAGE);
+    ipcMock.monitorStatus.mockResolvedValue({
+        state: 'active',
+        watcherEnabled: false,
+        watcherRunning: false,
+        watchedProjects: 0,
+        lastRecordedAt: null,
+        lastError: null,
+    });
+    ipcMock.startupStatus.mockResolvedValue({
+        autostartEnabled: false,
+        autostartSupported: true,
+        message: null,
+    });
+    ipcMock.desktopSetLocale.mockResolvedValue(undefined);
 });
 
 describe('SettingsPage', () => {
@@ -244,5 +264,81 @@ describe('SettingsPage', () => {
         expect(ipcMock.recoveryCrashRecover).not.toHaveBeenCalled();
         expect(ipcMock.activityPage).not.toHaveBeenCalled();
         expect(ipcMock.recoveryStatus).not.toHaveBeenCalled();
+    });
+
+    it('pauses and resumes monitoring from the settings screen', async () => {
+        const user = userEvent.setup();
+        const monitor = {
+            state: 'active' as const,
+            watcherEnabled: false,
+            watcherRunning: false,
+            watchedProjects: 0,
+            lastRecordedAt: null,
+            lastError: null,
+        };
+        ipcMock.monitorStatus.mockResolvedValue(monitor);
+        ipcMock.monitorSetPaused.mockResolvedValue({ ...monitor, state: 'paused' });
+        renderPage();
+
+        const card = await screen.findByRole('region', { name: 'Background monitoring' });
+        await user.click(
+            await within(card).findByRole('button', { name: 'Pause monitoring' }),
+        );
+
+        expect(ipcMock.monitorSetPaused).toHaveBeenCalledWith(true);
+        expect(
+            await within(card).findByRole('button', { name: 'Resume monitoring' }),
+        ).toBeInTheDocument();
+        expect(within(card).getByRole('status')).toHaveTextContent('Paused');
+    });
+
+    it('enables the experimental watcher and reports the running state', async () => {
+        const user = userEvent.setup();
+        const monitor = {
+            state: 'active' as const,
+            watcherEnabled: false,
+            watcherRunning: false,
+            watchedProjects: 0,
+            lastRecordedAt: null,
+            lastError: null,
+        };
+        ipcMock.monitorStatus.mockResolvedValue(monitor);
+        ipcMock.monitorSetWatcher.mockResolvedValue({
+            ...monitor,
+            watcherEnabled: true,
+            watcherRunning: true,
+            watchedProjects: 2,
+        });
+        renderPage();
+
+        const card = await screen.findByRole('region', { name: 'Background monitoring' });
+        await user.click(
+            await within(card).findByRole('checkbox', {
+                name: 'Watch project files (experimental)',
+            }),
+        );
+
+        expect(ipcMock.monitorSetWatcher).toHaveBeenCalledWith(true);
+        expect(await within(card).findByText('Watched projects')).toBeInTheDocument();
+        expect(within(card).getByText('2')).toBeInTheDocument();
+    });
+
+    it('enables auto-start and reports what the operating system says', async () => {
+        const user = userEvent.setup();
+        ipcMock.startupSetAutostart.mockResolvedValue({
+            autostartEnabled: true,
+            autostartSupported: true,
+            message: null,
+        });
+        renderPage();
+
+        const card = await screen.findByRole('region', { name: 'Start at login' });
+        const toggle = await within(card).findByRole('checkbox', {
+            name: 'Start AgentUndo at login',
+        });
+        await user.click(toggle);
+
+        expect(ipcMock.startupSetAutostart).toHaveBeenCalledWith(true);
+        expect(toggle).toBeChecked();
     });
 });

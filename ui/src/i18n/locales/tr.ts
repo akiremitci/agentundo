@@ -144,6 +144,35 @@ export const tr = {
             'Dosya bazında çakışmalar: her çakışan dosya ayrı ayrı, mevcut içeriği koru, yine de geri yükle veya iptal et olarak çözülür.',
         policyFooter:
             'Bu korumaları bu ekran değil, arka uç uygular. Hiçbir ayar, anahtar veya tercih bunları zayıflatmaz.',
+        monitorTitle: 'Arka plan izleme',
+        monitorHint:
+            'AgentUndo pencere kapalıyken de izlemeye devam eder ve sistem tepsisinde kalır. Pencereyi kapatmak onu gizler; tepside çıkmak süreci durdurur.',
+        monitorLoading: 'İzleme durumu okunuyor…',
+        monitorErrorTitle: 'İzleme durumu okunamadı',
+        monitorState: 'Durum',
+        monitorActive: 'Etkin',
+        monitorPaused: 'Duraklatıldı',
+        monitorWatcher: 'Dosya izleyici',
+        monitorOn: 'Açık',
+        monitorOff: 'Kapalı',
+        monitorWatchedProjects: 'İzlenen projeler',
+        monitorLastRecorded: 'Son kayıt',
+        monitorWatcherErrorTitle: 'Dosya izleyici hatası',
+        monitorPause: 'İzlemeyi duraklat',
+        monitorResume: 'İzlemeye devam et',
+        watcherLabel: 'Proje dosyalarını izle (deneysel)',
+        watcherHint:
+            'Varsayılan olarak kapalıdır. Açıldığında, AgentUndo çalışırken yapılan değişiklikler ajanı bilinmeyen change set olarak kaydedilir; çünkü dosya olayı ajan kimliği taşımaz. Derleme çıktıları ve iç durum klasörleri yok sayılır.',
+        pauseHint:
+            'Duraklatıldığında yeni bir kayıt yapılmaz. Kaydedilmiş geçmiş asla değiştirilmez veya silinmez; başlamış bir kayıt işleminin tamamlanmasına izin verilir. Duraklama sırasında yapılan değişiklikler geriye dönük olarak yeniden oluşturulmaz: devam ettikten sonra bir dosyanın gözlenen ilk değişikliği, son kaydedilen revizyonuyla karşılaştırılır; böylece gerçek güncel fark o anda kaydedilir ve geçmiş hiç kimsenin yapmadığı bir değişikliği iddia etmez.',
+        startupTitle: 'Oturum açılışında başlat',
+        startupHint:
+            'Oturum açtığınızda AgentUndo otomatik başlar. Önce sistem tepsisi açılır; siz açmadıkça pencere gösterilmez.',
+        startupLoading: 'Otomatik başlatma durumu okunuyor…',
+        startupErrorTitle: 'Otomatik başlatma durumu okunamadı',
+        autostartLabel: 'AgentUndo oturum açılışında başlasın',
+        autostartUnsupported:
+            'Otomatik başlatma bu platformda desteklenmiyor. Ayar değiştirilmedi.',
     },
     standards: {
         eyebrow: 'Standartlar',

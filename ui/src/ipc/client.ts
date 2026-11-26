@@ -20,6 +20,7 @@ import {
     type DuplicateProfileRequestDto,
     type IpcCommand,
     type ListProfilesResponseDto,
+    type MonitorStatusDto,
     type ProjectRemovalSummary,
     type ProjectSummary,
     type RecoveryApplyOutcomeDto,
@@ -35,6 +36,7 @@ import {
     type SetProjectProfileResponseDto,
     type StandardsProfileDto,
     type StandardsScanReportDto,
+    type StartupStatusDto,
     type StorageInfoDto,
     type UpdateProfileRequestDto,
 } from './types';
@@ -173,6 +175,23 @@ export const BROWSER_PREVIEW_APPLY_OUTCOME: RecoveryApplyOutcomeDto = {
     safetySnapshotCount: 0,
 };
 
+/** Monitor status served outside the desktop shell: nothing is monitored. */
+export const BROWSER_PREVIEW_MONITOR: MonitorStatusDto = {
+    state: 'active',
+    watcherEnabled: false,
+    watcherRunning: false,
+    watchedProjects: 0,
+    lastRecordedAt: null,
+    lastError: null,
+};
+
+/** Auto-start status served outside the desktop shell: not supported. */
+export const BROWSER_PREVIEW_STARTUP: StartupStatusDto = {
+    autostartEnabled: false,
+    autostartSupported: false,
+    message: null,
+};
+
 type CommandArgs = Record<string, unknown> | undefined;
 
 /**
@@ -197,6 +216,20 @@ function refuseRegistryWrite(command: IpcCommand): never {
  */
 function refusePreviewRead(command: IpcCommand, message: string): never {
     throw new IpcError(command, message);
+}
+
+/**
+ * Refuses a desktop lifecycle write outside the desktop shell.
+ *
+ * Monitoring state, the watcher and the login item only exist in the real
+ * process, so the preview fails clearly instead of pretending to have changed
+ * something the user would then believe.
+ */
+function refuseDesktopWrite(command: IpcCommand): never {
+    throw new IpcError(
+        command,
+        'This action requires the desktop shell; no monitoring state was changed.',
+    );
 }
 
 async function invokeCommand<T>(
@@ -436,6 +469,58 @@ export const ipc = {
             IPC_COMMANDS.setProjectProfile,
             () => refuseRegistryWrite(IPC_COMMANDS.setProjectProfile),
             { request },
+        );
+    },
+
+    /** Reads the current monitoring status. */
+    monitorStatus(): Promise<MonitorStatusDto> {
+        return invokeCommand(
+            IPC_COMMANDS.monitorStatus,
+            () => BROWSER_PREVIEW_MONITOR,
+        );
+    },
+
+    /** Pauses or resumes monitoring and returns the new status. */
+    monitorSetPaused(paused: boolean): Promise<MonitorStatusDto> {
+        return invokeCommand(
+            IPC_COMMANDS.monitorSetPaused,
+            () => refuseDesktopWrite(IPC_COMMANDS.monitorSetPaused),
+            { paused },
+        );
+    },
+
+    /** Enables or disables the experimental watcher and returns the new status. */
+    monitorSetWatcher(enabled: boolean): Promise<MonitorStatusDto> {
+        return invokeCommand(
+            IPC_COMMANDS.monitorSetWatcher,
+            () => refuseDesktopWrite(IPC_COMMANDS.monitorSetWatcher),
+            { enabled },
+        );
+    },
+
+    /** Reads the auto-start state from the operating system. */
+    startupStatus(): Promise<StartupStatusDto> {
+        return invokeCommand(
+            IPC_COMMANDS.startupStatus,
+            () => BROWSER_PREVIEW_STARTUP,
+        );
+    },
+
+    /** Enables or disables auto-start and returns what the OS reports. */
+    startupSetAutostart(enabled: boolean): Promise<StartupStatusDto> {
+        return invokeCommand(
+            IPC_COMMANDS.startupSetAutostart,
+            () => refuseDesktopWrite(IPC_COMMANDS.startupSetAutostart),
+            { enabled },
+        );
+    },
+
+    /** Stores the locale used by the native tray menu. */
+    desktopSetLocale(locale: string): Promise<void> {
+        return invokeCommand<void>(
+            IPC_COMMANDS.desktopSetLocale,
+            () => undefined,
+            { locale },
         );
     },
 };

@@ -1589,6 +1589,35 @@ select {
     font-size: var(--au-text-sm);
 }
 
+.settings-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--au-space-2);
+    margin: var(--au-space-3) 0;
+}
+
+.settings-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--au-space-2);
+    margin-top: var(--au-space-2);
+    color: var(--au-text);
+    font-size: var(--au-text-sm);
+    cursor: pointer;
+}
+
+.settings-toggle input {
+    width: 1rem;
+    height: 1rem;
+    accent-color: var(--au-accent);
+}
+
+.settings-toggle:focus-within {
+    outline: 2px solid var(--au-focus-ring);
+    outline-offset: 2px;
+    border-radius: var(--au-radius-sm);
+}
+
 /* ---------- Standards ---------- */
 
 .standards {

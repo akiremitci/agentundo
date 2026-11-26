@@ -10,8 +10,14 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 
 import { LOCALE_LABELS, useI18n } from '../i18n';
+import type { Locale } from '../i18n/types';
 import { ipc, isTauriRuntime } from '../ipc/client';
-import type { AppVersionInfo, StorageInfoDto } from '../ipc/types';
+import type {
+    AppVersionInfo,
+    MonitorStatusDto,
+    StartupStatusDto,
+    StorageInfoDto,
+} from '../ipc/types';
 import { useTheme, type Theme } from '../theme/ThemeProvider';
 
 /** Themes offered by the segmented control, in display order. */
@@ -50,6 +56,14 @@ export function SettingsPage() {
 
     /** Set while a user-triggered refresh runs, so the button can report it. */
     const [refreshing, setRefreshing] = useState(false);
+
+    const [monitor, setMonitor] = useState<MonitorStatusDto | null>(null);
+    const [monitorError, setMonitorError] = useState<string | null>(null);
+    const [monitorBusy, setMonitorBusy] = useState(false);
+
+    const [startup, setStartup] = useState<StartupStatusDto | null>(null);
+    const [startupError, setStartupError] = useState<string | null>(null);
+    const [startupBusy, setStartupBusy] = useState(false);
 
     /**
      * Monotonic token of the newest version read.
@@ -113,17 +127,110 @@ export function SettingsPage() {
         }
     }, []);
 
+    const loadMonitor = useCallback(async () => {
+        setMonitorError(null);
+        try {
+            setMonitor(await ipc.monitorStatus());
+        } catch (cause) {
+            setMonitor(null);
+            setMonitorError(messageOf(cause));
+        }
+    }, []);
+
+    const loadStartup = useCallback(async () => {
+        setStartupError(null);
+        try {
+            setStartup(await ipc.startupStatus());
+        } catch (cause) {
+            setStartup(null);
+            setStartupError(messageOf(cause));
+        }
+    }, []);
+
     useEffect(() => {
-        void Promise.all([loadVersion(), loadStorage()]);
-    }, [loadStorage, loadVersion]);
+        void Promise.all([loadVersion(), loadStorage(), loadMonitor(), loadStartup()]);
+    }, [loadStorage, loadMonitor, loadStartup, loadVersion]);
+
+    // A tray action can change the state while this screen is open, so the
+    // backend event is followed instead of leaving a stale badge on screen.
+    useEffect(() => {
+        if (!isTauriRuntime()) {
+            return;
+        }
+        let stop: (() => void) | undefined;
+        let cancelled = false;
+        void import('@tauri-apps/api/event')
+            .then(({ listen }) =>
+                listen<MonitorStatusDto>('agentundo://monitor', (event) => {
+                    setMonitor(event.payload);
+                    setMonitorError(null);
+                }),
+            )
+            .then((unlisten) => {
+                if (cancelled) {
+                    unlisten();
+                } else {
+                    stop = unlisten;
+                }
+            })
+            .catch(() => {
+                // A missing event bridge must not break the settings screen.
+            });
+        return () => {
+            cancelled = true;
+            stop?.();
+        };
+    }, []);
 
     const handleRefresh = async () => {
         setRefreshing(true);
         try {
-            await Promise.all([loadVersion(), loadStorage()]);
+            await Promise.all([loadVersion(), loadStorage(), loadMonitor(), loadStartup()]);
         } finally {
             setRefreshing(false);
         }
+    };
+
+    const handlePause = async (paused: boolean) => {
+        setMonitorBusy(true);
+        setMonitorError(null);
+        try {
+            setMonitor(await ipc.monitorSetPaused(paused));
+        } catch (cause) {
+            setMonitorError(messageOf(cause));
+        } finally {
+            setMonitorBusy(false);
+        }
+    };
+
+    const handleWatcher = async (enabled: boolean) => {
+        setMonitorBusy(true);
+        setMonitorError(null);
+        try {
+            setMonitor(await ipc.monitorSetWatcher(enabled));
+        } catch (cause) {
+            setMonitorError(messageOf(cause));
+        } finally {
+            setMonitorBusy(false);
+        }
+    };
+
+    const handleAutostart = async (enabled: boolean) => {
+        setStartupBusy(true);
+        setStartupError(null);
+        try {
+            setStartup(await ipc.startupSetAutostart(enabled));
+        } catch (cause) {
+            setStartupError(messageOf(cause));
+        } finally {
+            setStartupBusy(false);
+        }
+    };
+
+    const handleLocale = (next: Locale) => {
+        // The shell mirrors the locale to the native tray menu in one place
+        // (`AppLayout`), so this screen only switches the interface language.
+        setLocale(next);
     };
 
     const tauriVersion = reportedTauriVersion(versionInfo);
@@ -222,7 +329,7 @@ export function SettingsPage() {
                                         name="settings-language"
                                         value={option}
                                         checked={locale === option}
-                                        onChange={() => setLocale(option)}
+                                        onChange={() => handleLocale(option)}
                                     />
                                     <span>{LOCALE_LABELS[option]}</span>
                                 </label>
@@ -230,6 +337,168 @@ export function SettingsPage() {
                         </div>
                     </fieldset>
                     <p className="recovery-panel__hint">{t('settings.languageHint')}</p>
+                </section>
+
+                <section
+                    className="recovery-panel settings-card"
+                    aria-labelledby="settings-monitor-title"
+                >
+                    <h2 className="recovery-panel__title" id="settings-monitor-title">
+                        {t('settings.monitorTitle')}
+                    </h2>
+                    <p className="recovery-panel__hint">{t('settings.monitorHint')}</p>
+
+                    {monitorError !== null ? (
+                        <div className="recovery-alert" role="alert">
+                            <div>
+                                <strong>{t('settings.monitorErrorTitle')}</strong>
+                                <p>{monitorError}</p>
+                            </div>
+                            <button
+                                type="button"
+                                className="recovery-button recovery-button--ghost"
+                                onClick={() => void loadMonitor()}
+                            >
+                                {t('settings.retry')}
+                            </button>
+                        </div>
+                    ) : monitor === null ? (
+                        <p className="recovery-empty" role="status">
+                            {t('settings.monitorLoading')}
+                        </p>
+                    ) : (
+                        <>
+                            <dl className="recovery-meta">
+                                <div>
+                                    <dt>{t('settings.monitorState')}</dt>
+                                    <dd>
+                                        <span
+                                            className={`recovery-badge ${
+                                                monitor.state === 'active'
+                                                    ? 'recovery-badge--applied'
+                                                    : 'recovery-badge--keep-current'
+                                            }`}
+                                            role="status"
+                                        >
+                                            {monitor.state === 'active'
+                                                ? t('settings.monitorActive')
+                                                : t('settings.monitorPaused')}
+                                        </span>
+                                    </dd>
+                                </div>
+                                <div>
+                                    <dt>{t('settings.monitorWatcher')}</dt>
+                                    <dd>
+                                        {monitor.watcherEnabled
+                                            ? t('settings.monitorOn')
+                                            : t('settings.monitorOff')}
+                                    </dd>
+                                </div>
+                                {monitor.watcherRunning && (
+                                    <div>
+                                        <dt>{t('settings.monitorWatchedProjects')}</dt>
+                                        <dd>{monitor.watchedProjects}</dd>
+                                    </div>
+                                )}
+                                {monitor.lastRecordedAt !== null && (
+                                    <div>
+                                        <dt>{t('settings.monitorLastRecorded')}</dt>
+                                        <dd className="recovery-mono">
+                                            {monitor.lastRecordedAt}
+                                        </dd>
+                                    </div>
+                                )}
+                            </dl>
+
+                            {monitor.lastError !== null && (
+                                <div className="recovery-alert" role="alert">
+                                    <div>
+                                        <strong>{t('settings.monitorWatcherErrorTitle')}</strong>
+                                        <p>{monitor.lastError}</p>
+                                    </div>
+                                </div>
+                            )}
+
+                            <div className="settings-actions">
+                                <button
+                                    type="button"
+                                    className="recovery-button"
+                                    disabled={monitorBusy}
+                                    aria-busy={monitorBusy}
+                                    onClick={() => void handlePause(monitor.state === 'active')}
+                                >
+                                    {monitor.state === 'active'
+                                        ? t('settings.monitorPause')
+                                        : t('settings.monitorResume')}
+                                </button>
+                            </div>
+
+                            <label className="settings-toggle">
+                                <input
+                                    type="checkbox"
+                                    checked={monitor.watcherEnabled}
+                                    disabled={monitorBusy}
+                                    onChange={(event) =>
+                                        void handleWatcher(event.target.checked)
+                                    }
+                                />
+                                <span>{t('settings.watcherLabel')}</span>
+                            </label>
+                            <p className="recovery-panel__hint">{t('settings.watcherHint')}</p>
+                            <p className="recovery-panel__hint">{t('settings.pauseHint')}</p>
+                        </>
+                    )}
+                </section>
+
+                <section
+                    className="recovery-panel settings-card"
+                    aria-labelledby="settings-startup-title"
+                >
+                    <h2 className="recovery-panel__title" id="settings-startup-title">
+                        {t('settings.startupTitle')}
+                    </h2>
+                    <p className="recovery-panel__hint">{t('settings.startupHint')}</p>
+
+                    {startupError !== null ? (
+                        <div className="recovery-alert" role="alert">
+                            <div>
+                                <strong>{t('settings.startupErrorTitle')}</strong>
+                                <p>{startupError}</p>
+                            </div>
+                            <button
+                                type="button"
+                                className="recovery-button recovery-button--ghost"
+                                onClick={() => void loadStartup()}
+                            >
+                                {t('settings.retry')}
+                            </button>
+                        </div>
+                    ) : startup === null ? (
+                        <p className="recovery-empty" role="status">
+                            {t('settings.startupLoading')}
+                        </p>
+                    ) : startup.autostartSupported ? (
+                        <>
+                            <label className="settings-toggle">
+                                <input
+                                    type="checkbox"
+                                    checked={startup.autostartEnabled}
+                                    disabled={startupBusy}
+                                    onChange={(event) =>
+                                        void handleAutostart(event.target.checked)
+                                    }
+                                />
+                                <span>{t('settings.autostartLabel')}</span>
+                            </label>
+                            {startup.message !== null && (
+                                <p className="recovery-panel__hint">{startup.message}</p>
+                            )}
+                        </>
+                    ) : (
+                        <p className="recovery-panel__hint">
+                            {t('settings.autostartUnsupported')}
+                        </p>
+                    )}
                 </section>
 
                 <section
