@@ -23,6 +23,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod app_settings;
 pub mod change_repository;
 pub mod data_dir;
 pub mod database;
@@ -36,6 +37,7 @@ pub mod snapshot_store;
 pub mod standards_profiles;
 pub mod storage;
 
+pub use app_settings::SqliteSettingsRepository;
 pub use change_repository::{OperationModelRecord, SessionTrackingRecord, SqliteChangeRepository};
 
 pub use data_dir::{DataPaths, Platform, BLOBS_DIR_NAME, DATABASE_FILE_NAME, DATA_DIR_ENV_VAR};

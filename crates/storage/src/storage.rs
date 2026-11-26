@@ -5,6 +5,7 @@
 // Author: Ahmet Kiremitci
 // Description: Facade wiring the data directory, database and blob store together
 
+use crate::app_settings::SqliteSettingsRepository;
 use crate::change_repository::SqliteChangeRepository;
 use crate::data_dir::DataPaths;
 use crate::database::Database;
@@ -73,6 +74,11 @@ impl Storage {
     /// Returns the standards profiles repository.
     pub fn standards_profiles(&self) -> SqliteStandardsProfileRepository {
         SqliteStandardsProfileRepository::new(self.database.clone())
+    }
+
+    /// Returns the durable desktop settings store.
+    pub fn settings(&self) -> SqliteSettingsRepository {
+        SqliteSettingsRepository::new(self.database.clone())
     }
 }
 
