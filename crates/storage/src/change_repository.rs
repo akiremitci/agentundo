@@ -3832,6 +3832,89 @@ mod tests {
     }
 
     #[test]
+    fn two_agents_sharing_one_model_are_tracked_independently() {
+        let (database, repository) = repository();
+
+        // Two distinct agents run the same provider and model, each in its own
+        // session. Sharing a model must never merge their history: the agent
+        // lives on the session and the model on the operation, so a per-agent
+        // query and a per-model query answer different questions.
+        let codex = tracked_session(
+            &repository,
+            project_id(),
+            Some("codex"),
+            None,
+            Some("T-shared"),
+            10,
+        );
+        record_creates(
+            &database,
+            &repository,
+            project_id(),
+            codex,
+            operation_with_model(&repository, codex, Some("openai"), Some("gpt-5"), 11),
+            100,
+            &["src/codex.rs"],
+        );
+
+        let claude = tracked_session(
+            &repository,
+            project_id(),
+            Some("claude"),
+            None,
+            Some("T-shared"),
+            20,
+        );
+        record_creates(
+            &database,
+            &repository,
+            project_id(),
+            claude,
+            operation_with_model(&repository, claude, Some("openai"), Some("gpt-5"), 21),
+            200,
+            &["src/claude.rs"],
+        );
+
+        // Each agent's own listing contains only its own change set.
+        let codex_sets = repository
+            .change_sets_for_agent(project_id(), "codex", 10)
+            .expect("lists codex");
+        assert_eq!(codex_sets.len(), 1);
+        assert_eq!(codex_sets[0].session(), codex);
+
+        let claude_sets = repository
+            .change_sets_for_agent(project_id(), "claude", 10)
+            .expect("lists claude");
+        assert_eq!(claude_sets.len(), 1);
+        assert_eq!(claude_sets[0].session(), claude);
+
+        // The shared model still groups both agents' work under one model label,
+        // which is what the statistics screen reports as the model dimension.
+        let query = ActivityQuery {
+            project_id: Some(project_id()),
+            ..ActivityQuery::default()
+        };
+        let stats = repository.activity_stats(&query, 10).expect("stats");
+        assert_eq!(stats.operation_count(), 2);
+        let model = stats
+            .models()
+            .iter()
+            .find(|bucket| bucket.label() == Some("gpt-5"))
+            .expect("gpt-5 bucket");
+        assert_eq!(model.change_set_count(), 2);
+
+        // The agent dimension keeps the two apart despite the shared model.
+        let agents: Vec<_> = stats
+            .agents()
+            .iter()
+            .filter_map(|bucket| bucket.label())
+            .collect();
+        assert!(agents.contains(&"codex"));
+        assert!(agents.contains(&"claude"));
+        assert_eq!(stats.agents().len(), 2);
+    }
+
+    #[test]
     fn statistics_respect_filters_and_label_limits() {
         let (database, repository) = repository();
 

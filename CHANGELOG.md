@@ -78,6 +78,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Quota manager and system keychain integration for stored credentials.
 - Execution service that ties provider calls to consent, quota and cancellation.
 
+#### Agent, model and task tracking
+
+- Provider, model, parent session and task reference are recorded with each
+  operation and session, so a model switch is captured at the moment it happens
+  instead of being guessed from the agent name later.
+- Activity statistics grouped independently by agent, provider, model and task,
+  with unrecorded values reported as unknown rather than merged into a label.
+- Recovery scopes for a task reference and for a session tree, which covers an
+  orchestrator session together with every sub-agent session below it.
+- At most one change set per operation, enforced by the schema; a database that
+  already carries duplicates keeps its rows and falls back to a plain index
+  instead of losing history.
+
 ### Changed
 
 - Standards scanning evaluates only the rules the assigned profile declares and

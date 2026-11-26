@@ -36,19 +36,18 @@ is still ahead, plus a short summary of what is already closed.
   and per-project assignment.
 - **Release infrastructure and build repair.** Tauri hooks, application
   identifier, icons, CI, and the changelog/README baseline.
+- **P3-8 — Agent/model/task tracking and scoped undo/redo.** Provider, model,
+  parent session and task reference recorded per operation and session, with
+  statistics per agent, model, provider and task; session tree and task undo/redo
+  scopes alongside the existing agent, session, file, operation and change-set
+  scopes; one change set per operation enforced by the schema, with a
+  data-preserving fallback for databases that already carry duplicates.
 
 See [CHANGELOG.md](../CHANGELOG.md) for the detail of each item.
 
 ## In progress
 
-**P3-8 — Agent/model/task-level tracking and agent-level undo/redo.**
-
-- Record the provider, model, parent session and task for every change set.
-- Aggregate statistics per agent, model and task.
-- Agent-level undo/redo scopes, including task scope and the orchestrator session
-  tree scope.
-- Duplicate prevention, so a repeated or replayed record never produces a second
-  change set.
+Nothing is in progress. The next phase starts from the first remaining item.
 
 ## Remaining (user-approved order)
 
