@@ -15,14 +15,21 @@ import type {
     RecoveryScopeRequestDto,
     RecoveryTreeLevel,
     RecoveryTreeNodeDto,
-    RecoveryTreeRequestDto,
 } from '../ipc/types';
 import {
+    descendantKeys,
     formatTreeLineCount,
     formatTreeRange,
     multipleScope,
+    treeChildRequest,
     treeScopeForNode,
+    treeSelectionState,
 } from '../pages/recoveryTreeModel';
+
+function cleanText(value: string): string | undefined {
+    const trimmed = value.trim();
+    return trimmed === '' ? undefined : trimmed;
+}
 
 /** Level a node's children belong to. */
 const CHILD_LEVEL: Readonly<Record<RecoveryTreeLevel, RecoveryTreeLevel | null>> = {
@@ -43,25 +50,6 @@ interface RecoveryTreeProps {
 }
 
 /** Builds the child request of a node from its stored identities only. */
-function childRequest(
-    node: RecoveryTreeNodeDto,
-    search: string,
-): RecoveryTreeRequestDto {
-    return {
-        level: node.level,
-        tool: node.tool ?? undefined,
-        // An empty instance key selects the "no instance" scope instead of
-        // widening the query to every instance.
-        instance: node.level === 'tool' ? undefined : (node.instance ?? ''),
-        agentId: node.agentId ?? undefined,
-        provider: node.provider ?? undefined,
-        model: node.model ?? undefined,
-        router: node.router ?? undefined,
-        segmentId: node.segmentId ?? undefined,
-        search: search.trim() === '' ? undefined : search.trim(),
-        limit: 50,
-    };
-}
 
 /** Renders one lazily loaded level of the tracking tree. */
 export function RecoveryTree({ projectId, onSelectionChange, disabled }: RecoveryTreeProps) {
@@ -77,6 +65,13 @@ export function RecoveryTree({ projectId, onSelectionChange, disabled }: Recover
     );
     const [checked, setChecked] = useState<ReadonlyMap<string, RecoveryTreeNodeDto>>(new Map());
     const [search, setSearch] = useState('');
+    const [toolFilter, setToolFilter] = useState('');
+    const [agentFilter, setAgentFilter] = useState('');
+    const [providerFilter, setProviderFilter] = useState('');
+    const [modelFilter, setModelFilter] = useState('');
+    const [routerFilter, setRouterFilter] = useState('');
+    const [fromDate, setFromDate] = useState('');
+    const [toDate, setToDate] = useState('');
     const [loading, setLoading] = useState(false);
     const [error, setError] = useState<string | null>(null);
 
@@ -91,7 +86,14 @@ export function RecoveryTree({ projectId, onSelectionChange, disabled }: Recover
             setError(null);
             try {
                 const page = await ipc.recoveryTree(projectId, {
-                    search: term.trim() === '' ? undefined : term.trim(),
+                    search: cleanText(term),
+                    filterTool: cleanText(toolFilter),
+                    filterAgent: cleanText(agentFilter),
+                    filterProvider: cleanText(providerFilter),
+                    filterModel: cleanText(modelFilter),
+                    filterRouter: cleanText(routerFilter),
+                    fromMs: fromDate === '' ? undefined : new Date(`${fromDate}T00:00:00`).getTime(),
+                    toMs: toDate === '' ? undefined : new Date(`${toDate}T23:59:59.999`).getTime(),
                     limit: 50,
                 });
                 setRoots(page.nodes);
@@ -107,7 +109,17 @@ export function RecoveryTree({ projectId, onSelectionChange, disabled }: Recover
                 setLoading(false);
             }
         },
-        [projectId, onSelectionChange],
+        [
+            projectId,
+            onSelectionChange,
+            toolFilter,
+            agentFilter,
+            providerFilter,
+            modelFilter,
+            routerFilter,
+            fromDate,
+            toDate,
+        ],
     );
 
     useEffect(() => {
@@ -138,7 +150,25 @@ export function RecoveryTree({ projectId, onSelectionChange, disabled }: Recover
         setLoading(true);
         setError(null);
         try {
-            const page = await ipc.recoveryTree(projectId, childRequest(node, search));
+            const page = await ipc.recoveryTree(
+                projectId,
+                treeChildRequest(node, {
+                    search: cleanText(search),
+                    filterTool: cleanText(toolFilter),
+                    filterAgent: cleanText(agentFilter),
+                    filterProvider: cleanText(providerFilter),
+                    filterModel: cleanText(modelFilter),
+                    filterRouter: cleanText(routerFilter),
+                    fromMs:
+                        fromDate === ''
+                            ? undefined
+                            : new Date(`${fromDate}T00:00:00`).getTime(),
+                    toMs:
+                        toDate === ''
+                            ? undefined
+                            : new Date(`${toDate}T23:59:59.999`).getTime(),
+                }),
+            );
             const updated = new Map(children);
             updated.set(key, page.nodes);
             setChildren(updated);
@@ -162,6 +192,12 @@ export function RecoveryTree({ projectId, onSelectionChange, disabled }: Recover
         if (next.has(node.key)) {
             next.delete(node.key);
         } else {
+            // A checked parent already covers its whole branch. Keeping a
+            // descendant checked would add a second, narrower scope and make the
+            // request look like two decisions.
+            for (const key of descendantKeys(node.key, children)) {
+                next.delete(key);
+            }
             next.set(node.key, node);
         }
         publish(next);
@@ -179,6 +215,11 @@ export function RecoveryTree({ projectId, onSelectionChange, disabled }: Recover
         const isExpanded = expanded.has(node.key);
         const selectable = treeScopeForNode(node) !== null;
         const range = formatTreeRange(node, locale);
+        const selectionState = treeSelectionState(
+            node.key,
+            descendantKeys(node.key, children),
+            new Set(checked.keys()),
+        );
         return (
             <li key={node.key} className="recovery-tree__item">
                 <div className="recovery-tree__row" style={{ paddingInlineStart: depth * 18 }}>
@@ -201,9 +242,20 @@ export function RecoveryTree({ projectId, onSelectionChange, disabled }: Recover
                     <input
                         type="checkbox"
                         checked={checked.has(node.key)}
+                        ref={(element) => {
+                            if (element !== null) {
+                                element.indeterminate =
+                                    selectionState === 'partial';
+                            }
+                        }}
                         onChange={() => toggleChecked(node)}
                         disabled={disabled || !selectable}
                         aria-label={node.label}
+                        title={
+                            childLevel === null
+                                ? node.label
+                                : t('recovery.treeBranchScope')
+                        }
                     />
                     <span className="recovery-tree__label">
                         {node.unknownAttribution ? t('recovery.treeUnknown') : node.label}
@@ -215,6 +267,11 @@ export function RecoveryTree({ projectId, onSelectionChange, disabled }: Recover
                             {node.changeSetCount} Δ
                         </span>
                         <span title={t('recovery.treeLines')}>{formatTreeLineCount(node)}</span>
+                        {node.partiallyUndone && (
+                            <span className="recovery-tree__state recovery-tree__state--partial">
+                                {t('recovery.treePartial')}
+                            </span>
+                        )}
                         {range !== null && (
                             <span className="recovery-tree__range" title={range}>
                                 {range}
@@ -264,6 +321,68 @@ export function RecoveryTree({ projectId, onSelectionChange, disabled }: Recover
                 >
                     {t('recovery.treeSearch')}
                 </button>
+                {[
+                    {
+                        key: 'tool',
+                        value: toolFilter,
+                        set: setToolFilter,
+                        label: t('recovery.treeFilterTool'),
+                    },
+                    {
+                        key: 'agent',
+                        value: agentFilter,
+                        set: setAgentFilter,
+                        label: t('recovery.treeFilterAgent'),
+                    },
+                    {
+                        key: 'provider',
+                        value: providerFilter,
+                        set: setProviderFilter,
+                        label: t('recovery.treeFilterProvider'),
+                    },
+                    {
+                        key: 'model',
+                        value: modelFilter,
+                        set: setModelFilter,
+                        label: t('recovery.treeFilterModel'),
+                    },
+                    {
+                        key: 'router',
+                        value: routerFilter,
+                        set: setRouterFilter,
+                        label: t('recovery.treeFilterRouter'),
+                    },
+                ].map((filter) => (
+                    <input
+                        key={filter.key}
+                        type="text"
+                        value={filter.value}
+                        placeholder={filter.label}
+                        aria-label={filter.label}
+                        onChange={(event) => filter.set(event.target.value)}
+                        disabled={disabled || projectId === null}
+                    />
+                ))}
+                <label className="recovery-tree__date">
+                    {t('recovery.treeFrom')}
+                    <input
+                        type="date"
+                        value={fromDate}
+                        aria-label={t('recovery.treeFrom')}
+                        onChange={(event) => setFromDate(event.target.value)}
+                        disabled={disabled || projectId === null}
+                    />
+                </label>
+                <label className="recovery-tree__date">
+                    {t('recovery.treeTo')}
+                    <input
+                        type="date"
+                        value={toDate}
+                        aria-label={t('recovery.treeTo')}
+                        onChange={(event) => setToDate(event.target.value)}
+                        disabled={disabled || projectId === null}
+                    />
+                </label>
                 <button
                     type="button"
                     className="recovery-button recovery-button--ghost"

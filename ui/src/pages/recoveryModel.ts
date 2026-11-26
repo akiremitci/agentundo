@@ -14,6 +14,7 @@ import type {
     RecoveryConflictResolutionDto,
     RecoveryDirection,
     RecoveryFileAction,
+    RecoveryHunkSelectionDto,
     RecoveryPlanConflictDto,
     RecoveryPlanDto,
     RecoveryPlanRequestDto,
@@ -63,6 +64,15 @@ export const RECOVERY_SCOPE_KINDS: readonly RecoveryScopeKind[] = [
     'task',
     'file',
     'operation',
+    'changeSet',
+    'tool',
+    'toolInstance',
+    'agentId',
+    'agentSubtree',
+    'provider',
+    'router',
+    'model',
+    'executionSegment',
 ];
 
 /**
@@ -71,7 +81,16 @@ export const RECOVERY_SCOPE_KINDS: readonly RecoveryScopeKind[] = [
  * The backend rejects anything else, so the screen never enables Preview for a
  * value that cannot be an identifier.
  */
-const NUMERIC_SCOPE_KINDS: readonly RecoveryScopeKind[] = ['session', 'sessionTree', 'operation'];
+const NUMERIC_SCOPE_KINDS: readonly RecoveryScopeKind[] = [
+    'session',
+    'sessionTree',
+    'operation',
+    'changeSet',
+    'toolInstance',
+    'agentId',
+    'agentSubtree',
+    'executionSegment',
+];
 
 /**
  * Maps the screen vocabulary onto the backend's `snake_case` scope tags.
@@ -87,6 +106,15 @@ const SCOPE_REQUEST_KIND: Readonly<Record<RecoveryScopeKind, RecoveryScopeReques
     task: 'task',
     file: 'file',
     operation: 'operation',
+    changeSet: 'change_set',
+    tool: 'tool',
+    toolInstance: 'tool_instance',
+    agentId: 'agent_id',
+    agentSubtree: 'agent_subtree',
+    provider: 'provider',
+    router: 'router',
+    model: 'model',
+    executionSegment: 'execution_segment',
 };
 
 /** Initial project and scope read from the route, used to prefill the screen. */
@@ -207,12 +235,82 @@ export function toScopeRequest(scope: RecoveryScopeSelection): RecoveryScopeRequ
     return { kind, value };
 }
 
+/**
+ * Hunk selection the user reviewed, keyed by project-relative path.
+ *
+ * An empty list is a deliberate choice: it keeps the file unchanged. A path
+ * that is absent keeps the engine default of every safe hunk.
+ */
+export type HunkSelectionMap = Readonly<Record<string, readonly number[]>>;
+
+/**
+ * Reads the hunk selection a plan currently represents.
+ *
+ * Only files with a safe hunk are included. A full selection is sent explicitly
+ * too, so a re-preview after narrowing cannot silently fall back to "all".
+ */
+export function hunkSelectionFromPlan(
+    plan: Pick<RecoveryPlanDto, 'files'> | null,
+): HunkSelectionMap {
+    if (plan === null) {
+        return {};
+    }
+    const selection: Record<string, number[]> = {};
+    for (const file of plan.files) {
+        if (file.merge === null) {
+            continue;
+        }
+        const safe = file.merge.hunks.filter((hunk) => hunk.safe);
+        if (safe.length === 0) {
+            continue;
+        }
+        selection[file.path] = safe
+            .filter((hunk) => hunk.selected)
+            .map((hunk) => hunk.index);
+    }
+    return selection;
+}
+
+/** Converts a hunk selection map into the request payload. */
+export function toHunkSelections(
+    selection: HunkSelectionMap,
+): RecoveryHunkSelectionDto[] {
+    return Object.entries(selection).map(([path, indices]) => ({
+        path,
+        indices: [...indices].sort((left, right) => left - right),
+    }));
+}
+
+/** Returns whether two hunk selections offer the same indices per file. */
+export function sameHunkSelection(
+    left: HunkSelectionMap,
+    right: HunkSelectionMap,
+): boolean {
+    const paths = new Set([...Object.keys(left), ...Object.keys(right)]);
+    for (const path of paths) {
+        const a = [...(left[path] ?? [])].sort((x, y) => x - y);
+        const b = [...(right[path] ?? [])].sort((x, y) => x - y);
+        if (a.length !== b.length || a.some((value, index) => value !== b[index])) {
+            return false;
+        }
+    }
+    return true;
+}
+
 /** Builds the payload of `recovery_plan`. */
 export function buildPlanRequest(
     direction: RecoveryDirection,
     scope: RecoveryScopeSelection,
+    hunkSelection: HunkSelectionMap = {},
 ): RecoveryPlanRequestDto {
-    return { direction, scope: toScopeRequest(scope) };
+    const request: RecoveryPlanRequestDto = {
+        direction,
+        scope: toScopeRequest(scope),
+    };
+    if (Object.keys(hunkSelection).length > 0) {
+        request.hunkSelections = toHunkSelections(hunkSelection);
+    }
+    return request;
 }
 
 /** Returns whether any conflict was resolved with restore-anyway. */
@@ -268,6 +366,7 @@ export function buildApplyRequest(
     resolutions: ConflictResolutions,
     confirm: boolean,
     scopeRequest?: RecoveryScopeRequestDto,
+    hunkSelection: HunkSelectionMap = {},
 ): RecoveryApplyRequestDto {
     const problem = applyRequestProblem(plan, resolutions);
     if (problem !== null || plan === null) {
@@ -280,6 +379,9 @@ export function buildApplyRequest(
         allowRestoreAnyway: hasRestoreAnyway(resolutions),
         fingerprint: plan.fingerprint,
         resolutions: toConflictResolutions(resolutions),
+        ...(Object.keys(hunkSelection).length > 0
+            ? { hunkSelections: toHunkSelections(hunkSelection) }
+            : {}),
         confirm,
     };
 }
@@ -439,6 +541,14 @@ export interface ApplyGate {
     abortSelected: boolean;
     /** Whether the plan or apply request is pending. */
     pending: boolean;
+    /**
+     * Whether the hunk selection differs from the previewed plan.
+     *
+     * Applying a different selection would make the verified fingerprint
+     * describe something the user never reviewed, so Apply stays disabled until
+     * the narrowed selection is previewed again.
+     */
+    hunkSelectionDirty?: boolean;
 }
 
 /**
@@ -448,7 +558,13 @@ export interface ApplyGate {
  * the user changes that decision.
  */
 export function canApply(gate: ApplyGate): boolean {
-    if (!gate.hasPlan || gate.pending || !gate.confirmChecked || gate.abortSelected) {
+    if (
+        !gate.hasPlan ||
+        gate.pending ||
+        !gate.confirmChecked ||
+        gate.abortSelected ||
+        gate.hunkSelectionDirty === true
+    ) {
         return false;
     }
     return !gate.hasRestoreAnyway || gate.safetyAckChecked;

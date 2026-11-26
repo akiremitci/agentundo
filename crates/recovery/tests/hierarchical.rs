@@ -24,6 +24,7 @@ use agentundo_core::{
     ChangeSetId, FileChange, FileState, ProjectRepository, SnapshotStore, Timestamp,
 };
 use agentundo_recovery::{ApplyOptions, ApplyResult, RecoveryEngine, Selection};
+use agentundo_storage::hierarchy::{HierarchyFilter, HierarchyParent};
 use agentundo_storage::{DataPaths, IngestRequest, Storage};
 
 struct Harness {
@@ -108,6 +109,21 @@ impl Harness {
         after: Option<&[u8]>,
         at: i64,
     ) -> ChangeSetId {
+        self.record_routed(agent, model, None, path, before, after, at)
+    }
+
+    /// Records one change set with an explicit router, when any.
+    #[allow(clippy::too_many_arguments)]
+    fn record_routed(
+        &self,
+        agent: &str,
+        model: &str,
+        router: Option<&str>,
+        path: &str,
+        before: Option<&[u8]>,
+        after: Option<&[u8]>,
+        at: i64,
+    ) -> ChangeSetId {
         let change = FileChange::from_states(
             path,
             before.map(|bytes| self.state(bytes)),
@@ -132,11 +148,17 @@ impl Harness {
                 instruction: None,
                 external_ref: None,
                 dedup_key: Some(format!("{agent}:{path}:{at}")),
-                model: ModelContext::unknown()
-                    .with_provider("acme")
-                    .expect("provider")
-                    .with_model(model)
-                    .expect("model"),
+                model: {
+                    let context = ModelContext::unknown()
+                        .with_provider("acme")
+                        .expect("provider")
+                        .with_model(model)
+                        .expect("model");
+                    match router {
+                        Some(router) => context.with_router(router).expect("router"),
+                        None => context,
+                    }
+                },
                 files: vec![change],
             })
             .expect("ingests");
@@ -297,6 +319,8 @@ fn a_model_scope_can_be_narrowed_to_one_agent() {
                 name: "deepseek".into(),
                 agent_id: None,
                 tool: None,
+                router: None,
+                router_unset: false,
             },
             &harness.root,
         )
@@ -310,6 +334,8 @@ fn a_model_scope_can_be_narrowed_to_one_agent() {
                 name: "deepseek".into(),
                 agent_id: Some(harness.agent_id("orchestrator")),
                 tool: None,
+                router: None,
+                router_unset: false,
             },
             &harness.root,
         )
@@ -354,4 +380,259 @@ fn another_agents_later_edit_blocks_the_undo_instead_of_overwriting_it() {
         Some(&agentundo_recovery::FileApplyResult::Skipped)
     );
     assert_eq!(harness.read("shared.rs"), b"someone else changed this\n");
+}
+
+/// Records three change sets: one per router, and one whose router was never
+/// reported.
+fn routed_fixture(harness: &Harness) -> (ChangeSetId, ChangeSetId, ChangeSetId) {
+    harness.write("alpha.rs", b"alpha\n");
+    harness.write("beta.rs", b"beta\n");
+    harness.write("none.rs", b"none\n");
+    let alpha = harness.record_routed(
+        "orchestrator",
+        "deepseek",
+        Some("alpha"),
+        "alpha.rs",
+        None,
+        Some(b"alpha\n"),
+        1_000,
+    );
+    let beta = harness.record_routed(
+        "orchestrator",
+        "deepseek",
+        Some("beta"),
+        "beta.rs",
+        None,
+        Some(b"beta\n"),
+        2_000,
+    );
+    let none = harness.record(
+        "orchestrator",
+        "deepseek",
+        "none.rs",
+        None,
+        Some(b"none\n"),
+        3_000,
+    );
+    (alpha, beta, none)
+}
+
+#[test]
+fn a_router_scope_selects_only_that_router() {
+    let harness = Harness::new();
+    let (alpha, beta, none) = routed_fixture(&harness);
+
+    let plan = harness
+        .engine
+        .plan_undo(
+            &Selection::Router {
+                name: "alpha".to_string(),
+            },
+            &harness.root,
+        )
+        .expect("plans");
+    assert_eq!(plan.change_set_ids.len(), 1);
+    assert_eq!(plan.change_set_ids[0], alpha.get() as u64);
+    assert!(!plan.change_set_ids.contains(&(beta.get() as u64)));
+    assert!(!plan.change_set_ids.contains(&(none.get() as u64)));
+}
+
+#[test]
+fn an_unknown_router_scope_filters_with_is_null_instead_of_widening() {
+    let harness = Harness::new();
+    let (alpha, beta, none) = routed_fixture(&harness);
+
+    let plan = harness
+        .engine
+        .plan_undo(&Selection::RouterUnknown, &harness.root)
+        .expect("plans");
+    assert_eq!(plan.change_set_ids.len(), 1, "{:?}", plan.change_set_ids);
+    assert_eq!(plan.change_set_ids[0], none.get() as u64);
+    assert!(!plan.change_set_ids.contains(&(alpha.get() as u64)));
+    assert!(!plan.change_set_ids.contains(&(beta.get() as u64)));
+}
+
+#[test]
+fn an_unfiltered_project_scope_still_selects_every_router() {
+    let harness = Harness::new();
+    let (alpha, beta, none) = routed_fixture(&harness);
+
+    let plan = harness
+        .engine
+        .plan_undo(&Selection::Project, &harness.root)
+        .expect("plans");
+    assert_eq!(plan.change_set_ids.len(), 3);
+    for id in [alpha, beta, none] {
+        assert!(plan.change_set_ids.contains(&(id.get() as u64)));
+    }
+}
+
+#[test]
+fn a_model_scope_can_be_narrowed_to_a_router() {
+    let harness = Harness::new();
+    let (alpha, beta, none) = routed_fixture(&harness);
+
+    let narrowed = harness
+        .engine
+        .plan_undo(
+            &Selection::Model {
+                name: "deepseek".to_string(),
+                agent_id: Some(harness.agent_id("orchestrator")),
+                tool: None,
+                router: Some("alpha".to_string()),
+                router_unset: false,
+            },
+            &harness.root,
+        )
+        .expect("plans");
+    assert_eq!(narrowed.change_set_ids, vec![alpha.get() as u64]);
+
+    // The same model and agent under another router selects nothing.
+    let other = harness
+        .engine
+        .plan_undo(
+            &Selection::Model {
+                name: "deepseek".to_string(),
+                agent_id: Some(harness.agent_id("orchestrator")),
+                tool: None,
+                router: Some("beta".to_string()),
+                router_unset: false,
+            },
+            &harness.root,
+        )
+        .expect("plans");
+    assert_eq!(other.change_set_ids, vec![beta.get() as u64]);
+    assert!(!other.change_set_ids.contains(&(none.get() as u64)));
+
+    // The unset router narrowing picks exactly the unreported record.
+    let unset = harness
+        .engine
+        .plan_undo(
+            &Selection::Model {
+                name: "deepseek".to_string(),
+                agent_id: Some(harness.agent_id("orchestrator")),
+                tool: None,
+                router: None,
+                router_unset: true,
+            },
+            &harness.root,
+        )
+        .expect("plans");
+    assert_eq!(unset.change_set_ids, vec![none.get() as u64]);
+}
+
+#[test]
+fn a_router_reported_by_an_annotation_is_its_own_scope() {
+    let harness = Harness::new();
+    harness.write("annotated.rs", b"annotated\n");
+    let change_set = harness.record(
+        "orchestrator",
+        "deepseek",
+        "annotated.rs",
+        None,
+        Some(b"annotated\n"),
+        1_000,
+    );
+
+    let tool_id: agentundo_core::ToolId = {
+        let id: i64 = harness
+            .storage
+            .database()
+            .with_connection(|connection| {
+                Ok(connection.query_row(
+                    "SELECT id FROM tools WHERE key = 'opencode'",
+                    [],
+                    |row| row.get(0),
+                )?)
+            })
+            .expect("tool id");
+        agentundo_core::ToolId::new(id).expect("tool id")
+    };
+    let model = ModelContext::unknown()
+        .with_provider("acme")
+        .expect("provider")
+        .with_model("deepseek")
+        .expect("model")
+        .with_router("gamma")
+        .expect("router");
+    harness
+        .storage
+        .integrations()
+        .annotate_change_set(
+            harness.project,
+            change_set,
+            tool_id,
+            None,
+            None,
+            None,
+            &model,
+            None,
+            &attribution(),
+            Timestamp::from_millis(2_000).expect("time"),
+        )
+        .expect("annotates");
+
+    let plan = harness
+        .engine
+        .plan_undo(
+            &Selection::Router {
+                name: "gamma".to_string(),
+            },
+            &harness.root,
+        )
+        .expect("plans");
+    assert_eq!(plan.change_set_ids, vec![change_set.get() as u64]);
+}
+
+#[test]
+fn tree_filters_narrow_by_identity_router_and_date() {
+    let harness = Harness::new();
+    let (_alpha, _beta, _none) = routed_fixture(&harness);
+    let page = |filter: HierarchyFilter| {
+        harness
+            .storage
+            .hierarchy()
+            .children(harness.project, &HierarchyParent::default(), &filter, 0, 50)
+            .expect("tree page")
+    };
+
+    // A reported router selects exactly its own change set.
+    let alpha = page(HierarchyFilter {
+        router: Some("alpha".to_string()),
+        ..HierarchyFilter::default()
+    });
+    assert_eq!(alpha.nodes.len(), 1);
+    assert_eq!(alpha.nodes[0].change_set_count, 1);
+
+    // The unknown sentinel keeps an unreported router as its own group.
+    let unknown = page(HierarchyFilter {
+        router: Some("unknown".to_string()),
+        ..HierarchyFilter::default()
+    });
+    assert_eq!(unknown.nodes.len(), 1);
+    assert_eq!(unknown.nodes[0].change_set_count, 1);
+
+    // Several filters narrow together instead of widening the result.
+    let combined = page(HierarchyFilter {
+        tool: Some("opencode".to_string()),
+        agent: Some("orchestrator".to_string()),
+        provider: Some("acme".to_string()),
+        model: Some("deepseek".to_string()),
+        ..HierarchyFilter::default()
+    });
+    assert_eq!(combined.nodes.len(), 1);
+    assert_eq!(combined.nodes[0].change_set_count, 3);
+
+    // An inclusive date window excludes the records outside it.
+    let windowed = page(HierarchyFilter {
+        from_ms: Some(2_500),
+        to_ms: Some(3_500),
+        ..HierarchyFilter::default()
+    });
+    let total: u64 = windowed
+        .nodes
+        .iter()
+        .map(|node| node.change_set_count)
+        .sum();
+    assert_eq!(total, 1);
 }

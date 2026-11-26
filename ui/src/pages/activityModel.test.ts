@@ -146,7 +146,13 @@ describe('activitySideDisplay', () => {
 });
 
 describe('recoveryRouteFor', () => {
-    it('carries the project and session scope of the entry', () => {
-        expect(recoveryRouteFor(entry())).toBe('/recovery?project=1&scope=session&value=7');
+    it('carries the project and change set scope of the entry', () => {
+        expect(recoveryRouteFor(entry())).toBe('/recovery?project=1&scope=change_set&value=10');
+    });
+
+    it('falls back to the session when the entry has no change set id', () => {
+        expect(recoveryRouteFor(entry({ changeSetId: 0 }))).toBe(
+            '/recovery?project=1&scope=session&value=7',
+        );
     });
 });

@@ -118,6 +118,7 @@ function plannedFile(
         expectedHash: HASH_C,
         targetExecutable: false,
         targetMode: 420,
+        merge: null,
         ...overrides,
     };
 }

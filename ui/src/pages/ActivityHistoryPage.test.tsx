@@ -550,7 +550,7 @@ describe('ActivityHistoryPage', () => {
         expect(screen.getByText('This change set recorded no file changes.')).toBeInTheDocument();
     });
 
-    it('navigates to Recovery with the project and session of the selected entry', async () => {
+    it('navigates to Recovery with the project and change set of the selected entry', async () => {
         const user = userEvent.setup();
         renderPage();
         await screen.findByRole('list', { name: 'Recorded operations' });
@@ -559,7 +559,7 @@ describe('ActivityHistoryPage', () => {
         await user.click(await screen.findByRole('link', { name: 'Open in Recovery' }));
 
         expect(screen.getByTestId('recovery-location')).toHaveTextContent(
-            '/recovery?project=1&scope=session&value=7',
+            '/recovery?project=1&scope=change_set&value=10',
         );
     });
 

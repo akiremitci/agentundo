@@ -10,6 +10,7 @@
 import type {
     RecoveryScopeRequestDto,
     RecoveryTreeNodeDto,
+    RecoveryTreeRequestDto,
 } from '../ipc/types';
 
 /**
@@ -43,6 +44,13 @@ export function treeScopeForNode(
             }
             if (node.tool !== null) {
                 scope.tool = node.tool;
+            }
+            if (node.router !== null) {
+                scope.router = node.router;
+            } else {
+                // An unreported router is its own group. Leaving the field out
+                // would widen the scope to every router of the model.
+                scope.routerUnset = true;
             }
             return scope;
         }
@@ -118,6 +126,94 @@ export function formatTreeRange(
         return format(node.firstAt);
     }
     return `${format(node.firstAt)} – ${format(node.lastAt)}`;
+}
+
+/** Filter inputs applied to every level of the tree. */
+export interface TreeFilters {
+    /** Only change sets of one tool key; `unknown` selects unreported tools. */
+    filterTool?: string;
+    /** Only change sets of one agent name; `unknown` selects unreported agents. */
+    filterAgent?: string;
+    /** Only change sets of one provider; `unknown` selects unreported providers. */
+    filterProvider?: string;
+    /** Only change sets of one model; `unknown` selects unreported models. */
+    filterModel?: string;
+    /** Only change sets of one router; `unknown` selects unreported routers. */
+    filterRouter?: string;
+    /** Inclusive lower bound of the change set time, in milliseconds. */
+    fromMs?: number;
+    /** Inclusive upper bound of the change set time, in milliseconds. */
+    toMs?: number;
+    /** Case-insensitive search over file paths and identity labels. */
+    search?: string;
+}
+
+/**
+ * Builds the child request for one expanded node.
+ *
+ * Every unreported identity is sent as an explicit sentinel. Omitting a null
+ * field would let the backend read "any" and widen the level to siblings of
+ * another identity, which is exactly the P312-3 defect.
+ */
+export function treeChildRequest(
+    node: RecoveryTreeNodeDto,
+    filters: TreeFilters = {},
+): RecoveryTreeRequestDto {
+    return {
+        level: node.level,
+        // `unknown` is the backend's sentinel for "never reported".
+        tool: node.tool ?? 'unknown',
+        // An empty instance key selects the "no instance" scope instead of
+        // widening the query to every instance.
+        instance: node.level === 'tool' ? undefined : (node.instance ?? ''),
+        // A negative id is the backend's sentinel for an unreported agent.
+        agentId: node.agentId ?? -1,
+        provider: node.provider ?? 'unknown',
+        model: node.model ?? 'unknown',
+        router: node.router ?? 'unknown',
+        segmentId: node.segmentId ?? undefined,
+        ...filters,
+        limit: 50,
+    };
+}
+
+/** Selection state of a node, including partially selected children. */
+export type TreeSelectionState = 'checked' | 'partial' | 'unchecked';
+
+/**
+ * Computes a node's checkbox state from its own key and its descendants.
+ *
+ * A selected parent already covers its whole branch through its scope, so it
+ * shows checked and a selected descendant shows partial: the two states are
+ * deliberately distinct because only the parent selects unloaded descendants.
+ */
+export function treeSelectionState(
+    nodeKey: string,
+    descendants: readonly string[],
+    checkedKeys: ReadonlySet<string>,
+): TreeSelectionState {
+    if (checkedKeys.has(nodeKey)) {
+        return 'checked';
+    }
+    return descendants.some((key) => checkedKeys.has(key)) ? 'partial' : 'unchecked';
+}
+
+/** Collects the loaded descendants of a node from the children map. */
+export function descendantKeys(
+    nodeKey: string,
+    children: ReadonlyMap<string, readonly { key: string }[]>,
+): string[] {
+    const result: string[] = [];
+    const pending = [...(children.get(nodeKey) ?? [])];
+    while (pending.length > 0) {
+        const child = pending.pop();
+        if (child === undefined || result.includes(child.key)) {
+            continue;
+        }
+        result.push(child.key);
+        pending.push(...(children.get(child.key) ?? []));
+    }
+    return result;
 }
 
 /** Counts the selectable leaves a subtree selection currently shows. */

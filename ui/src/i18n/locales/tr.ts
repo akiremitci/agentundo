@@ -520,6 +520,15 @@ export const tr = {
         scopeTask: 'Görev',
         scopeFile: 'Dosya',
         scopeOperation: 'İşlem',
+        scopeChangeSet: 'Değişiklik kümesi',
+        scopeTool: 'Araç',
+        scopeToolInstance: 'Araç örneği',
+        scopeAgentId: 'Ajan kimliği',
+        scopeAgentSubtree: 'Ajan alt ağacı',
+        scopeProvider: 'Sağlayıcı',
+        scopeRouter: 'Yönlendirici',
+        scopeModel: 'Model',
+        scopeExecutionSegment: 'Yürütme dilimi',
         agentPlaceholder: 'Bir ajan seçin',
         sessionPlaceholder: 'Bir oturum seçin',
         sessionTreeLabel: 'Kök oturum',
@@ -664,6 +673,22 @@ export const tr = {
     treeUndoable: 'geri al',
     treeRedoable: 'yeniden uygula',
     treeUnknown: 'Bilinmiyor',
+        treeBranchScope:
+            'Bu düğümü seçmek tüm dalını kapsar; henüz yüklenmemiş satırlar dahil.',
+        treePartial: 'kısmi geri alındı',
+        treeFilterTool: 'Araç',
+        treeFilterAgent: 'Ajan',
+        treeFilterProvider: 'Sağlayıcı',
+        treeFilterModel: 'Model',
+        treeFilterRouter: 'Yönlendirici',
+        treeFrom: 'Başlangıç',
+        treeTo: 'Bitiş',
+        hunksTitle: 'Hunk seçimi',
+        hunksWarning:
+            "Seçilen hunk'lar mevcut dosyaya birleştirilir. Bu satır tabanlı bir birleştirmedir ve metin birleştirme semantiği garantisi vermez; uygulamadan önce önizlemeyi inceleyin.",
+        hunkUnsafe: 'Bu hunk güvenle uygulanamıyor.',
+        hunksDirty: 'Seçim değişti. Uygulamadan önce yeniden önizleyin.',
+        hunksPreview: 'Seçimi önizle',
     },
     common: {
         placeholderTitle: 'Sonraki bir aşamada geliyor',
@@ -685,4 +710,3 @@ export const tr = {
         slogan: 'Anlık görüntüler ve geri yükleme bilgisayarınızda kalır.',
     },
 };
-

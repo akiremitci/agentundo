@@ -39,8 +39,11 @@ import {
     formatLockAge,
     formatTargetMode,
     formatTimestamp,
+    hunkSelectionFromPlan,
     hasAbort,
     hasRestoreAnyway,
+    sameHunkSelection,
+    toHunkSelections,
     isScopeReady,
     isStalePlanOutcome,
     lockLivenessHint,
@@ -50,6 +53,7 @@ import {
     RECOVERY_SCOPE_KINDS,
     truncateFingerprint,
     type ConflictResolution,
+    type HunkSelectionMap,
     type RecoveryScopeSelection,
 } from './recoveryModel';
 import { buildApplyRequest, buildPlanRequest } from './recoveryModel';
@@ -102,6 +106,15 @@ const SCOPE_LABEL: Readonly<Record<RecoveryScopeKind, TranslationKey>> = {
     task: 'recovery.scopeTask',
     file: 'recovery.scopeFile',
     operation: 'recovery.scopeOperation',
+    changeSet: 'recovery.scopeChangeSet',
+    tool: 'recovery.scopeTool',
+    toolInstance: 'recovery.scopeToolInstance',
+    agentId: 'recovery.scopeAgentId',
+    agentSubtree: 'recovery.scopeAgentSubtree',
+    provider: 'recovery.scopeProvider',
+    router: 'recovery.scopeRouter',
+    model: 'recovery.scopeModel',
+    executionSegment: 'recovery.scopeExecutionSegment',
 };
 
 /**
@@ -181,6 +194,13 @@ export function RecoveryPage() {
     const [safetyAck, setSafetyAck] = useState(false);
     const [confirmChecked, setConfirmChecked] = useState(false);
     const [planning, setPlanning] = useState(false);
+    /**
+     * Hunk selection the user is editing.
+     *
+     * It starts as the plan's own selection and only reaches the backend through
+     * a new preview, so the fingerprint always describes what was reviewed.
+     */
+    const [hunkSelection, setHunkSelection] = useState<HunkSelectionMap>({});
     const [applying, setApplying] = useState(false);
     const [outcome, setOutcome] = useState<RecoveryApplyOutcomeDto | null>(null);
     const [crashing, setCrashing] = useState(false);
@@ -259,6 +279,7 @@ export function RecoveryPage() {
         setCrashResult(null);
         setNotice(null);
         setStalePlan(false);
+        setHunkSelection({});
     }, []);
 
     const loadProjects = useCallback(async () => {
@@ -403,11 +424,12 @@ export function RecoveryPage() {
         resetPlan();
     }, [resetPlan]);
 
-    const handlePreview = async () => {
+    const handlePreview = async (selectionOverride?: HunkSelectionMap) => {
         if (projectId === null || (treeScope === null && !isScopeReady(scope))) {
             return;
         }
         const id = projectId;
+        const selection = selectionOverride ?? hunkSelection;
         const request = planRequestRef.current + 1;
         planRequestRef.current = request;
         setPlanning(true);
@@ -419,8 +441,8 @@ export function RecoveryPage() {
             const nextPlan = await ipc.recoveryPlan(
                 id,
                 treeScope === null
-                    ? buildPlanRequest(direction, scope)
-                    : { direction, scope: treeScope },
+                    ? buildPlanRequest(direction, scope, selection)
+                    : { direction, scope: treeScope, hunkSelections: toHunkSelections(selection) },
             );
             // The plan belongs to the scope, direction and project it was
             // requested for. If any of them changed while it was in flight, the
@@ -429,6 +451,7 @@ export function RecoveryPage() {
                 return;
             }
             setPlan(nextPlan);
+            setHunkSelection(hunkSelectionFromPlan(nextPlan));
             setResolutions(defaultResolutions(nextPlan.conflicts));
             setSelectedPath(nextPlan.files.find((file) => file.diffPreview !== '')?.path ?? null);
             setConfirmChecked(false);
@@ -446,6 +469,17 @@ export function RecoveryPage() {
                 setPlanning(false);
             }
         }
+    };
+
+    /** Toggles one hunk of the current selection; previewing applies it. */
+    const toggleHunk = (path: string, index: number) => {
+        setHunkSelection((previous) => {
+            const current = previous[path] ?? planHunkSelection[path] ?? [];
+            const next = current.includes(index)
+                ? current.filter((value) => value !== index)
+                : [...current, index].sort((left, right) => left - right);
+            return { ...previous, [path]: next };
+        });
     };
 
     const handleApply = async () => {
@@ -478,6 +512,7 @@ export function RecoveryPage() {
                 resolutions,
                 true,
                 treeScope ?? undefined,
+                hunkSelectionFromPlan(plan),
             );
             const result = await ipc.recoveryApply(id, requestDto);
             // The write is bound to the project it was started for. When the
@@ -572,6 +607,9 @@ export function RecoveryPage() {
     const projectsUnavailable = projectsError !== null && projects.length === 0;
     /** Whether the journal failed before any payload for this project arrived. */
     const projectUnavailable = projectError !== null && bundleView === null;
+    const planHunkSelection = useMemo(() => hunkSelectionFromPlan(plan), [plan]);
+    const hunkSelectionDirty =
+        plan !== null && !sameHunkSelection(planHunkSelection, hunkSelection);
     const applyDisabled = !canApply({
         hasPlan: plan !== null,
         confirmChecked,
@@ -579,6 +617,7 @@ export function RecoveryPage() {
         safetyAckChecked: safetyAck,
         abortSelected,
         pending: applying || planning,
+        hunkSelectionDirty,
     });
 
     return (
@@ -1173,6 +1212,101 @@ export function RecoveryPage() {
                                                         {t('recovery.fileNoPreview')}
                                                     </p>
                                                 )}
+                                                {selectedFile.merge !== null &&
+                                                    selectedFile.merge.hunks.length > 0 && (
+                                                        <div className="recovery-hunks">
+                                                            <h4 className="recovery-subtitle">
+                                                                {t('recovery.hunksTitle')}
+                                                            </h4>
+                                                            <p className="recovery-panel__hint">
+                                                                {t('recovery.hunksWarning')}
+                                                            </p>
+                                                            <ul className="recovery-hunk-list">
+                                                                {selectedFile.merge.hunks.map(
+                                                                    (hunk) => {
+                                                                        const checked = (
+                                                                            hunkSelection[
+                                                                                selectedFile.path
+                                                                            ] ??
+                                                                            planHunkSelection[
+                                                                                selectedFile.path
+                                                                            ] ??
+                                                                            []
+                                                                        ).includes(hunk.index);
+                                                                        return (
+                                                                            <li
+                                                                                key={hunk.index}
+                                                                                className={`recovery-hunk${
+                                                                                    hunk.safe
+                                                                                        ? ''
+                                                                                        : ' recovery-hunk--unsafe'
+                                                                                }`}
+                                                                            >
+                                                                                <label className="recovery-check">
+                                                                                    <input
+                                                                                        type="checkbox"
+                                                                                        checked={
+                                                                                            hunk.safe &&
+                                                                                            checked
+                                                                                        }
+                                                                                        disabled={
+                                                                                            !hunk.safe
+                                                                                        }
+                                                                                        onChange={() =>
+                                                                                            toggleHunk(
+                                                                                                selectedFile.path,
+                                                                                                hunk.index,
+                                                                                            )
+                                                                                        }
+                                                                                    />
+                                                                                    <span className="recovery-mono">
+                                                                                        {
+                                                                                            hunk.header
+                                                                                        }
+                                                                                    </span>
+                                                                                </label>
+                                                                                <pre className="recovery-hunk__diff">
+                                                                                    {hunk.diff}
+                                                                                </pre>
+                                                                                {!hunk.safe && (
+                                                                                    <p className="recovery-file__reason">
+                                                                                        {hunk.reason ??
+                                                                                            t(
+                                                                                                'recovery.hunkUnsafe',
+                                                                                            )}
+                                                                                    </p>
+                                                                                )}
+                                                                            </li>
+                                                                        );
+                                                                    },
+                                                                )}
+                                                            </ul>
+                                                            {hunkSelectionDirty && (
+                                                                <p
+                                                                    className="recovery-panel__hint"
+                                                                    role="status"
+                                                                >
+                                                                    {t('recovery.hunksDirty')}
+                                                                </p>
+                                                            )}
+                                                            <button
+                                                                type="button"
+                                                                className="recovery-button recovery-button--ghost"
+                                                                onClick={() =>
+                                                                    void handlePreview(
+                                                                        hunkSelection,
+                                                                    )
+                                                                }
+                                                                disabled={
+                                                                    projectId === null ||
+                                                                    planning ||
+                                                                    applying
+                                                                }
+                                                            >
+                                                                {t('recovery.hunksPreview')}
+                                                            </button>
+                                                        </div>
+                                                    )}
                                             </>
                                         ) : (
                                             <p className="recovery-empty">

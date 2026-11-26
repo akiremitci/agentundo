@@ -23,6 +23,7 @@ import {
     formatTargetMode,
     hasAbort,
     hasRestoreAnyway,
+    hunkSelectionFromPlan,
     isScopeReady,
     isStalePlanOutcome,
     lockLivenessHint,
@@ -30,7 +31,9 @@ import {
     RECOVERY_SCOPE_KINDS,
     reconcilePrefillWithRegistry,
     recoveryPrefillFromSearch,
+    sameHunkSelection,
     toConflictResolutions,
+    toHunkSelections,
     truncateFingerprint,
     type ApplyGate,
     type RecoveryScopeSelection,
@@ -320,7 +323,7 @@ describe('canApply', () => {
 });
 
 describe('scope kinds', () => {
-    it('offers every scope the backend supports, including operation', () => {
+    it('offers every scope the backend supports', () => {
         expect(RECOVERY_SCOPE_KINDS).toEqual([
             'project',
             'agent',
@@ -329,6 +332,15 @@ describe('scope kinds', () => {
             'task',
             'file',
             'operation',
+            'changeSet',
+            'tool',
+            'toolInstance',
+            'agentId',
+            'agentSubtree',
+            'provider',
+            'router',
+            'model',
+            'executionSegment',
         ]);
     });
 });
@@ -537,5 +549,87 @@ describe('reconcilePrefillWithRegistry', () => {
             scope: { kind: 'project', value: '' },
             droppedHandOver: false,
         });
+    });
+});
+
+describe('hunk selection helpers', () => {
+    function planFile(
+        path: string,
+        hunks: readonly { index: number; safe: boolean; selected: boolean }[],
+    ) {
+        return {
+            path,
+            action: 'restore' as const,
+            isIdempotent: false,
+            hasConflict: false,
+            conflictReason: null,
+            conflictOptions: [],
+            diffPreview: '',
+            currentHash: null,
+            targetHash: null,
+            expectedHash: null,
+            targetExecutable: false,
+            targetMode: null,
+            merge: {
+                expectedSnapshot: 'a',
+                targetSnapshot: 'b',
+                hunks: hunks.map((hunk) => ({
+                    ...hunk,
+                    header: `@@ -${hunk.index},1 +${hunk.index},1 @@`,
+                    diff: '',
+                    reason: hunk.safe ? null : 'ambiguous',
+                })),
+            },
+        };
+    }
+
+    it('reads the safe hunks the plan selected', () => {
+        const selection = hunkSelectionFromPlan({
+            files: [
+                planFile('src/a.rs', [
+                    { index: 0, safe: true, selected: true },
+                    { index: 1, safe: false, selected: false },
+                    { index: 2, safe: true, selected: false },
+                ]),
+                planFile('src/b.rs', [{ index: 0, safe: false, selected: false }]),
+            ],
+        });
+        expect(selection).toEqual({ 'src/a.rs': [0] });
+        expect(toHunkSelections(selection)).toEqual([
+            { path: 'src/a.rs', indices: [0] },
+        ]);
+    });
+
+    it('treats a changed index set as a different selection', () => {
+        expect(sameHunkSelection({ a: [0, 2] }, { a: [2, 0] })).toBe(true);
+        expect(sameHunkSelection({ a: [0, 2] }, { a: [0] })).toBe(false);
+        expect(sameHunkSelection({ a: [] }, {})).toBe(true);
+    });
+
+    it('sends the selection with both plan and apply requests', () => {
+        const planRequest = buildPlanRequest('undo', { kind: 'project', value: '' }, {
+            'src/a.rs': [1],
+        });
+        expect(planRequest.hunkSelections).toEqual([
+            { path: 'src/a.rs', indices: [1] },
+        ]);
+
+        const applyRequest = buildApplyRequest(
+            'undo',
+            { kind: 'project', value: '' },
+            { fingerprint: 'sha256:abc' },
+            {},
+            true,
+            undefined,
+            { 'src/a.rs': [1] },
+        );
+        expect(applyRequest.hunkSelections).toEqual([
+            { path: 'src/a.rs', indices: [1] },
+        ]);
+    });
+
+    it('blocks apply until a changed selection is previewed again', () => {
+        expect(canApply(gate({ hunkSelectionDirty: true }))).toBe(false);
+        expect(canApply(gate({ hunkSelectionDirty: false }))).toBe(true);
     });
 });
