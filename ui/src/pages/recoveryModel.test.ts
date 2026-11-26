@@ -115,6 +115,14 @@ describe('scope mapping', () => {
         expect(isScopeReady({ kind: 'operation', value: '7' })).toBe(true);
     });
 
+    it('requires a numeric root session for a session tree and text for a task', () => {
+        expect(isScopeReady({ kind: 'sessionTree', value: '' })).toBe(false);
+        expect(isScopeReady({ kind: 'sessionTree', value: '0' })).toBe(false);
+        expect(isScopeReady({ kind: 'sessionTree', value: '42' })).toBe(true);
+        expect(isScopeReady({ kind: 'task', value: '   ' })).toBe(false);
+        expect(isScopeReady({ kind: 'task', value: 'AG-7' })).toBe(true);
+    });
+
     it('sends numeric scopes as numbers and trims textual scopes', () => {
         expect(buildPlanRequest('undo', { kind: 'session', value: ' 42 ' })).toEqual({
             direction: 'undo',
@@ -127,6 +135,17 @@ describe('scope mapping', () => {
         expect(buildPlanRequest('undo', { kind: 'project', value: '' })).toEqual({
             direction: 'undo',
             scope: { kind: 'project' },
+        });
+    });
+
+    it('maps the camelCase session tree kind onto the backend snake_case tag', () => {
+        expect(buildPlanRequest('undo', { kind: 'sessionTree', value: ' 42 ' })).toEqual({
+            direction: 'undo',
+            scope: { kind: 'session_tree', value: 42 },
+        });
+        expect(buildPlanRequest('undo', { kind: 'task', value: ' AG-7 ' })).toEqual({
+            direction: 'undo',
+            scope: { kind: 'task', value: 'AG-7' },
         });
     });
 });
@@ -306,6 +325,8 @@ describe('scope kinds', () => {
             'project',
             'agent',
             'session',
+            'sessionTree',
+            'task',
             'file',
             'operation',
         ]);

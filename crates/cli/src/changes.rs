@@ -993,6 +993,10 @@ fn describe_selection(selection: &Selection) -> String {
         Selection::File { path } => format!("file={path}"),
         Selection::Operation { id } => format!("operation={id}"),
         Selection::ChangeSet { id } => format!("change set={id}"),
+        Selection::SessionTree { root_session_id } => {
+            format!("session tree={root_session_id}")
+        }
+        Selection::Task { task_ref } => format!("task={task_ref}"),
     }
 }
 

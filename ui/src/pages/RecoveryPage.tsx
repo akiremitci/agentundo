@@ -96,6 +96,8 @@ const SCOPE_LABEL: Readonly<Record<RecoveryScopeKind, TranslationKey>> = {
     project: 'recovery.scopeProject',
     agent: 'recovery.scopeAgent',
     session: 'recovery.scopeSession',
+    sessionTree: 'recovery.scopeSessionTree',
+    task: 'recovery.scopeTask',
     file: 'recovery.scopeFile',
     operation: 'recovery.scopeOperation',
 };
@@ -726,6 +728,39 @@ export function RecoveryPage() {
                                 </label>
                             )}
 
+                            {scopeKind === 'sessionTree' && (
+                                <label className="recovery-field">
+                                    <span>{t('recovery.sessionTreeLabel')}</span>
+                                    <select
+                                        value={scopeValue}
+                                        onChange={(event) =>
+                                            handleScopeValueChange(event.target.value)
+                                        }
+                                    >
+                                        <option value="">{t('recovery.sessionPlaceholder')}</option>
+                                        {sessions.map((session) => (
+                                            <option key={session.id} value={session.id}>
+                                                {`#${session.id} · ${session.agent ?? '—'}`}
+                                            </option>
+                                        ))}
+                                    </select>
+                                </label>
+                            )}
+
+                            {scopeKind === 'task' && (
+                                <label className="recovery-field">
+                                    <span>{t('recovery.taskRefLabel')}</span>
+                                    <input
+                                        type="text"
+                                        value={scopeValue}
+                                        placeholder={t('recovery.taskRefPlaceholder')}
+                                        onChange={(event) =>
+                                            handleScopeValueChange(event.target.value)
+                                        }
+                                    />
+                                </label>
+                            )}
+
                             {scopeKind === 'file' && (
                                 <label className="recovery-field">
                                     <span>{t('recovery.scopeFile')}</span>
@@ -794,6 +829,12 @@ export function RecoveryPage() {
                                 <p className="recovery-panel__hint">{t('recovery.noAgents')}</p>
                             )}
                         {scopeKind === 'session' &&
+                            sessions.length === 0 &&
+                            !projectLoading &&
+                            projectError === null && (
+                                <p className="recovery-panel__hint">{t('recovery.noSessions')}</p>
+                            )}
+                        {scopeKind === 'sessionTree' &&
                             sessions.length === 0 &&
                             !projectLoading &&
                             projectError === null && (
