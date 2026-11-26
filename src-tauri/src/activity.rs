@@ -18,7 +18,14 @@
 //!
 //! These commands are synchronous, like the project registry commands: the
 //! storage calls are short, bounded reads and hold no lock across IPC calls.
+//!
+//! The activity entry itself carries the change set context only: the provider
+//! and model are recorded on the operation and the task reference on the
+//! session. The page projection therefore reads those values through the public
+//! storage API for the bounded page it just loaded, instead of widening the
+//! history query or guessing a value the backend never recorded.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use agentundo_core::path::to_portable_string;
@@ -47,6 +54,24 @@ pub struct ActivityRequestDto {
     /// the screen never sends blanks, and forwarding one would turn an empty
     /// text field into a backend failure the user cannot explain.
     pub agent: Option<String>,
+    /// Restricts the history to one provider; `null` keeps every provider.
+    ///
+    /// Matching is an exact, case-sensitive comparison with the provider recorded
+    /// on the operation, after trimming. The provider lives on the operation, so
+    /// a session that switched providers keeps both values. Blank values are
+    /// treated like `agent`.
+    pub provider: Option<String>,
+    /// Restricts the history to one model; `null` keeps every model.
+    ///
+    /// Matching is an exact, case-sensitive comparison with the model recorded on
+    /// the operation, after trimming. Blank values are treated like `agent`.
+    pub model: Option<String>,
+    /// Restricts the history to one task reference; `null` keeps every task.
+    ///
+    /// The storage query scopes the comparison to the project, so two projects
+    /// that reuse one reference never merge. Blank values are treated like
+    /// `agent`.
+    pub task_ref: Option<String>,
     /// Case-sensitive substring of a project-relative file path; `null` keeps
     /// every change set. Blank values are treated like `agent`.
     ///
@@ -77,6 +102,15 @@ pub struct ActivityEntryDto {
     pub operation_id: i64,
     /// Agent recorded on the session, when the session has one.
     pub agent_name: Option<String>,
+    /// Provider recorded on the operation, when one was recorded.
+    ///
+    /// The value is forwarded exactly as stored; the screen decides how to render
+    /// it. `null` means "not recorded", never "recorded as empty".
+    pub provider: Option<String>,
+    /// Model recorded on the operation, when one was recorded.
+    pub model: Option<String>,
+    /// Task reference recorded on the session, when one was recorded.
+    pub task_ref: Option<String>,
     /// Creation time of the change set as an RFC 3339 UTC string.
     pub created_at: String,
     /// Number of files the change set touched.
@@ -89,14 +123,24 @@ pub struct ActivityEntryDto {
     pub deleted_count: usize,
 }
 
-impl From<&ActivityEntry> for ActivityEntryDto {
-    fn from(entry: &ActivityEntry) -> Self {
+impl ActivityEntryDto {
+    /// Projects one stored entry together with the tracking values recorded on
+    /// its operation and session.
+    fn from_entry(
+        entry: &ActivityEntry,
+        provider: Option<String>,
+        model: Option<String>,
+        task_ref: Option<String>,
+    ) -> Self {
         Self {
             change_set_id: entry.change_set_id().get(),
             project_id: entry.project_id().get(),
             session_id: entry.session_id().get(),
             operation_id: entry.operation_id().get(),
             agent_name: entry.agent_name().map(str::to_owned),
+            provider,
+            model,
+            task_ref,
             created_at: entry.created_at().to_rfc3339(),
             file_count: entry.file_count(),
             created_count: entry.created_count(),
@@ -114,15 +158,6 @@ pub struct ActivityPageDto {
     pub entries: Vec<ActivityEntryDto>,
     /// Number of entries matching the filters, across every page.
     pub total: u64,
-}
-
-impl From<&ActivityPage> for ActivityPageDto {
-    fn from(page: &ActivityPage) -> Self {
-        Self {
-            entries: page.entries().iter().map(ActivityEntryDto::from).collect(),
-            total: page.total(),
-        }
-    }
 }
 
 /// One changed file of a change set, as shown in the detail panel.
@@ -238,6 +273,9 @@ fn page_for(storage: &Storage, request: &ActivityRequestDto) -> Result<ActivityP
     let query = ActivityQuery {
         project_id: requested_project_id(request.project_id)?,
         agent: filter_text(request.agent.as_deref()),
+        provider: filter_text(request.provider.as_deref()),
+        model: filter_text(request.model.as_deref()),
+        task_ref: filter_text(request.task_ref.as_deref()),
         file_path: filter_text(request.file_path.as_deref()).map(PathBuf::from),
         offset: request.offset,
         limit: page_limit(request.limit),
@@ -247,7 +285,60 @@ fn page_for(storage: &Storage, request: &ActivityRequestDto) -> Result<ActivityP
         .list_activity(&query)
         .map_err(|error| format!("cannot read the activity history: {error}"))?;
 
-    Ok(ActivityPageDto::from(&page))
+    page_dto(storage, &page)
+}
+
+/// Projects one page and attaches the tracking values of every entry.
+///
+/// The history query returns the change set context only. Provider and model are
+/// read per operation and the task reference per session through the public
+/// storage API; a task reference belongs to the session, so the entries of one
+/// session share a single lookup. Both reads are primary-key lookups on a page
+/// that is already bounded by [`MAX_ACTIVITY_LIMIT`], and a failed read is
+/// reported instead of being flattened into "not recorded": an unavailable value
+/// must never be presented as a value that was never stored.
+fn page_dto(storage: &Storage, page: &ActivityPage) -> Result<ActivityPageDto, String> {
+    let changes = storage.changes();
+    let mut task_refs: BTreeMap<i64, Option<String>> = BTreeMap::new();
+    let mut entries = Vec::with_capacity(page.entries().len());
+
+    for entry in page.entries() {
+        let recorded = changes
+            .operation_model(entry.operation_id())
+            .map_err(|error| {
+                format!(
+                    "cannot read the model of operation {}: {error}",
+                    entry.operation_id().get()
+                )
+            })?;
+        let (provider, model) = recorded
+            .map(|record| (record.provider, record.model))
+            .unwrap_or((None, None));
+
+        let session_id = entry.session_id().get();
+        let task_ref = match task_refs.get(&session_id) {
+            Some(task_ref) => task_ref.clone(),
+            None => {
+                let task_ref = changes
+                    .session_tracking(entry.session_id())
+                    .map_err(|error| {
+                        format!("cannot read the tracking of session {session_id}: {error}")
+                    })?
+                    .and_then(|record| record.task_ref);
+                task_refs.insert(session_id, task_ref.clone());
+                task_ref
+            }
+        };
+
+        entries.push(ActivityEntryDto::from_entry(
+            entry, provider, model, task_ref,
+        ));
+    }
+
+    Ok(ActivityPageDto {
+        entries,
+        total: page.total(),
+    })
 }
 
 /// Reads one change set against an explicit storage handle.
@@ -397,15 +488,32 @@ mod tests {
 
         /// Records one change set for `agent` and returns its identifier.
         fn record(&mut self, agent: Option<&str>, changes: Vec<FileChange>) -> i64 {
+            self.record_tracked(agent, None, None, None, changes)
+        }
+
+        /// Records one change set together with its tracking context.
+        ///
+        /// The task reference belongs to the session and the provider/model to
+        /// the operation, exactly like the CLI records them.
+        fn record_tracked(
+            &mut self,
+            agent: Option<&str>,
+            task_ref: Option<&str>,
+            provider: Option<&str>,
+            model: Option<&str>,
+            changes: Vec<FileChange>,
+        ) -> i64 {
             let created_at = Timestamp::from_millis(self.next_millis).expect("timestamp");
             self.next_millis += 1_000;
             let project = self.project();
             let changes_repository = self.storage.changes();
             let session = changes_repository
-                .record_session(project, agent, None, created_at)
+                .record_session_with_tracking(project, agent, None, None, task_ref, created_at)
                 .expect("records the session");
             let operation = changes_repository
-                .record_operation(session, "agent", "agent", None, created_at)
+                .record_operation_with_model(
+                    session, "agent", "agent", None, provider, model, created_at,
+                )
                 .expect("records the operation");
             let change_set = ChangeSet::new(project, session, operation, created_at, changes)
                 .expect("builds the change set");
@@ -420,6 +528,9 @@ mod tests {
             ActivityRequestDto {
                 project_id: None,
                 agent: None,
+                provider: None,
+                model: None,
+                task_ref: None,
                 file_path: None,
                 offset: 0,
                 limit: 0,
@@ -497,6 +608,73 @@ mod tests {
     }
 
     #[test]
+    fn tracking_fields_are_reported_and_filterable() {
+        let mut fixture = Fixture::new("tracking");
+        let first = FileChange::created("src/a.rs", fixture.state(b"a\n", None)).expect("created");
+        fixture.record_tracked(
+            Some("codex"),
+            Some("AG-1"),
+            Some("openai"),
+            Some("gpt-5"),
+            vec![first],
+        );
+        let second = FileChange::created("src/b.rs", fixture.state(b"b\n", None)).expect("created");
+        fixture.record_tracked(
+            Some("claude"),
+            Some("AG-2"),
+            Some("anthropic"),
+            Some("opus"),
+            vec![second],
+        );
+
+        let page = page_for(&fixture.storage, &fixture.request()).expect("lists everything");
+        assert_eq!(page.total, 2);
+        // Newest first: the second record carries its own provider, model and task.
+        assert_eq!(page.entries[0].provider.as_deref(), Some("anthropic"));
+        assert_eq!(page.entries[0].model.as_deref(), Some("opus"));
+        assert_eq!(page.entries[0].task_ref.as_deref(), Some("AG-2"));
+        assert_eq!(page.entries[1].provider.as_deref(), Some("openai"));
+        assert_eq!(page.entries[1].model.as_deref(), Some("gpt-5"));
+        assert_eq!(page.entries[1].task_ref.as_deref(), Some("AG-1"));
+
+        let mut by_provider = fixture.request();
+        by_provider.provider = Some("  openai  ".to_owned());
+        let page = page_for(&fixture.storage, &by_provider).expect("filters by provider");
+        assert_eq!(page.total, 1);
+        assert_eq!(page.entries[0].model.as_deref(), Some("gpt-5"));
+
+        let mut by_model = fixture.request();
+        by_model.model = Some("  opus  ".to_owned());
+        let page = page_for(&fixture.storage, &by_model).expect("filters by model");
+        assert_eq!(page.total, 1);
+        assert_eq!(page.entries[0].task_ref.as_deref(), Some("AG-2"));
+
+        let mut by_task = fixture.request();
+        by_task.task_ref = Some("  AG-1  ".to_owned());
+        let page = page_for(&fixture.storage, &by_task).expect("filters by task");
+        assert_eq!(page.total, 1);
+        assert_eq!(page.entries[0].provider.as_deref(), Some("openai"));
+
+        let mut unknown = fixture.request();
+        unknown.task_ref = Some("AG-9".to_owned());
+        assert_eq!(
+            page_for(&fixture.storage, &unknown)
+                .expect("unknown task is empty")
+                .total,
+            0
+        );
+
+        // A record without tracking keeps explicit nulls instead of a guessed
+        // value, so the screen can tell "not recorded" from "recorded as empty".
+        let plain = FileChange::created("src/c.rs", fixture.state(b"c\n", None)).expect("created");
+        fixture.record(None, vec![plain]);
+        let page = page_for(&fixture.storage, &fixture.request()).expect("lists everything");
+        assert_eq!(page.entries[0].provider, None);
+        assert_eq!(page.entries[0].model, None);
+        assert_eq!(page.entries[0].task_ref, None);
+    }
+
+    #[test]
     fn page_can_be_advanced_without_repeating_rows() {
         let mut fixture = Fixture::new("paging");
         for index in 0..5 {
@@ -547,6 +725,9 @@ mod tests {
 
         let mut blank = fixture.request();
         blank.agent = Some("   ".to_owned());
+        blank.provider = Some(" ".to_owned());
+        blank.model = Some("  ".to_owned());
+        blank.task_ref = Some("\t".to_owned());
         blank.file_path = Some("\t".to_owned());
         let page = page_for(&fixture.storage, &blank).expect("blank filters are ignored");
         assert_eq!(page.total, 1);
@@ -697,6 +878,12 @@ mod tests {
         assert_eq!(entry["changeSetId"], change_set_id);
         assert_eq!(entry["projectId"], fixture.project_id);
         assert_eq!(entry["agentName"], "codex");
+        // Tracking is always emitted, even when it was never recorded, so the
+        // wire contract stays `string | null` and only the value is nullable.
+        assert!(entry["provider"].is_null());
+        assert!(entry["model"].is_null());
+        assert!(entry["taskRef"].is_null());
+        assert!(entry.get("task_ref").is_none());
         assert_eq!(entry["createdAt"], "1970-01-01T00:00:01.000Z");
         assert_eq!(entry["fileCount"], 3);
         assert_eq!(entry["createdCount"], 1);

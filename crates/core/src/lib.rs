@@ -16,6 +16,8 @@
 //! - [`ChangeTracker`] records before/after states of changed files.
 //! - [`ActivityQuery`] and [`ActivityPage`] describe the paginated activity
 //!   history that history screens browse.
+//! - [`ActivityStats`] aggregates that history by agent, provider, model and
+//!   task reference.
 //!
 //! Modules such as recovery and AI review depend on these contracts rather than
 //! on a concrete database, which keeps the storage engine replaceable.
@@ -35,7 +37,11 @@ pub mod snapshot;
 pub mod standards;
 pub mod tracker;
 
-pub use activity::{ActivityEntry, ActivityPage, ActivityQuery};
+pub use activity::{
+    ActivityDimension, ActivityEntry, ActivityPage, ActivityQuery, ActivityStatBucket,
+    ActivityStats,
+};
+
 pub use change::{ChangeKind, ChangeSet, DraftChangeSet, FileChange, FileState, PathState};
 pub use clock::Timestamp;
 pub use error::{CoreError, CoreResult};

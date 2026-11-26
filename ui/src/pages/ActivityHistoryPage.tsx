@@ -22,12 +22,16 @@ import {
     ACTIVITY_FILE_KIND_LABEL,
     activityCounts,
     activitySideDisplay,
+    activityTracking,
     EMPTY_ACTIVITY_FILTERS,
+    EMPTY_ACTIVITY_TEXT_FILTERS,
     hasActiveFilters,
     loadedRange,
     recoveryRouteFor,
     toActivityRequest,
+    toTextFilterPatch,
     type ActivityFilters,
+    type ActivityTextFilters,
 } from './activityModel';
 import { formatTimestamp } from './recoveryModel';
 
@@ -64,8 +68,10 @@ export function ActivityHistoryPage() {
     const [registryError, setRegistryError] = useState<string | null>(null);
 
     const [filters, setFilters] = useState<ActivityFilters>(EMPTY_ACTIVITY_FILTERS);
-    /** Raw text of the file filter, applied after the debounce delay. */
-    const [fileInput, setFileInput] = useState('');
+    /** Raw text of the debounced filters, applied after the delay. */
+    const [textInputs, setTextInputs] = useState<ActivityTextFilters>(
+        EMPTY_ACTIVITY_TEXT_FILTERS,
+    );
 
     const [entries, setEntries] = useState<readonly ActivityEntryDto[]>([]);
     const [total, setTotal] = useState(0);
@@ -179,17 +185,23 @@ export function ActivityHistoryPage() {
         void loadPage(filters);
     }, [filters, loadPage]);
 
-    // The file filter is debounced: every keystroke would otherwise issue its
-    // own query. A blank field resets the filter instead of matching nothing.
+    // The text filters are debounced as one group: every keystroke would
+    // otherwise issue its own query. A blank field resets that filter instead of
+    // matching nothing.
     useEffect(() => {
         const timer = window.setTimeout(() => {
-            const next = fileInput.trim() === '' ? null : fileInput.trim();
+            const next = toTextFilterPatch(textInputs);
             setFilters((current) =>
-                current.filePath === next ? current : { ...current, filePath: next },
+                current.filePath === next.filePath &&
+                current.provider === next.provider &&
+                current.model === next.model &&
+                current.taskRef === next.taskRef
+                    ? current
+                    : { ...current, ...next },
             );
         }, ACTIVITY_FILE_DEBOUNCE_MS);
         return () => window.clearTimeout(timer);
-    }, [fileInput]);
+    }, [textInputs]);
 
     const loadDetail = useCallback(async (changeSetId: number) => {
         const request = detailRequestRef.current + 1;
@@ -239,10 +251,10 @@ export function ActivityHistoryPage() {
     const handleProjectChange = (value: string) => {
         const next = Number(value);
         applyFilters({
+            ...filters,
             projectId: Number.isInteger(next) && next > 0 ? next : null,
             // The agent options are rescoped, so the old agent may not apply.
             agent: null,
-            filePath: filters.filePath,
         });
     };
 
@@ -250,8 +262,12 @@ export function ActivityHistoryPage() {
         applyFilters({ ...filters, agent: value === '' ? null : value });
     };
 
+    const handleTextFilterChange = (field: keyof ActivityTextFilters, value: string) => {
+        setTextInputs((current) => ({ ...current, [field]: value }));
+    };
+
     const handleResetFilters = () => {
-        setFileInput('');
+        setTextInputs(EMPTY_ACTIVITY_TEXT_FILTERS);
         applyFilters(EMPTY_ACTIVITY_FILTERS);
     };
 
@@ -394,12 +410,50 @@ export function ActivityHistoryPage() {
                     </label>
 
                     <label className="recovery-field">
+                        <span>{t('activity.filters.provider')}</span>
+                        <input
+                            type="text"
+                            value={textInputs.provider}
+                            placeholder={t('activity.providerPlaceholder')}
+                            onChange={(event) =>
+                                handleTextFilterChange('provider', event.target.value)
+                            }
+                        />
+                    </label>
+
+                    <label className="recovery-field">
+                        <span>{t('activity.filters.model')}</span>
+                        <input
+                            type="text"
+                            value={textInputs.model}
+                            placeholder={t('activity.modelPlaceholder')}
+                            onChange={(event) =>
+                                handleTextFilterChange('model', event.target.value)
+                            }
+                        />
+                    </label>
+
+                    <label className="recovery-field">
+                        <span>{t('activity.filters.taskRef')}</span>
+                        <input
+                            type="text"
+                            value={textInputs.taskRef}
+                            placeholder={t('activity.taskPlaceholder')}
+                            onChange={(event) =>
+                                handleTextFilterChange('taskRef', event.target.value)
+                            }
+                        />
+                    </label>
+
+                    <label className="recovery-field">
                         <span>{t('activity.fileLabel')}</span>
                         <input
                             type="text"
-                            value={fileInput}
+                            value={textInputs.filePath}
                             placeholder={t('activity.filePlaceholder')}
-                            onChange={(event) => setFileInput(event.target.value)}
+                            onChange={(event) =>
+                                handleTextFilterChange('filePath', event.target.value)
+                            }
                         />
                     </label>
                 </div>
@@ -456,6 +510,7 @@ export function ActivityHistoryPage() {
                         {entries.map((entry) => {
                             const selected = entry.changeSetId === selectedId;
                             const counts = activityCounts(entry);
+                            const tracking = activityTracking(entry);
                             return (
                                 <li
                                     key={entry.changeSetId}
@@ -486,6 +541,18 @@ export function ActivityHistoryPage() {
                                                     'activity.operationId',
                                                 )} #${entry.operationId}`}
                                             </span>
+                                            {tracking.length > 0 && (
+                                                <span className="activity-list__tracking">
+                                                    {tracking.map((part) => (
+                                                        <span
+                                                            key={part.key}
+                                                            className="activity-list__tracking-part"
+                                                        >
+                                                            {`${t(part.labelKey)}: ${part.value}`}
+                                                        </span>
+                                                    ))}
+                                                </span>
+                                            )}
                                         </span>
                                         <span className="activity-list__counts">
                                             {counts.length === 0 ? (

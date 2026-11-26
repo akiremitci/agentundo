@@ -83,6 +83,30 @@ impl Harness {
         (session, operation)
     }
 
+    /// Adds a session with the P3-8A tracking context (parent and task ref).
+    fn add_tracked_session(
+        &self,
+        agent: &str,
+        parent: Option<SessionId>,
+        task_ref: Option<&str>,
+    ) -> (SessionId, OperationId) {
+        let changes = self.storage.changes();
+        let session = changes
+            .record_session_with_tracking(
+                self.project_id,
+                Some(agent),
+                None,
+                parent,
+                task_ref,
+                Timestamp::now(),
+            )
+            .expect("records tracked session");
+        let operation = changes
+            .record_operation(session, "agent", "agent", None, Timestamp::now())
+            .expect("records operation");
+        (session, operation)
+    }
+
     fn write(&self, path: &str, bytes: &[u8]) {
         let full = self.root.join(path);
         if let Some(parent) = full.parent() {
@@ -671,7 +695,15 @@ fn symlink_leaf_and_ancestor_are_rejected() {
     )
     .expect("creates directory symlink");
     let ancestor_change = harness.created("src/alias/nested.txt", b"nested content", false);
-    let ancestor_id = harness.record(vec![ancestor_change], 200);
+    // An operation may own only one change set, so the second recording uses
+    // its own session and operation.
+    let (ancestor_session, ancestor_operation) = harness.add_session("codex");
+    let ancestor_id = harness.record_in(
+        ancestor_session,
+        ancestor_operation,
+        vec![ancestor_change],
+        200,
+    );
 
     let ancestor_plan = harness.plan_undo(&harness.selection(ancestor_id));
     assert!(ancestor_plan.has_conflict_for("src/alias/nested.txt"));
@@ -1939,4 +1971,232 @@ fn non_empty_overrides_disable_the_global_restore_anyway_fallback() {
     assert_eq!(history.len(), 1);
     assert_eq!(history[0].file_actions.len(), 1);
     assert_eq!(history[0].file_actions[0].path, "src/listed.txt");
+}
+
+/// Converts a core identifier to the `u64` used by selections and plans.
+fn as_u64(id: impl Into<i64>) -> u64 {
+    u64::try_from(id.into()).expect("positive identifier")
+}
+
+#[test]
+fn session_tree_scope_includes_root_and_descendant_change_sets() {
+    let harness = Harness::new();
+    let (root, root_operation) = harness.add_tracked_session("orchestrator", None, Some("AG-1"));
+    let (child, child_operation) =
+        harness.add_tracked_session("sub-agent", Some(root), Some("AG-1"));
+
+    let root_change = harness.modified("src/root.txt", b"root-before", b"root-after", false);
+    let root_change_set = harness.record_in(root, root_operation, vec![root_change], 100);
+    let child_change = harness.modified("src/child.txt", b"child-before", b"child-after", false);
+    let child_change_set = harness.record_in(child, child_operation, vec![child_change], 200);
+    harness.write("src/root.txt", b"root-after");
+    harness.write("src/child.txt", b"child-after");
+
+    let selection = Selection::SessionTree {
+        root_session_id: as_u64(root.get()),
+    };
+    let plan = harness.plan_undo(&selection);
+
+    assert_eq!(plan.selection, selection);
+    assert_eq!(
+        plan.change_set_ids,
+        vec![
+            as_u64(child_change_set.get()),
+            as_u64(root_change_set.get())
+        ]
+    );
+    assert!(plan.get_action("src/root.txt").is_some());
+    assert!(plan.get_action("src/child.txt").is_some());
+    // The preview names the resolved scope so the UI can render it.
+    assert!(plan.summary.contains("session_tree"), "{}", plan.summary);
+}
+
+#[test]
+fn session_tree_scope_of_a_foreign_root_is_empty() {
+    let harness = Harness::new();
+    let other_root = harness._temp.path().join("other-project");
+    fs::create_dir_all(&other_root).expect("other project root");
+    let other_project = harness
+        .storage
+        .projects()
+        .register(&other_root, None)
+        .expect("registers other project");
+    let other_session = harness
+        .storage
+        .changes()
+        .record_session_with_tracking(
+            other_project.id,
+            Some("foreign-agent"),
+            None,
+            None,
+            Some("AG-1"),
+            Timestamp::now(),
+        )
+        .expect("records foreign session");
+
+    // A root from another project must not resolve to this project's history.
+    let plan = harness.plan_undo(&Selection::SessionTree {
+        root_session_id: as_u64(other_session.get()),
+    });
+    assert!(plan.change_set_ids.is_empty());
+    assert!(plan.file_actions.is_empty());
+}
+
+#[test]
+fn task_scope_matches_only_sessions_with_that_task_reference() {
+    let harness = Harness::new();
+    let (task_a, operation_a) = harness.add_tracked_session("agent-a", None, Some("AG-1"));
+    let (task_b, operation_b) = harness.add_tracked_session("agent-b", None, Some("AG-2"));
+    // A descendant of task A that carries another task ref must not match AG-1:
+    // task scoping follows the recorded task, not the session tree.
+    let (task_c, operation_c) = harness.add_tracked_session("agent-c", Some(task_a), Some("AG-9"));
+
+    let change_a = harness.modified("src/a.txt", b"a-before", b"a-after", false);
+    let change_set_a = harness.record_in(task_a, operation_a, vec![change_a], 100);
+    let change_b = harness.modified("src/b.txt", b"b-before", b"b-after", false);
+    let _change_set_b = harness.record_in(task_b, operation_b, vec![change_b], 200);
+    let change_c = harness.modified("src/c.txt", b"c-before", b"c-after", false);
+    let _change_set_c = harness.record_in(task_c, operation_c, vec![change_c], 300);
+    harness.write("src/a.txt", b"a-after");
+    harness.write("src/b.txt", b"b-after");
+    harness.write("src/c.txt", b"c-after");
+
+    let selection = Selection::Task {
+        task_ref: "AG-1".to_string(),
+    };
+    let plan = harness.plan_undo(&selection);
+
+    assert_eq!(plan.selection, selection);
+    assert_eq!(plan.change_set_ids, vec![as_u64(change_set_a.get())]);
+    assert!(plan.get_action("src/a.txt").is_some());
+    assert!(plan.get_action("src/b.txt").is_none());
+    assert!(plan.get_action("src/c.txt").is_none());
+    assert!(plan.summary.contains("task"), "{}", plan.summary);
+}
+
+#[test]
+fn task_scope_never_crosses_project_boundaries() {
+    let harness = Harness::new();
+    let (own_session, own_operation) = harness.add_tracked_session("agent", None, Some("AG-1"));
+    let own_change = harness.modified("src/own.txt", b"own-before", b"own-after", false);
+    let own_change_set = harness.record_in(own_session, own_operation, vec![own_change], 100);
+
+    // The same task reference exists in another project.
+    let other_root = harness._temp.path().join("other-project");
+    fs::create_dir_all(&other_root).expect("other project root");
+    let other_project = harness
+        .storage
+        .projects()
+        .register(&other_root, None)
+        .expect("registers other project");
+    let changes = harness.storage.changes();
+    let foreign_session = changes
+        .record_session_with_tracking(
+            other_project.id,
+            Some("foreign-agent"),
+            None,
+            None,
+            Some("AG-1"),
+            Timestamp::now(),
+        )
+        .expect("records foreign session");
+    let foreign_operation = changes
+        .record_operation(foreign_session, "agent", "agent", None, Timestamp::now())
+        .expect("records foreign operation");
+    let foreign_change = harness.modified(
+        "src/foreign.txt",
+        b"foreign-before",
+        b"foreign-after",
+        false,
+    );
+    let foreign_change_set = ChangeSet::new(
+        other_project.id,
+        foreign_session,
+        foreign_operation,
+        Timestamp::from_millis(200).expect("valid timestamp"),
+        vec![foreign_change],
+    )
+    .expect("valid foreign change set");
+    let foreign_id = changes
+        .record_change_set(&foreign_change_set)
+        .expect("records foreign change set");
+
+    let plan = harness.plan_undo(&Selection::Task {
+        task_ref: "AG-1".to_string(),
+    });
+
+    assert_eq!(plan.change_set_ids, vec![as_u64(own_change_set.get())]);
+    assert!(!plan.change_set_ids.contains(&as_u64(foreign_id.get())));
+    assert!(plan.get_action("src/foreign.txt").is_none());
+}
+
+#[test]
+fn session_tree_and_task_scopes_detect_conflicts() {
+    let harness = Harness::new();
+    let (root, root_operation) = harness.add_tracked_session("orchestrator", None, Some("AG-1"));
+    let (child, child_operation) =
+        harness.add_tracked_session("sub-agent", Some(root), Some("AG-1"));
+
+    let clean = harness.modified("src/clean.txt", b"clean-before", b"clean-after", false);
+    harness.record_in(root, root_operation, vec![clean], 100);
+    let conflicted = harness.modified("src/conflict.txt", b"v1", b"v2", false);
+    harness.record_in(child, child_operation, vec![conflicted], 200);
+
+    harness.write("src/clean.txt", b"clean-after");
+    harness.write("src/conflict.txt", b"manual edit");
+
+    let selections = [
+        Selection::SessionTree {
+            root_session_id: as_u64(root.get()),
+        },
+        Selection::Task {
+            task_ref: "AG-1".to_string(),
+        },
+    ];
+
+    for selection in selections {
+        let plan = harness.plan_undo(&selection);
+        assert!(
+            plan.has_conflict_for("src/conflict.txt"),
+            "{selection:?} must report the manual edit"
+        );
+        assert!(
+            !plan.has_conflict_for("src/clean.txt"),
+            "{selection:?} must not conflict on the untouched file"
+        );
+        let action = plan
+            .get_action("src/conflict.txt")
+            .expect("conflicted file is planned");
+        assert_eq!(action.action, FileActionType::Restore);
+        assert_eq!(
+            action.expected_hash,
+            Some(ContentHash::from_bytes(b"v2").to_string())
+        );
+        assert!(action
+            .conflict_reason
+            .as_deref()
+            .expect("reason")
+            .contains("modified outside AgentUndo"));
+        let conflict = plan
+            .conflicts
+            .iter()
+            .find(|conflict| conflict.path == "src/conflict.txt")
+            .expect("conflict entry");
+        assert!(conflict.options.contains(&ConflictOption::RestoreAnyway));
+    }
+}
+
+#[test]
+fn empty_task_reference_is_rejected() {
+    let harness = Harness::new();
+    let error = harness
+        .engine
+        .plan_undo(
+            &Selection::Task {
+                task_ref: "   ".to_string(),
+            },
+            &harness.root,
+        )
+        .expect_err("an empty task reference must not resolve a scope");
+    assert!(error.to_string().contains("task reference"), "{error}");
 }

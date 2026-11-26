@@ -58,9 +58,15 @@ pub enum RecoveryDirection {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RecoveryScopeRequestDto {
-    /// `project`, `agent`, `session`, `file` or `operation`.
+    /// `project`, `agent`, `session`, `session_tree`, `task`, `file` or
+    /// `operation`.
+    ///
+    /// `session_tree` and `task` are the snake_case tags of
+    /// [`Selection::SessionTree`] and [`Selection::Task`], so the wire vocabulary
+    /// stays identical to the JSON the engine journals.
     pub kind: String,
-    /// Scope value: an agent name, a session/operation id or a file path.
+    /// Scope value: an agent name, a task reference, a session/operation id or a
+    /// file path.
     #[serde(default)]
     pub value: Option<RecoveryScopeValueDto>,
 }
@@ -176,7 +182,8 @@ pub struct RecoveryApplyRequestDto {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RecoveryScopeDto {
-    /// `project`, `agent`, `session`, `file`, `operation` or `changeSet`.
+    /// `project`, `agent`, `session`, `session_tree`, `task`, `file`,
+    /// `operation` or `changeSet`.
     pub kind: String,
     /// Text form of the scope value, when the scope has one.
     pub value: Option<String>,
@@ -806,6 +813,16 @@ fn requested_scope(scope: &RecoveryScopeRequestDto) -> Result<RequestedScope, St
             let id = required_identifier(scope, "session")?;
             Ok(RequestedScope::Selection(Selection::Session { id }))
         }
+        "session_tree" => {
+            let id = required_identifier(scope, "session tree")?;
+            Ok(RequestedScope::Selection(Selection::SessionTree {
+                root_session_id: id,
+            }))
+        }
+        "task" => {
+            let task_ref = required_text(scope, "task")?;
+            Ok(RequestedScope::Selection(Selection::Task { task_ref }))
+        }
         "file" => {
             let path = required_text(scope, "file")?;
             Ok(RequestedScope::Selection(Selection::File { path }))
@@ -815,7 +832,8 @@ fn requested_scope(scope: &RecoveryScopeRequestDto) -> Result<RequestedScope, St
             Ok(RequestedScope::Selection(Selection::Operation { id }))
         }
         other => Err(format!(
-            "unknown recovery scope {other:?}; expected project, agent, session, file or operation"
+            "unknown recovery scope {other:?}; expected project, agent, session, session_tree, \
+             task, file or operation"
         )),
     }
 }
@@ -1011,6 +1029,14 @@ fn selection_dto(selection: &Selection) -> RecoveryScopeDto {
         Selection::ChangeSet { id } => RecoveryScopeDto {
             kind: "changeSet".to_string(),
             value: Some(id.to_string()),
+        },
+        Selection::SessionTree { root_session_id } => RecoveryScopeDto {
+            kind: "session_tree".to_string(),
+            value: Some(root_session_id.to_string()),
+        },
+        Selection::Task { task_ref } => RecoveryScopeDto {
+            kind: "task".to_string(),
+            value: Some(task_ref.clone()),
         },
     }
 }
@@ -1240,6 +1266,73 @@ mod tests {
         assert_eq!(json["conflicts"][0]["options"][1], "restore_anyway");
         assert!(json.get("requested_scope").is_none());
         assert!(json["files"][0].get("is_idempotent").is_none());
+    }
+
+    #[test]
+    fn tracking_scopes_are_parsed_and_echoed() {
+        let session_tree = requested_scope(&RecoveryScopeRequestDto {
+            kind: "session_tree".to_string(),
+            value: Some(RecoveryScopeValueDto::Number(12)),
+        })
+        .expect("session tree scope");
+        assert_eq!(
+            session_tree,
+            RequestedScope::Selection(Selection::SessionTree {
+                root_session_id: 12
+            })
+        );
+
+        let task = requested_scope(&RecoveryScopeRequestDto {
+            kind: "task".to_string(),
+            value: Some(RecoveryScopeValueDto::Text("  AG-7  ".to_string())),
+        })
+        .expect("task scope");
+        assert_eq!(
+            task,
+            RequestedScope::Selection(Selection::Task {
+                task_ref: "AG-7".to_string()
+            })
+        );
+
+        // The resolved scope echoes the engine's snake_case vocabulary, so the
+        // plan panel and the journal use one set of kind names.
+        assert_eq!(
+            selection_dto(&Selection::SessionTree {
+                root_session_id: 12
+            }),
+            RecoveryScopeDto {
+                kind: "session_tree".to_string(),
+                value: Some("12".to_string()),
+            }
+        );
+        assert_eq!(
+            selection_dto(&Selection::Task {
+                task_ref: "AG-7".to_string()
+            }),
+            RecoveryScopeDto {
+                kind: "task".to_string(),
+                value: Some("AG-7".to_string()),
+            }
+        );
+
+        // A scope that cannot be resolved is refused at the boundary instead of
+        // reaching the engine with a guessed value.
+        let missing_root = requested_scope(&RecoveryScopeRequestDto {
+            kind: "session_tree".to_string(),
+            value: None,
+        })
+        .expect_err("a session tree needs a root session");
+        assert!(
+            missing_root.contains("requires an identifier"),
+            "{missing_root}"
+        );
+
+        let blank_task = requested_scope(&RecoveryScopeRequestDto {
+            kind: "task".to_string(),
+            value: Some(RecoveryScopeValueDto::Text("   ".to_string())),
+        })
+        .expect_err("a task scope needs a reference");
+        assert!(blank_task.contains("must not be empty"), "{blank_task}");
     }
 
     #[test]

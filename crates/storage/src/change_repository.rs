@@ -30,8 +30,9 @@ use std::path::Path;
 
 use agentundo_core::path::{normalize_relative, to_portable_string};
 use agentundo_core::{
-    ActivityEntry, ActivityPage, ActivityQuery, ChangeKind, ChangeSet, ChangeSetId, ContentHash,
-    FileChange, FileState, OperationId, ProjectId, SessionId, Timestamp,
+    ActivityDimension, ActivityEntry, ActivityPage, ActivityQuery, ActivityStatBucket,
+    ActivityStats, ChangeKind, ChangeSet, ChangeSetId, ContentHash, FileChange, FileState,
+    OperationId, ProjectId, SessionId, Timestamp,
 };
 use rusqlite::types::Value;
 use rusqlite::{
@@ -50,11 +51,16 @@ const FILE_CHANGE_COLUMNS: &str = "SELECT path, change_kind, before_hash, after_
 
 /// Tables one activity entry is built from.
 ///
-/// `sessions` is joined with a left join on purpose: the foreign key guarantees
-/// a session row, but a history listing must still show a change set whose
-/// session row is missing from an older or damaged database instead of silently
-/// hiding it. A missing session yields no agent name.
-const ACTIVITY_FROM: &str = " FROM change_sets cs LEFT JOIN sessions s ON s.id = cs.session_id";
+/// `sessions` and `operations` are joined with left joins on purpose: the
+/// foreign keys guarantee both rows, but a history listing must still show a
+/// change set whose owner row is missing from an older or damaged database
+/// instead of silently hiding it. A missing session yields no agent name, and a
+/// missing operation yields no provider or model, which keeps the provider and
+/// model filters from matching such an entry. Both joins are on primary keys, so
+/// they never duplicate an outer row.
+const ACTIVITY_FROM: &str = " FROM change_sets cs \
+     LEFT JOIN sessions s ON s.id = cs.session_id \
+     LEFT JOIN operations o ON o.id = cs.operation_id";
 
 /// Selected columns of one activity entry.
 ///
@@ -93,6 +99,32 @@ const ACTIVITY_COLUMNS: &str = "SELECT cs.id, cs.project_id, cs.session_id, cs.o
         FROM file_changes fc WHERE fc.change_set_id = cs.id), \
      (SELECT COUNT(CASE WHEN fc.change_kind = 'deleted' THEN 1 END) \
         FROM file_changes fc WHERE fc.change_set_id = cs.id)";
+
+/// Base of every activity statistics query.
+///
+/// One row per (operation, change set) pair, with the four grouping labels
+/// resolved once and the file count of that change set materialized. Aggregating
+/// this common base keeps the totals and the four dimensions consistent: they
+/// all describe the same matched operations, and only the `GROUP BY` differs.
+///
+/// Labels are `NULLIF(TRIM(...), '')`, so a stored value that is absent or only
+/// padding becomes `NULL`. The caller reports that as the unknown bucket instead
+/// of inventing a label.
+///
+/// The `LEFT JOIN` is required: an operation may exist without a change set, and
+/// statistics count it as an operation with zero change sets.
+const STATS_MATCHED: &str = "WITH matched AS (
+        SELECT o.id AS operation_id,
+               NULLIF(TRIM(s.agent_name), '') AS agent_label,
+               NULLIF(TRIM(o.provider), '') AS provider_label,
+               NULLIF(TRIM(o.model), '') AS model_label,
+               NULLIF(TRIM(s.task_ref), '') AS task_label,
+               cs.id AS change_set_id,
+               (SELECT COUNT(*) FROM file_changes fc WHERE fc.change_set_id = cs.id)
+                   AS file_count
+        FROM operations o
+        JOIN sessions s ON s.id = o.session_id
+        LEFT JOIN change_sets cs ON cs.operation_id = o.id";
 
 /// Highest permission bit combination a file state may record (`0o7777`).
 ///
@@ -137,11 +169,46 @@ impl SqliteChangeRepository {
     /// Names are stored verbatim: only a blank name is rejected, so a padded
     /// name keeps its padding. Readers that present or filter on the name trim
     /// it, which is why they never assume the stored value is normalized.
+    ///
+    /// This is the untracked form: the session records no parent session and no
+    /// task reference. Use [`Self::record_session_with_tracking`] when the caller
+    /// knows them.
     pub fn record_session(
         &self,
         project_id: ProjectId,
         agent_name: Option<&str>,
         external_ref: Option<&str>,
+        started_at: Timestamp,
+    ) -> StorageResult<SessionId> {
+        self.record_session_with_tracking(
+            project_id,
+            agent_name,
+            external_ref,
+            None,
+            None,
+            started_at,
+        )
+    }
+
+    /// Records the start of a session together with its tracking context.
+    ///
+    /// `parent_session_id` links a sub-agent run to the session that spawned it.
+    /// The parent must already exist and belong to `project_id`: a cross-project
+    /// link would make a session tree leak another project's history, so it is
+    /// rejected instead of stored. `task_ref` is the free-form task the session
+    /// works on.
+    ///
+    /// Both values are optional and are stored exactly as given. An absent value
+    /// stays `NULL`: the repository never derives a parent from timing or a task
+    /// from the agent name, because a guessed link would later scope undo and
+    /// preview to the wrong history.
+    pub fn record_session_with_tracking(
+        &self,
+        project_id: ProjectId,
+        agent_name: Option<&str>,
+        external_ref: Option<&str>,
+        parent_session_id: Option<SessionId>,
+        task_ref: Option<&str>,
         started_at: Timestamp,
     ) -> StorageResult<SessionId> {
         if let Some(agent_name) = agent_name {
@@ -150,17 +217,28 @@ impl SqliteChangeRepository {
         if let Some(external_ref) = external_ref {
             validate_non_empty(external_ref, "external reference")?;
         }
+        if let Some(task_ref) = task_ref {
+            validate_non_empty(task_ref, "task reference")?;
+        }
 
         self.database.with_connection(|connection| {
+            if let Some(parent) = parent_session_id {
+                ensure_parent_session(connection, project_id, parent)?;
+            }
+
             connection
                 .execute(
-                    "INSERT INTO sessions (project_id, started_at, agent_name, external_ref)
-                     VALUES (?1, ?2, ?3, ?4)",
+                    "INSERT INTO sessions
+                        (project_id, started_at, agent_name, external_ref,
+                         parent_session_id, task_ref)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                     params![
                         project_id.get(),
                         started_at.as_millis(),
                         agent_name,
-                        external_ref
+                        external_ref,
+                        parent_session_id.map(SessionId::get),
+                        task_ref
                     ],
                 )
                 .map_err(|error| {
@@ -179,6 +257,10 @@ impl SqliteChangeRepository {
     ///
     /// `kind` and `source` must be one of `agent`, `user` or `cli`. `instruction`
     /// holds the user instruction that triggered the operation, when known.
+    ///
+    /// This is the untracked form: the operation records neither a provider nor a
+    /// model. Use [`Self::record_operation_with_model`] when the caller knows
+    /// them.
     pub fn record_operation(
         &self,
         session_id: SessionId,
@@ -187,22 +269,60 @@ impl SqliteChangeRepository {
         instruction: Option<&str>,
         created_at: Timestamp,
     ) -> StorageResult<OperationId> {
+        self.record_operation_with_model(
+            session_id,
+            kind,
+            source,
+            instruction,
+            None,
+            None,
+            created_at,
+        )
+    }
+
+    /// Records a single operation together with the provider and model in use.
+    ///
+    /// Both live on the operation rather than the session because an agent may
+    /// switch model mid-session: the recorded value must describe the moment the
+    /// operation happened. A `None` value stays `NULL`, meaning "not recorded";
+    /// it is never defaulted from the provider, the agent or the previous
+    /// operation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_operation_with_model(
+        &self,
+        session_id: SessionId,
+        kind: &str,
+        source: &str,
+        instruction: Option<&str>,
+        provider: Option<&str>,
+        model: Option<&str>,
+        created_at: Timestamp,
+    ) -> StorageResult<OperationId> {
         validate_choice(kind, OPERATION_VOCABULARY, "operation kind")?;
         validate_choice(source, OPERATION_VOCABULARY, "operation source")?;
         if let Some(instruction) = instruction {
             validate_non_empty(instruction, "operation instruction")?;
         }
+        if let Some(provider) = provider {
+            validate_non_empty(provider, "provider")?;
+        }
+        if let Some(model) = model {
+            validate_non_empty(model, "model")?;
+        }
 
         self.database.with_connection(|connection| {
             connection
                 .execute(
-                    "INSERT INTO operations (session_id, kind, source, instruction, created_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    "INSERT INTO operations
+                        (session_id, kind, source, instruction, provider, model, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                     params![
                         session_id.get(),
                         kind,
                         source,
                         instruction,
+                        provider,
+                        model,
                         created_at.as_millis()
                     ],
                 )
@@ -230,6 +350,12 @@ impl SqliteChangeRepository {
     /// the step that assigns the identifier, so an existing one indicates the
     /// caller is trying to write an already persisted record. Empty change sets
     /// carry no information and are rejected as well.
+    ///
+    /// An operation records at most one change set. Recording a second one is
+    /// rejected with a [`StorageError::Conflict`] naming the operation and the
+    /// change set that already exists. The schema enforces the same rule with a
+    /// unique index, so a duplicate written by another process is still refused
+    /// instead of silently splitting one operation into two histories.
     pub fn record_change_set(&self, change_set: &ChangeSet) -> StorageResult<ChangeSetId> {
         if let Some(existing) = change_set.id() {
             return Err(StorageError::InvalidInput {
@@ -260,6 +386,7 @@ impl SqliteChangeRepository {
                 change_set.session(),
                 change_set.operation(),
             )?;
+            ensure_change_set_not_recorded(&transaction, change_set.operation())?;
             ensure_snapshots_stored(&transaction, &values)?;
 
             transaction
@@ -373,6 +500,75 @@ impl SqliteChangeRepository {
         )
     }
 
+    /// Loads the newest change sets of a session and every session below it,
+    /// newest first.
+    ///
+    /// The tree is walked through `sessions.parent_session_id`: the root session
+    /// plus every descendant, which is what an orchestrator run and all of its
+    /// sub-agents produced. Two properties matter for safety:
+    ///
+    /// - The walk is scoped to `project_id` at every step and every returned
+    ///   change set must belong to that project, so a session that points at a
+    ///   parent in another project can never leak that project's history.
+    /// - `UNION` (not `UNION ALL`) deduplicates the visited ids, so a corrupt
+    ///   parent chain that forms a cycle terminates instead of recursing until
+    ///   SQLite's limit.
+    ///
+    /// A root session that does not belong to `project_id` yields an empty list
+    /// rather than another project's tree.
+    pub fn change_sets_for_session_tree(
+        &self,
+        project_id: ProjectId,
+        root_session_id: SessionId,
+        limit: usize,
+    ) -> StorageResult<Vec<ChangeSet>> {
+        self.query_change_sets_with(
+            "WITH RECURSIVE session_tree(id) AS (
+                 SELECT id FROM sessions WHERE id = ?2 AND project_id = ?1
+                 UNION
+                 SELECT child.id FROM sessions child
+                 JOIN session_tree parent ON child.parent_session_id = parent.id
+                 WHERE child.project_id = ?1
+             )
+             SELECT cs.id, cs.project_id, cs.session_id, cs.operation_id, cs.created_at
+             FROM change_sets cs
+             JOIN session_tree tree ON tree.id = cs.session_id
+             WHERE cs.project_id = ?1
+             ORDER BY cs.created_at DESC, cs.id DESC
+             LIMIT ?3",
+            &[&project_id.get(), &root_session_id.get(), &sql_limit(limit)],
+        )
+    }
+
+    /// Loads the newest change sets recorded under a task reference, newest
+    /// first.
+    ///
+    /// Only sessions of `project_id` are considered and both the session and the
+    /// change set must belong to it, so two projects that happen to use the same
+    /// task reference never mix their histories. Every returned change set still
+    /// carries its own `session_id`, so the caller can tell which sub-session of
+    /// the task produced it.
+    ///
+    /// Matching is exact after trimming surrounding whitespace, the same rule the
+    /// activity agent filter uses, which keeps a task reference read back from a
+    /// listing usable as a filter.
+    pub fn change_sets_for_task(
+        &self,
+        project_id: ProjectId,
+        task_ref: &str,
+        limit: usize,
+    ) -> StorageResult<Vec<ChangeSet>> {
+        validate_non_empty(task_ref, "task reference")?;
+        self.query_change_sets_with(
+            "SELECT cs.id, cs.project_id, cs.session_id, cs.operation_id, cs.created_at
+             FROM change_sets cs
+             JOIN sessions s ON s.id = cs.session_id
+             WHERE cs.project_id = ?1 AND s.project_id = ?1 AND TRIM(s.task_ref) = ?2
+             ORDER BY cs.created_at DESC, cs.id DESC LIMIT ?3",
+            &[&project_id.get(), &task_ref.trim(), &sql_limit(limit)],
+        )
+    }
+
     /// Loads one page of the activity history, newest first.
     ///
     /// The query's filters are combined with `AND`; the entries are ordered by
@@ -425,6 +621,68 @@ impl SqliteChangeRepository {
             }
 
             Ok(ActivityPage::new(entries, total)?)
+        })
+    }
+
+    /// Aggregates the activity history by agent, provider, model and task.
+    ///
+    /// The scope is exactly the [`ActivityQuery`] of the history view, so a
+    /// screen that narrows the list narrows the statistics the same way. The
+    /// query's `offset` and `limit` describe a page and do not apply here;
+    /// `label_limit` bounds each dimension independently (`0` returns the totals
+    /// only), which keeps the grouping bounded without inventing a second paging
+    /// model.
+    ///
+    /// Each dimension is grouped separately: an operation contributes to one
+    /// bucket per dimension, so provider and model are counted per operation while
+    /// agent and task are counted through the operation's session. Records
+    /// without a value are collected in an explicit unknown bucket
+    /// ([`ActivityStatBucket::label`] is `None`); nothing is ever bucketed under a
+    /// guessed label. Buckets are ordered largest first, with the unknown bucket
+    /// last, and ties are broken by label for a stable report.
+    ///
+    /// The totals are computed over the same matched operations, so they agree
+    /// with the buckets without being their sum when a dimension is bounded.
+    pub fn activity_stats(
+        &self,
+        query: &ActivityQuery,
+        label_limit: usize,
+    ) -> StorageResult<ActivityStats> {
+        let filter = StatsFilter::compile(query)?;
+        let limit = sql_limit(label_limit);
+
+        self.database.with_connection(|connection| {
+            let (operation_count, change_set_count, file_count) = connection.query_row(
+                &format!(
+                    "{STATS_MATCHED}{}) \
+                     SELECT COUNT(DISTINCT operation_id), COUNT(DISTINCT change_set_id), \
+                            COALESCE(SUM(file_count), 0) \
+                     FROM matched",
+                    filter.where_clause
+                ),
+                params_from_iter(filter.params.iter()),
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                    ))
+                },
+            )?;
+
+            let mut dimensions: [Vec<ActivityStatBucket>; 4] =
+                [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+            for dimension in ActivityDimension::ALL {
+                dimensions[dimension_index(dimension)] =
+                    stats_buckets(connection, &filter, dimension, limit)?;
+            }
+
+            Ok(ActivityStats::new(
+                row_count(operation_count, "operation")?,
+                row_count(change_set_count, "change set")?,
+                row_count(file_count, "file")?,
+                dimensions,
+            ))
         })
     }
 
@@ -497,6 +755,83 @@ impl SqliteChangeRepository {
         })
     }
 
+    /// Returns the project that owns a session, when the session is known.
+    ///
+    /// Used to validate a parent session before it is linked: a parent from
+    /// another project would make a session tree span two histories. `None`
+    /// means the session does not exist.
+    pub fn session_project(&self, session_id: SessionId) -> StorageResult<Option<ProjectId>> {
+        self.database.with_connection(|connection| {
+            let project: Option<i64> = connection
+                .query_row(
+                    "SELECT project_id FROM sessions WHERE id = ?1",
+                    [session_id.get()],
+                    |row| row.get(0),
+                )
+                .optional()?;
+
+            project
+                .map(|project| {
+                    ProjectId::new(project).map_err(|error| StorageError::Corrupted {
+                        message: format!("stored session project id is invalid: {error}"),
+                    })
+                })
+                .transpose()
+        })
+    }
+
+    /// Reads the tracking context of a session, when the session is known.
+    ///
+    /// Absent values are reported as `None`, never as an empty string, so a
+    /// caller cannot mistake "not recorded" for "recorded as empty".
+    pub fn session_tracking(
+        &self,
+        session_id: SessionId,
+    ) -> StorageResult<Option<SessionTrackingRecord>> {
+        self.database.with_connection(|connection| {
+            let row: Option<(Option<i64>, Option<String>)> = connection
+                .query_row(
+                    "SELECT parent_session_id, task_ref FROM sessions WHERE id = ?1",
+                    [session_id.get()],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+
+            row.map(|(parent, task_ref)| {
+                let parent_session_id = parent
+                    .map(|parent| {
+                        SessionId::new(parent).map_err(|error| StorageError::Corrupted {
+                            message: format!("stored parent session id is invalid: {error}"),
+                        })
+                    })
+                    .transpose()?;
+                Ok(SessionTrackingRecord {
+                    parent_session_id,
+                    task_ref,
+                })
+            })
+            .transpose()
+        })
+    }
+
+    /// Reads the provider and model recorded on an operation, when it is known.
+    pub fn operation_model(
+        &self,
+        operation_id: OperationId,
+    ) -> StorageResult<Option<OperationModelRecord>> {
+        self.database.with_connection(|connection| {
+            let row: Option<(Option<String>, Option<String>)> = connection
+                .query_row(
+                    "SELECT provider, model FROM operations WHERE id = ?1",
+                    [operation_id.get()],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+
+            Ok(row.map(|(provider, model)| OperationModelRecord { provider, model }))
+        })
+    }
+
     /// Loads change sets matching the filters appended to [`CHANGE_SET_COLUMNS`].
     fn query_change_sets(
         &self,
@@ -526,6 +861,32 @@ impl SqliteChangeRepository {
                 .collect()
         })
     }
+}
+
+/// Tracking context recorded on one session.
+///
+/// Both fields are `None` when the value was never recorded. They are reported
+/// exactly as stored, without trimming, so a caller that compares them decides
+/// the normalization instead of receiving a silently rewritten value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionTrackingRecord {
+    /// Session that spawned this one, if the caller stated it.
+    pub parent_session_id: Option<SessionId>,
+    /// Free-form task reference this session works on, if the caller stated it.
+    pub task_ref: Option<String>,
+}
+
+/// Provider and model recorded on one operation.
+///
+/// Both are `None` when the caller did not state them. Because they live on the
+/// operation, every operation reports the model that was in use when it was
+/// recorded, even when the session switched models afterwards.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OperationModelRecord {
+    /// Provider in use when the operation was recorded.
+    pub provider: Option<String>,
+    /// Model in use when the operation was recorded.
+    pub model: Option<String>,
 }
 
 /// Raw column values of `change_sets`, before domain validation.
@@ -615,6 +976,27 @@ impl ActivityFilter {
             params.push(Value::Text(agent.trim().to_string()));
         }
 
+        // Provider, model and task follow the same trimmed, exact comparison as
+        // the agent name; `TRIM(NULL)` stays NULL, so a record without a value is
+        // never selected by a filter and never lumped into a label.
+        if let Some(provider) = &query.provider {
+            validate_non_empty(provider, "provider filter")?;
+            conditions.push("TRIM(o.provider) = ?".to_string());
+            params.push(Value::Text(provider.trim().to_string()));
+        }
+
+        if let Some(model) = &query.model {
+            validate_non_empty(model, "model filter")?;
+            conditions.push("TRIM(o.model) = ?".to_string());
+            params.push(Value::Text(model.trim().to_string()));
+        }
+
+        if let Some(task_ref) = &query.task_ref {
+            validate_non_empty(task_ref, "task filter")?;
+            conditions.push("TRIM(s.task_ref) = ?".to_string());
+            params.push(Value::Text(task_ref.trim().to_string()));
+        }
+
         if let Some(path) = &query.file_path {
             // `instr` is an exact, case-sensitive substring test. SQLite's
             // default `LIKE` is case-insensitive for ASCII, its case behaviour
@@ -639,6 +1021,155 @@ impl ActivityFilter {
             params,
         })
     }
+}
+
+/// Compiled `WHERE` clause and bound values of one statistics query.
+///
+/// The statistics base is `operations` joined to their session, so the
+/// conditions reference `o` and `s` instead of the change set. The same clause
+/// serves the totals and every dimension, which is what keeps the report
+/// internally consistent.
+struct StatsFilter {
+    /// Empty, or `" WHERE ..."` ready to append to [`STATS_MATCHED`].
+    where_clause: String,
+    /// Values for the `?` placeholders of the clause, in order.
+    params: Vec<Value>,
+}
+
+impl StatsFilter {
+    fn compile(query: &ActivityQuery) -> StorageResult<Self> {
+        let mut conditions = Vec::new();
+        let mut params = Vec::new();
+
+        if let Some(project_id) = query.project_id {
+            // The session's project scopes the report: operations have no project
+            // of their own, and the record flow keeps the change set of an
+            // operation in the same project as its session.
+            conditions.push("s.project_id = ?".to_string());
+            params.push(Value::Integer(project_id.get()));
+        }
+
+        if let Some(agent) = &query.agent {
+            validate_non_empty(agent, "agent filter")?;
+            conditions.push("TRIM(s.agent_name) = ?".to_string());
+            params.push(Value::Text(agent.trim().to_string()));
+        }
+
+        if let Some(provider) = &query.provider {
+            validate_non_empty(provider, "provider filter")?;
+            conditions.push("TRIM(o.provider) = ?".to_string());
+            params.push(Value::Text(provider.trim().to_string()));
+        }
+
+        if let Some(model) = &query.model {
+            validate_non_empty(model, "model filter")?;
+            conditions.push("TRIM(o.model) = ?".to_string());
+            params.push(Value::Text(model.trim().to_string()));
+        }
+
+        if let Some(task_ref) = &query.task_ref {
+            validate_non_empty(task_ref, "task filter")?;
+            conditions.push("TRIM(s.task_ref) = ?".to_string());
+            params.push(Value::Text(task_ref.trim().to_string()));
+        }
+
+        if let Some(path) = &query.file_path {
+            // A file filter restricts the report to operations that recorded a
+            // change set touching the path, which mirrors the history view.
+            conditions.push(
+                "EXISTS (SELECT 1 FROM file_changes fc \
+                  JOIN change_sets fcs ON fcs.id = fc.change_set_id \
+                  WHERE fcs.operation_id = o.id AND instr(fc.path, ?) > 0)"
+                    .to_string(),
+            );
+            params.push(Value::Text(path_fragment(path)?));
+        }
+
+        let where_clause = if conditions.is_empty() {
+            String::new()
+        } else {
+            format!(" WHERE {}", conditions.join(" AND "))
+        };
+
+        Ok(Self {
+            where_clause,
+            params,
+        })
+    }
+}
+
+/// Stable storage index of one statistics dimension.
+fn dimension_index(dimension: ActivityDimension) -> usize {
+    match dimension {
+        ActivityDimension::Agent => 0,
+        ActivityDimension::Provider => 1,
+        ActivityDimension::Model => 2,
+        ActivityDimension::Task => 3,
+    }
+}
+
+/// SQL label expression of one statistics dimension.
+fn dimension_label(dimension: ActivityDimension) -> &'static str {
+    match dimension {
+        ActivityDimension::Agent => "agent_label",
+        ActivityDimension::Provider => "provider_label",
+        ActivityDimension::Model => "model_label",
+        ActivityDimension::Task => "task_label",
+    }
+}
+
+/// Runs the grouping query of one dimension over the matched operations.
+///
+/// `COUNT(DISTINCT ...)` is deliberate: an operation without a change set
+/// contributes one row with a `NULL` change set, and a database that still holds
+/// duplicate change sets (the migration guard's fallback) must not count the same
+/// operation twice. `COALESCE(SUM(file_count), 0)` keeps a dimension without
+/// files at `0` instead of `NULL`.
+fn stats_buckets(
+    connection: &Connection,
+    filter: &StatsFilter,
+    dimension: ActivityDimension,
+    limit: i64,
+) -> StorageResult<Vec<ActivityStatBucket>> {
+    let label = dimension_label(dimension);
+    let sql = format!(
+        "{STATS_MATCHED}{}) \
+         SELECT {label} AS label, \
+                COUNT(DISTINCT operation_id) AS operation_count, \
+                COUNT(DISTINCT change_set_id) AS change_set_count, \
+                COALESCE(SUM(file_count), 0) AS file_count \
+         FROM matched \
+         GROUP BY label \
+         ORDER BY operation_count DESC, label IS NULL, \
+                  label COLLATE NOCASE ASC, label ASC \
+         LIMIT ?",
+        filter.where_clause
+    );
+
+    let mut params = filter.params.clone();
+    params.push(Value::Integer(limit));
+
+    let mut statement = connection.prepare(&sql)?;
+    let rows = statement.query_map(params_from_iter(params.iter()), |row| {
+        Ok((
+            row.get::<_, Option<String>>(0)?,
+            row.get::<_, i64>(1)?,
+            row.get::<_, i64>(2)?,
+            row.get::<_, i64>(3)?,
+        ))
+    })?;
+
+    let mut buckets = Vec::new();
+    for row in rows {
+        let (label, operation_count, change_set_count, file_count) = row?;
+        buckets.push(ActivityStatBucket::new(
+            label,
+            row_count(operation_count, "operation")?,
+            row_count(change_set_count, "change set")?,
+            row_count(file_count, "file")?,
+        )?);
+    }
+    Ok(buckets)
 }
 
 /// Raw column values of one activity row, before domain validation.
@@ -866,6 +1397,71 @@ fn ensure_owner_consistency(
     if operation_session != session_id.get() {
         return Err(StorageError::Conflict {
             message: format!("operation {operation_id} does not belong to session {session_id}"),
+        });
+    }
+
+    Ok(())
+}
+
+/// Verifies that a parent session exists and belongs to the same project.
+///
+/// The schema stores `sessions.parent_session_id` as a plain integer, so a wrong
+/// link would be accepted by SQLite. A parent from another project would make the
+/// session tree of one project include another project's history, which the
+/// preview and undo scopes later rely on, so the link is validated on write.
+fn ensure_parent_session(
+    connection: &Connection,
+    project_id: ProjectId,
+    parent_session_id: SessionId,
+) -> StorageResult<()> {
+    let parent_project: Option<i64> = connection
+        .query_row(
+            "SELECT project_id FROM sessions WHERE id = ?1",
+            [parent_session_id.get()],
+            |row| row.get(0),
+        )
+        .optional()?;
+
+    match parent_project {
+        None => Err(StorageError::NotFound {
+            entity: "parent session",
+            id: parent_session_id.to_string(),
+        }),
+        Some(parent_project) if parent_project != project_id.get() => Err(StorageError::Conflict {
+            message: format!(
+                "parent session {parent_session_id} belongs to project {parent_project}, \
+                 not to project {project_id}"
+            ),
+        }),
+        Some(_) => Ok(()),
+    }
+}
+
+/// Verifies that the operation does not already have a change set.
+///
+/// The check runs inside the write transaction, so it cannot race with another
+/// writer of this connection. The unique index from migration 007 enforces the
+/// same rule for any other writer; this check exists to report the conflict with
+/// the operation and the existing change set named, instead of a raw constraint
+/// message.
+fn ensure_change_set_not_recorded(
+    transaction: &Transaction<'_>,
+    operation_id: OperationId,
+) -> StorageResult<()> {
+    let existing: Option<i64> = transaction
+        .query_row(
+            "SELECT id FROM change_sets WHERE operation_id = ?1 ORDER BY id ASC LIMIT 1",
+            [operation_id.get()],
+            |row| row.get(0),
+        )
+        .optional()?;
+
+    if let Some(existing) = existing {
+        return Err(StorageError::Conflict {
+            message: format!(
+                "operation {operation_id} already has a change set (recorded as change set \
+                 {existing}); an operation is recorded once"
+            ),
         });
     }
 
@@ -1232,6 +1828,17 @@ mod tests {
         (session, operation)
     }
 
+    /// Records a fresh operation in `session`.
+    ///
+    /// An operation records at most one change set, so a test that records
+    /// several change sets inside one session needs a new operation for each of
+    /// them; passing the same operation twice would (correctly) be rejected.
+    fn new_operation(repository: &SqliteChangeRepository, session: SessionId) -> OperationId {
+        repository
+            .record_operation(session, "agent", "agent", None, timestamp(11))
+            .expect("records operation")
+    }
+
     /// Records a one-file change set that creates `path` with `content`.
     fn record_created_file(
         database: &Database,
@@ -1524,11 +2131,13 @@ mod tests {
             b"first",
             100,
         );
+        // An operation records at most one change set, so every additional set
+        // gets an operation of its own.
         let second = record_created_file(
             &database,
             &repository,
             session,
-            operation,
+            new_operation(&repository, session),
             "src/second.rs",
             b"second",
             200,
@@ -1537,7 +2146,7 @@ mod tests {
             &database,
             &repository,
             session,
-            operation,
+            new_operation(&repository, session),
             "src/third.rs",
             b"third",
             300,
@@ -1579,7 +2188,7 @@ mod tests {
         let mixed = ChangeSet::new(
             project_id(),
             session,
-            operation,
+            new_operation(&repository, session),
             timestamp(200),
             vec![
                 FileChange::created("src/other.rs", state(b"other", false)).expect("created"),
@@ -1594,7 +2203,7 @@ mod tests {
         let unrelated = ChangeSet::new(
             project_id(),
             session,
-            operation,
+            new_operation(&repository, session),
             timestamp(300),
             vec![
                 FileChange::created("src/unrelated.rs", state(b"unrelated", false))
@@ -1673,14 +2282,16 @@ mod tests {
     #[test]
     fn limit_bounds_every_selection() {
         let (database, repository) = repository();
-        let (session, operation) = record_session(&repository, Some("codex"));
+        let (session, _) = record_session(&repository, Some("codex"));
 
+        // Every change set needs its own operation: an operation records at most
+        // one change set.
         for index in 0..3 {
             record_created_file(
                 &database,
                 &repository,
                 session,
-                operation,
+                new_operation(&repository, session),
                 &format!("src/file{index}.rs"),
                 format!("content {index}").as_bytes(),
                 100 + i64::from(index),
@@ -1808,7 +2419,7 @@ mod tests {
             &database,
             &repository,
             session,
-            operation,
+            new_operation(&repository, session),
             "src/second.rs",
             b"second",
             200,
@@ -2011,6 +2622,15 @@ mod tests {
         }
     }
 
+    /// A statistics query scoped to one project with the usual page window.
+    fn stats_query(project: ProjectId) -> ActivityQuery {
+        ActivityQuery {
+            project_id: Some(project),
+            limit: 10,
+            ..ActivityQuery::default()
+        }
+    }
+
     #[test]
     fn activity_is_newest_first_with_stable_id_tiebreak_and_file_counts() {
         let (database, repository) = repository();
@@ -2040,7 +2660,7 @@ mod tests {
             &repository,
             project_id(),
             session,
-            operation,
+            new_operation(&repository, session),
             200,
             &["src/only.rs"],
         );
@@ -2051,7 +2671,7 @@ mod tests {
             &repository,
             project_id(),
             session,
-            operation,
+            new_operation(&repository, session),
             300,
             &["src/tie_first.rs"],
         );
@@ -2060,7 +2680,7 @@ mod tests {
             &repository,
             project_id(),
             session,
-            operation,
+            new_operation(&repository, session),
             300,
             &["src/tie_second.rs"],
         );
@@ -2078,7 +2698,15 @@ mod tests {
         let newest = &page.entries()[0];
         assert_eq!(newest.project_id(), project_id());
         assert_eq!(newest.session_id(), session);
-        assert_eq!(newest.operation_id(), operation);
+        // The entry reports the operation that recorded that change set, which
+        // is now its own operation rather than the session's first one.
+        let tie_second_operation = repository
+            .change_set(tie_second)
+            .expect("reads")
+            .expect("present")
+            .operation();
+        assert_eq!(newest.operation_id(), tie_second_operation);
+        assert_ne!(newest.operation_id(), operation);
         assert_eq!(newest.agent_name(), Some("codex"));
         assert_eq!(newest.created_at(), timestamp(300));
         assert_eq!(newest.file_count(), 1);
@@ -2274,7 +2902,7 @@ mod tests {
             &repository,
             project_id(),
             session,
-            operation,
+            new_operation(&repository, session),
             200,
             &["src/api/client.rs"],
         );
@@ -2283,7 +2911,7 @@ mod tests {
             &repository,
             project_id(),
             session,
-            operation,
+            new_operation(&repository, session),
             300,
             &["src/100%.rs"],
         );
@@ -2357,7 +2985,7 @@ mod tests {
     #[test]
     fn activity_pages_are_disjoint_complete_and_bounded() {
         let (database, repository) = repository();
-        let (session, operation) = session_in(&repository, project_id(), Some("codex"));
+        let (session, _) = session_in(&repository, project_id(), Some("codex"));
 
         let mut newest_first = Vec::new();
         for index in 0..5 {
@@ -2367,7 +2995,7 @@ mod tests {
                 &repository,
                 project_id(),
                 session,
-                operation,
+                new_operation(&repository, session),
                 100 + i64::from(index),
                 &[path.as_str()],
             ));
@@ -2611,5 +3239,844 @@ mod tests {
             .expect_err("a stored/detail kind mismatch must be reported");
         assert!(matches!(error, StorageError::Corrupted { .. }), "{error:?}");
         assert!(error.to_string().contains("stored change kind"), "{error}");
+    }
+
+    /// Records a session with an explicit tracking context.
+    fn tracked_session(
+        repository: &SqliteChangeRepository,
+        project: ProjectId,
+        agent: Option<&str>,
+        parent: Option<SessionId>,
+        task: Option<&str>,
+        started_at: i64,
+    ) -> SessionId {
+        repository
+            .record_session_with_tracking(project, agent, None, parent, task, timestamp(started_at))
+            .expect("records tracked session")
+    }
+
+    /// Records one operation together with a provider and model.
+    fn operation_with_model(
+        repository: &SqliteChangeRepository,
+        session: SessionId,
+        provider: Option<&str>,
+        model: Option<&str>,
+        created_at: i64,
+    ) -> OperationId {
+        repository
+            .record_operation_with_model(
+                session,
+                "agent",
+                "agent",
+                None,
+                provider,
+                model,
+                timestamp(created_at),
+            )
+            .expect("records operation with model")
+    }
+
+    #[test]
+    fn tracking_context_round_trips_and_absent_values_stay_null() {
+        let (_database, repository) = repository();
+
+        // A root session states a task but no parent; a child states both.
+        let root = tracked_session(
+            &repository,
+            project_id(),
+            Some("codex"),
+            None,
+            Some("AG-1"),
+            10,
+        );
+        let child = tracked_session(
+            &repository,
+            project_id(),
+            Some("codex"),
+            Some(root),
+            Some("AG-1"),
+            20,
+        );
+
+        assert_eq!(
+            repository.session_tracking(root).expect("reads root"),
+            Some(SessionTrackingRecord {
+                parent_session_id: None,
+                task_ref: Some("AG-1".to_string()),
+            })
+        );
+        assert_eq!(
+            repository.session_tracking(child).expect("reads child"),
+            Some(SessionTrackingRecord {
+                parent_session_id: Some(root),
+                task_ref: Some("AG-1".to_string()),
+            })
+        );
+        assert_eq!(
+            repository
+                .session_tracking(child)
+                .expect("reads")
+                .map(|tracking| tracking.parent_session_id),
+            Some(Some(root))
+        );
+
+        // A session recorded through the untracked entry point has no tracking
+        // context at all, and an unknown session is reported as absent.
+        let plain = repository
+            .record_session(project_id(), None, None, timestamp(30))
+            .expect("records plain session");
+        assert_eq!(
+            repository.session_tracking(plain).expect("reads plain"),
+            Some(SessionTrackingRecord {
+                parent_session_id: None,
+                task_ref: None,
+            })
+        );
+        let unknown = SessionId::new(9_999).expect("valid id");
+        assert_eq!(repository.session_tracking(unknown).expect("reads"), None);
+        assert_eq!(repository.session_project(unknown).expect("reads"), None);
+        assert_eq!(
+            repository.session_project(child).expect("reads"),
+            Some(project_id())
+        );
+
+        // The provider and model live on the operation, so a later operation in
+        // the same session can report a different model.
+        let first =
+            operation_with_model(&repository, child, Some("anthropic"), Some("claude-x"), 40);
+        let second = operation_with_model(&repository, child, Some("openai"), Some("gpt-5"), 41);
+        assert_eq!(
+            repository.operation_model(first).expect("reads first"),
+            Some(OperationModelRecord {
+                provider: Some("anthropic".to_string()),
+                model: Some("claude-x".to_string()),
+            })
+        );
+        assert_eq!(
+            repository.operation_model(second).expect("reads second"),
+            Some(OperationModelRecord {
+                provider: Some("openai".to_string()),
+                model: Some("gpt-5".to_string()),
+            })
+        );
+
+        // An operation recorded without a model reports absence, never a guess.
+        let untracked = repository
+            .record_operation(child, "agent", "agent", None, timestamp(42))
+            .expect("records untracked operation");
+        assert_eq!(
+            repository.operation_model(untracked).expect("reads"),
+            Some(OperationModelRecord {
+                provider: None,
+                model: None,
+            })
+        );
+        assert_eq!(
+            repository
+                .operation_model(OperationId::new(9_999).expect("valid id"))
+                .expect("reads"),
+            None
+        );
+    }
+
+    #[test]
+    fn tracking_context_is_validated_before_writing() {
+        let (database, repository) = repository();
+        add_project(&database, 2, "/work/other");
+        let project_two = ProjectId::new(2).expect("valid project id");
+        let foreign_parent =
+            tracked_session(&repository, project_two, Some("codex"), None, None, 10);
+
+        // Blank values are rejected: they would render as empty options and
+        // cannot be told apart from a missing value.
+        for task in ["", "   "] {
+            let error = repository
+                .record_session_with_tracking(
+                    project_id(),
+                    None,
+                    None,
+                    None,
+                    Some(task),
+                    timestamp(20),
+                )
+                .expect_err("blank task must be rejected");
+            assert!(
+                matches!(error, StorageError::InvalidInput { .. }),
+                "{error:?}"
+            );
+        }
+
+        let operation_session = tracked_session(&repository, project_id(), None, None, None, 21);
+        let blank_cases: [(Option<&str>, Option<&str>); 4] = [
+            (Some(""), None),
+            (Some("   "), None),
+            (None, Some("")),
+            (None, Some("   ")),
+        ];
+        for (provider, model) in blank_cases {
+            let error = repository
+                .record_operation_with_model(
+                    operation_session,
+                    "agent",
+                    "agent",
+                    None,
+                    provider,
+                    model,
+                    timestamp(22),
+                )
+                .expect_err("blank provider or model must be rejected");
+            assert!(
+                matches!(error, StorageError::InvalidInput { .. }),
+                "{error:?}"
+            );
+        }
+
+        // A parent must exist and belong to the same project, otherwise the
+        // session tree would reach into another project's history.
+        let error = repository
+            .record_session_with_tracking(
+                project_id(),
+                None,
+                None,
+                Some(SessionId::new(9_999).expect("valid id")),
+                None,
+                timestamp(30),
+            )
+            .expect_err("unknown parent must be rejected");
+        assert!(matches!(error, StorageError::NotFound { .. }), "{error:?}");
+
+        let error = repository
+            .record_session_with_tracking(
+                project_id(),
+                None,
+                None,
+                Some(foreign_parent),
+                None,
+                timestamp(31),
+            )
+            .expect_err("cross-project parent must be rejected");
+        assert!(matches!(error, StorageError::Conflict { .. }), "{error:?}");
+        assert!(error.to_string().contains("belongs to project"), "{error}");
+
+        // Nothing was written by the rejected calls: only the valid session and
+        // the parent recorded before the assertions exist.
+        let sessions: i64 = database
+            .with_connection(|connection| {
+                Ok(connection.query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get(0))?)
+            })
+            .expect("counts sessions");
+        assert_eq!(sessions, 2, "rejected calls must not insert a session");
+    }
+
+    #[test]
+    fn session_tree_lists_the_root_and_its_descendants_within_the_project() {
+        let (database, repository) = repository();
+        add_project(&database, 2, "/work/other");
+        let project_two = ProjectId::new(2).expect("valid project id");
+
+        // root -> child -> grandchild, plus an unrelated sibling root.
+        let root = tracked_session(
+            &repository,
+            project_id(),
+            Some("codex"),
+            None,
+            Some("AG-1"),
+            10,
+        );
+        let child = tracked_session(
+            &repository,
+            project_id(),
+            Some("codex"),
+            Some(root),
+            Some("AG-1"),
+            20,
+        );
+        let grandchild = tracked_session(
+            &repository,
+            project_id(),
+            Some("codex"),
+            Some(child),
+            Some("AG-1"),
+            30,
+        );
+        let sibling = tracked_session(&repository, project_id(), Some("codex"), None, None, 40);
+
+        let root_set = record_creates(
+            &database,
+            &repository,
+            project_id(),
+            root,
+            new_operation(&repository, root),
+            100,
+            &["src/root.rs"],
+        );
+        let child_set = record_creates(
+            &database,
+            &repository,
+            project_id(),
+            child,
+            new_operation(&repository, child),
+            200,
+            &["src/child.rs"],
+        );
+        let grandchild_set = record_creates(
+            &database,
+            &repository,
+            project_id(),
+            grandchild,
+            new_operation(&repository, grandchild),
+            300,
+            &["src/grandchild.rs"],
+        );
+        let sibling_set = record_creates(
+            &database,
+            &repository,
+            project_id(),
+            sibling,
+            new_operation(&repository, sibling),
+            400,
+            &["src/sibling.rs"],
+        );
+
+        let tree_ids = |project: ProjectId, session: SessionId, limit: usize| -> Vec<ChangeSetId> {
+            repository
+                .change_sets_for_session_tree(project, session, limit)
+                .expect("lists the session tree")
+                .iter()
+                .filter_map(ChangeSet::id)
+                .collect()
+        };
+
+        // Newest first, and the sibling root is not part of this tree.
+        assert_eq!(
+            tree_ids(project_id(), root, 10),
+            vec![grandchild_set, child_set, root_set]
+        );
+        assert!(!tree_ids(project_id(), root, 10).contains(&sibling_set));
+        assert_eq!(tree_ids(project_id(), root, 2).len(), 2);
+
+        // A root from another project yields nothing rather than this project's
+        // tree, even when its id exists.
+        assert!(tree_ids(project_two, root, 10).is_empty());
+
+        // A corrupt cross-project parent link cannot pull a session into the
+        // tree: the recursive step filters on the child's own project.
+        let foreign_session = tracked_session(&repository, project_two, None, None, None, 50);
+        let leech_set = record_creates(
+            &database,
+            &repository,
+            project_two,
+            foreign_session,
+            new_operation(&repository, foreign_session),
+            500,
+            &["src/leech.rs"],
+        );
+        database
+            .with_connection(|connection| {
+                connection.execute(
+                    "UPDATE sessions SET parent_session_id = ?1 WHERE id = ?2",
+                    params![root.get(), foreign_session.get()],
+                )?;
+                Ok(())
+            })
+            .expect("forges a cross-project parent link");
+        assert!(!tree_ids(project_id(), root, 10).contains(&leech_set));
+
+        // A parent cycle is terminated by `UNION`, which deduplicates visited
+        // ids instead of recursing forever.
+        let first = tracked_session(&repository, project_id(), None, None, None, 60);
+        let second = tracked_session(&repository, project_id(), None, Some(first), None, 61);
+        let first_set = record_creates(
+            &database,
+            &repository,
+            project_id(),
+            first,
+            new_operation(&repository, first),
+            600,
+            &["src/cycle_first.rs"],
+        );
+        let second_set = record_creates(
+            &database,
+            &repository,
+            project_id(),
+            second,
+            new_operation(&repository, second),
+            601,
+            &["src/cycle_second.rs"],
+        );
+        database
+            .with_connection(|connection| {
+                connection.execute(
+                    "UPDATE sessions SET parent_session_id = ?1 WHERE id = ?2",
+                    params![second.get(), first.get()],
+                )?;
+                Ok(())
+            })
+            .expect("forges a cycle");
+        let cycle_ids = tree_ids(project_id(), first, 10);
+        assert_eq!(cycle_ids, vec![second_set, first_set]);
+    }
+
+    #[test]
+    fn task_listing_is_isolated_per_project() {
+        let (database, repository) = repository();
+        add_project(&database, 2, "/work/other");
+        let project_two = ProjectId::new(2).expect("valid project id");
+
+        // Both projects reuse the same task reference, which must not merge.
+        let one = tracked_session(
+            &repository,
+            project_id(),
+            Some("codex"),
+            None,
+            Some("T-1"),
+            10,
+        );
+        let two = tracked_session(
+            &repository,
+            project_two,
+            Some("codex"),
+            None,
+            Some("T-1"),
+            20,
+        );
+        let one_set = record_creates(
+            &database,
+            &repository,
+            project_id(),
+            one,
+            new_operation(&repository, one),
+            100,
+            &["src/one.rs"],
+        );
+        let two_set = record_creates(
+            &database,
+            &repository,
+            project_two,
+            two,
+            new_operation(&repository, two),
+            200,
+            &["src/two.rs"],
+        );
+
+        let project_one_sets = repository
+            .change_sets_for_task(project_id(), "T-1", 10)
+            .expect("lists the task");
+        assert_eq!(
+            project_one_sets
+                .iter()
+                .filter_map(ChangeSet::id)
+                .collect::<Vec<_>>(),
+            vec![one_set]
+        );
+        // The row still names the session that produced it.
+        assert_eq!(project_one_sets[0].session(), one);
+
+        let project_two_sets = repository
+            .change_sets_for_task(project_two, " T-1 ", 10)
+            .expect("lists the task of the other project");
+        assert_eq!(
+            project_two_sets
+                .iter()
+                .filter_map(ChangeSet::id)
+                .collect::<Vec<_>>(),
+            vec![two_set]
+        );
+        assert_eq!(project_two_sets[0].session(), two);
+
+        // Unknown and blank task references select nothing or are rejected.
+        assert!(repository
+            .change_sets_for_task(project_id(), "T-2", 10)
+            .expect("lists nothing")
+            .is_empty());
+        let error = repository
+            .change_sets_for_task(project_id(), "  ", 10)
+            .expect_err("blank task must be rejected");
+        assert!(
+            matches!(error, StorageError::InvalidInput { .. }),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn statistics_group_by_agent_provider_model_and_task() {
+        let (database, repository) = repository();
+        add_project(&database, 2, "/work/other");
+        let project_two = ProjectId::new(2).expect("valid project id");
+
+        // codex / openai / gpt-5 / T-1, two files.
+        let first = tracked_session(
+            &repository,
+            project_id(),
+            Some("codex"),
+            None,
+            Some("T-1"),
+            10,
+        );
+        let first_set = record_creates(
+            &database,
+            &repository,
+            project_id(),
+            first,
+            operation_with_model(&repository, first, Some("openai"), Some("gpt-5"), 11),
+            100,
+            &["src/alpha.rs", "src/beta.rs"],
+        );
+
+        // An unknown agent, provider, model and task, one file.
+        let second = tracked_session(&repository, project_id(), None, None, None, 20);
+        let second_set = record_creates(
+            &database,
+            &repository,
+            project_id(),
+            second,
+            operation_with_model(&repository, second, None, None, 21),
+            200,
+            &["src/plain.rs"],
+        );
+
+        // codex / openai / gpt-6 / T-2, one file.
+        let third = tracked_session(
+            &repository,
+            project_id(),
+            Some("codex"),
+            None,
+            Some("T-2"),
+            30,
+        );
+        let third_set = record_creates(
+            &database,
+            &repository,
+            project_id(),
+            third,
+            operation_with_model(&repository, third, Some("openai"), Some("gpt-6"), 31),
+            300,
+            &["src/gamma.rs"],
+        );
+
+        // Noise in another project that reuses every label.
+        let foreign = tracked_session(
+            &repository,
+            project_two,
+            Some("codex"),
+            None,
+            Some("T-1"),
+            40,
+        );
+        let foreign_set = record_creates(
+            &database,
+            &repository,
+            project_two,
+            foreign,
+            operation_with_model(&repository, foreign, Some("openai"), Some("gpt-5"), 41),
+            400,
+            &["src/foreign.rs"],
+        );
+        assert!(![first_set, second_set, third_set].contains(&foreign_set));
+
+        let stats = repository
+            .activity_stats(&stats_query(project_id()), 10)
+            .expect("computes statistics");
+
+        // Totals describe the three operations of this project only.
+        assert_eq!(stats.operation_count(), 3);
+        assert_eq!(stats.change_set_count(), 3);
+        assert_eq!(stats.file_count(), 4);
+
+        let bucket = |label: Option<&str>, operations: usize, change_sets: usize, files: usize| {
+            ActivityStatBucket::new(label.map(str::to_string), operations, change_sets, files)
+                .expect("valid bucket")
+        };
+
+        // Largest first; the unknown bucket is reported as unknown and last.
+        assert_eq!(
+            stats.agents(),
+            [bucket(Some("codex"), 2, 2, 3), bucket(None, 1, 1, 1)]
+        );
+        assert_eq!(
+            stats.providers(),
+            [bucket(Some("openai"), 2, 2, 3), bucket(None, 1, 1, 1)]
+        );
+        assert_eq!(
+            stats.models(),
+            [
+                bucket(Some("gpt-5"), 1, 1, 2),
+                bucket(Some("gpt-6"), 1, 1, 1),
+                bucket(None, 1, 1, 1),
+            ]
+        );
+        assert_eq!(
+            stats.tasks(),
+            [
+                bucket(Some("T-1"), 1, 1, 2),
+                bucket(Some("T-2"), 1, 1, 1),
+                bucket(None, 1, 1, 1),
+            ]
+        );
+        assert!(stats.agents()[1].is_unknown());
+
+        // Across every project the reused task reference collects both
+        // projects' operations, which shows the isolation above is the project
+        // scope rather than a property of the label.
+        let global = repository
+            .activity_stats(&ActivityQuery::default(), 10)
+            .expect("computes global statistics");
+        assert_eq!(global.operation_count(), 4);
+        assert_eq!(global.file_count(), 5);
+        let task = global
+            .tasks()
+            .iter()
+            .find(|bucket| bucket.label() == Some("T-1"))
+            .expect("T-1 bucket");
+        assert_eq!(task.operation_count(), 2);
+    }
+
+    #[test]
+    fn two_agents_sharing_one_model_are_tracked_independently() {
+        let (database, repository) = repository();
+
+        // Two distinct agents run the same provider and model, each in its own
+        // session. Sharing a model must never merge their history: the agent
+        // lives on the session and the model on the operation, so a per-agent
+        // query and a per-model query answer different questions.
+        let codex = tracked_session(
+            &repository,
+            project_id(),
+            Some("codex"),
+            None,
+            Some("T-shared"),
+            10,
+        );
+        record_creates(
+            &database,
+            &repository,
+            project_id(),
+            codex,
+            operation_with_model(&repository, codex, Some("openai"), Some("gpt-5"), 11),
+            100,
+            &["src/codex.rs"],
+        );
+
+        let claude = tracked_session(
+            &repository,
+            project_id(),
+            Some("claude"),
+            None,
+            Some("T-shared"),
+            20,
+        );
+        record_creates(
+            &database,
+            &repository,
+            project_id(),
+            claude,
+            operation_with_model(&repository, claude, Some("openai"), Some("gpt-5"), 21),
+            200,
+            &["src/claude.rs"],
+        );
+
+        // Each agent's own listing contains only its own change set.
+        let codex_sets = repository
+            .change_sets_for_agent(project_id(), "codex", 10)
+            .expect("lists codex");
+        assert_eq!(codex_sets.len(), 1);
+        assert_eq!(codex_sets[0].session(), codex);
+
+        let claude_sets = repository
+            .change_sets_for_agent(project_id(), "claude", 10)
+            .expect("lists claude");
+        assert_eq!(claude_sets.len(), 1);
+        assert_eq!(claude_sets[0].session(), claude);
+
+        // The shared model still groups both agents' work under one model label,
+        // which is what the statistics screen reports as the model dimension.
+        let query = ActivityQuery {
+            project_id: Some(project_id()),
+            ..ActivityQuery::default()
+        };
+        let stats = repository.activity_stats(&query, 10).expect("stats");
+        assert_eq!(stats.operation_count(), 2);
+        let model = stats
+            .models()
+            .iter()
+            .find(|bucket| bucket.label() == Some("gpt-5"))
+            .expect("gpt-5 bucket");
+        assert_eq!(model.change_set_count(), 2);
+
+        // The agent dimension keeps the two apart despite the shared model.
+        let agents: Vec<_> = stats
+            .agents()
+            .iter()
+            .filter_map(|bucket| bucket.label())
+            .collect();
+        assert!(agents.contains(&"codex"));
+        assert!(agents.contains(&"claude"));
+        assert_eq!(stats.agents().len(), 2);
+    }
+
+    #[test]
+    fn statistics_respect_filters_and_label_limits() {
+        let (database, repository) = repository();
+
+        let tracked = tracked_session(
+            &repository,
+            project_id(),
+            Some("codex"),
+            None,
+            Some("T-1"),
+            10,
+        );
+        record_creates(
+            &database,
+            &repository,
+            project_id(),
+            tracked,
+            operation_with_model(&repository, tracked, Some("openai"), Some("gpt-5"), 11),
+            100,
+            &["src/alpha.rs"],
+        );
+        let other = tracked_session(
+            &repository,
+            project_id(),
+            Some("claude"),
+            None,
+            Some("T-2"),
+            20,
+        );
+        record_creates(
+            &database,
+            &repository,
+            project_id(),
+            other,
+            operation_with_model(&repository, other, Some("anthropic"), Some("claude-x"), 21),
+            200,
+            &["src/other.rs"],
+        );
+
+        // A model filter narrows both the totals and every dimension.
+        let filtered = repository
+            .activity_stats(
+                &ActivityQuery {
+                    project_id: Some(project_id()),
+                    model: Some("gpt-5".to_string()),
+                    limit: 10,
+                    ..ActivityQuery::default()
+                },
+                10,
+            )
+            .expect("computes filtered statistics");
+        assert_eq!(filtered.operation_count(), 1);
+        assert_eq!(filtered.change_set_count(), 1);
+        assert_eq!(filtered.file_count(), 1);
+        assert_eq!(filtered.agents().len(), 1);
+        assert_eq!(filtered.agents()[0].label(), Some("codex"));
+        assert_eq!(filtered.providers()[0].label(), Some("openai"));
+        assert_eq!(filtered.tasks()[0].label(), Some("T-1"));
+
+        // A file filter follows the same change sets the history lists.
+        let by_file = repository
+            .activity_stats(
+                &ActivityQuery {
+                    project_id: Some(project_id()),
+                    file_path: Some(PathBuf::from("src/other.rs")),
+                    limit: 10,
+                    ..ActivityQuery::default()
+                },
+                10,
+            )
+            .expect("computes file statistics");
+        assert_eq!(by_file.operation_count(), 1);
+        assert_eq!(by_file.agents()[0].label(), Some("claude"));
+
+        // The label limit bounds each dimension, not the totals. Both agents
+        // have one operation, so the case-insensitive label order decides.
+        let bounded = repository
+            .activity_stats(&stats_query(project_id()), 1)
+            .expect("computes bounded statistics");
+        assert_eq!(bounded.operation_count(), 2);
+        for dimension in ActivityDimension::ALL {
+            assert_eq!(bounded.buckets(dimension).len(), 1, "{dimension:?}");
+        }
+        assert_eq!(bounded.agents()[0].label(), Some("claude"));
+
+        // `0` keeps the totals only, and the query page window is ignored.
+        let totals_only = repository
+            .activity_stats(
+                &ActivityQuery {
+                    project_id: Some(project_id()),
+                    offset: 10,
+                    limit: 0,
+                    ..ActivityQuery::default()
+                },
+                0,
+            )
+            .expect("computes totals only");
+        assert_eq!(totals_only.operation_count(), 2);
+        assert_eq!(totals_only.file_count(), 2);
+        for dimension in ActivityDimension::ALL {
+            assert!(totals_only.buckets(dimension).is_empty(), "{dimension:?}");
+        }
+
+        // Blank filters are rejected, like the history listing.
+        let error = repository
+            .activity_stats(
+                &ActivityQuery {
+                    provider: Some("  ".to_string()),
+                    limit: 10,
+                    ..ActivityQuery::default()
+                },
+                10,
+            )
+            .expect_err("blank provider filter must be rejected");
+        assert!(
+            matches!(error, StorageError::InvalidInput { .. }),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn an_operation_records_at_most_one_change_set() {
+        let (database, repository) = repository();
+        let (session, operation) = record_session(&repository, Some("codex"));
+
+        let first = record_created_file(
+            &database,
+            &repository,
+            session,
+            operation,
+            "src/first.rs",
+            b"first",
+            100,
+        );
+
+        store_snapshot(&database, b"second");
+        let duplicate = ChangeSet::new(
+            project_id(),
+            session,
+            operation,
+            timestamp(200),
+            vec![FileChange::created("src/second.rs", state(b"second", false)).expect("created")],
+        )
+        .expect("valid change set");
+        let error = repository
+            .record_change_set(&duplicate)
+            .expect_err("a second change set for one operation must be rejected");
+        assert!(matches!(error, StorageError::Conflict { .. }), "{error:?}");
+        let message = error.to_string();
+        assert!(message.contains("already has a change set"), "{message}");
+        assert!(message.contains(&operation.to_string()), "{message}");
+        assert!(message.contains(&first.to_string()), "{message}");
+
+        // The rejected write left no row behind.
+        let stored: i64 = database
+            .with_connection(|connection| {
+                Ok(connection.query_row(
+                    "SELECT COUNT(*) FROM change_sets WHERE operation_id = ?1",
+                    [operation.get()],
+                    |row| row.get(0),
+                )?)
+            })
+            .expect("counts change sets");
+        assert_eq!(stored, 1);
     }
 }
