@@ -997,6 +997,9 @@ fn describe_selection(selection: &Selection) -> String {
             format!("session tree={root_session_id}")
         }
         Selection::Task { task_ref } => format!("task={task_ref}"),
+        // Every newer scope reports its stable kind; the detailed identity is
+        // already in the journal's `scope_json`.
+        other => format!("{} scope", other.kind()),
     }
 }
 

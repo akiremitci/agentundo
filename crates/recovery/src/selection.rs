@@ -67,6 +67,69 @@ pub enum Selection {
         /// Task reference recorded on sessions.
         task_ref: String,
     },
+    /// Every change set of one project.
+    Project,
+    /// Every change set attributed to one tool.
+    Tool {
+        /// Stored tool key, never a display name.
+        key: String,
+    },
+    /// Every change set of one tool instance.
+    ToolInstance {
+        /// Stored tool instance identifier.
+        id: u64,
+    },
+    /// Every change set of one agent.
+    AgentId {
+        /// Stored agent identifier.
+        id: u64,
+    },
+    /// One agent plus every sub-agent below it.
+    AgentSubtree {
+        /// Stored root agent identifier.
+        id: u64,
+    },
+    /// Every change set attributed to one provider.
+    Provider {
+        /// Stored provider name.
+        name: String,
+    },
+    /// Every change set that went through one router.
+    Router {
+        /// Stored router name.
+        name: String,
+    },
+    /// Every change set attributed to one model, optionally narrowed to a tool
+    /// or an agent so a model shared by several tools is never mixed.
+    Model {
+        /// Stored model name.
+        name: String,
+        /// Agent the model selection is narrowed to, when any.
+        agent_id: Option<u64>,
+        /// Tool key the model selection is narrowed to, when any.
+        tool: Option<String>,
+    },
+    /// Every change set of one execution segment.
+    ExecutionSegment {
+        /// Stored execution segment identifier.
+        id: u64,
+    },
+    /// One change set narrowed to a single changed file.
+    FileChange {
+        /// Change set the file belongs to.
+        change_set_id: u64,
+        /// Project-relative portable path inside that change set.
+        path: String,
+    },
+    /// Several independent selections applied as one plan.
+    ///
+    /// A change set reached through more than one entry is applied once. The
+    /// union keeps the entries as written, so `scope_json` explains exactly
+    /// what the user picked.
+    Multiple {
+        /// Selected scopes in selection order.
+        selections: Vec<Selection>,
+    },
 }
 
 impl Selection {
@@ -118,6 +181,17 @@ impl Selection {
             Self::ChangeSet { .. } => "change_set",
             Self::SessionTree { .. } => "session_tree",
             Self::Task { .. } => "task",
+            Self::Project => "project",
+            Self::Tool { .. } => "tool",
+            Self::ToolInstance { .. } => "tool_instance",
+            Self::AgentId { .. } => "agent_id",
+            Self::AgentSubtree { .. } => "agent_subtree",
+            Self::Provider { .. } => "provider",
+            Self::Router { .. } => "router",
+            Self::Model { .. } => "model",
+            Self::ExecutionSegment { .. } => "execution_segment",
+            Self::FileChange { .. } => "file_change",
+            Self::Multiple { .. } => "multiple",
         }
     }
 
@@ -169,6 +243,66 @@ impl Selection {
     /// scope is trimmed, matching how the storage query compares task
     /// references, so `" AG-1 "` and `"AG-1"` share a scope, a fingerprint and
     /// the redo history recorded under either spelling.
+    /// Returns a copy with every canonicalized field normalized.
+    fn canonical(&self) -> Self {
+        match self {
+            Self::File { .. }
+            | Self::Task { .. }
+            | Self::Tool { .. }
+            | Self::Provider { .. }
+            | Self::Router { .. }
+            | Self::Model { .. }
+            | Self::FileChange { .. }
+            | Self::Multiple { .. } => {
+                // `to_scope_json` canonicalizes and serializes; parsing it back
+                // would lose no information but allocate. Instead, apply the
+                // same rules here through a small recursion.
+                match self {
+                    Self::File { .. } => match self.normalized_file_path() {
+                        Some(path) => Self::File { path },
+                        None => self.clone(),
+                    },
+                    Self::Task { task_ref } => Self::Task {
+                        task_ref: task_ref.trim().to_string(),
+                    },
+                    Self::Tool { key } => Self::Tool {
+                        key: key.trim().to_string(),
+                    },
+                    Self::Provider { name } => Self::Provider {
+                        name: name.trim().to_string(),
+                    },
+                    Self::Router { name } => Self::Router {
+                        name: name.trim().to_string(),
+                    },
+                    Self::Model {
+                        name,
+                        agent_id,
+                        tool,
+                    } => Self::Model {
+                        name: name.trim().to_string(),
+                        agent_id: *agent_id,
+                        tool: tool.as_ref().map(|tool| tool.trim().to_string()),
+                    },
+                    Self::FileChange {
+                        change_set_id,
+                        path,
+                    } => match normalize_relative(Path::new(path)) {
+                        Ok(path) => Self::FileChange {
+                            change_set_id: *change_set_id,
+                            path: to_portable_string(&path),
+                        },
+                        Err(_) => self.clone(),
+                    },
+                    Self::Multiple { selections } => Self::Multiple {
+                        selections: selections.iter().map(Self::canonical).collect(),
+                    },
+                    _ => self.clone(),
+                }
+            }
+            _ => self.clone(),
+        }
+    }
+
     pub(crate) fn to_scope_json(&self) -> String {
         let canonical = match self {
             Self::File { .. } => match self.normalized_file_path() {
@@ -177,6 +311,37 @@ impl Selection {
             },
             Self::Task { task_ref } => Self::Task {
                 task_ref: task_ref.trim().to_string(),
+            },
+            Self::Tool { key } => Self::Tool {
+                key: key.trim().to_string(),
+            },
+            Self::Provider { name } => Self::Provider {
+                name: name.trim().to_string(),
+            },
+            Self::Router { name } => Self::Router {
+                name: name.trim().to_string(),
+            },
+            Self::Model {
+                name,
+                agent_id,
+                tool,
+            } => Self::Model {
+                name: name.trim().to_string(),
+                agent_id: *agent_id,
+                tool: tool.as_ref().map(|tool| tool.trim().to_string()),
+            },
+            Self::FileChange {
+                change_set_id,
+                path,
+            } => match normalize_relative(Path::new(path)) {
+                Ok(path) => Self::FileChange {
+                    change_set_id: *change_set_id,
+                    path: to_portable_string(&path),
+                },
+                Err(_) => self.clone(),
+            },
+            Self::Multiple { selections } => Self::Multiple {
+                selections: selections.iter().map(|entry| entry.canonical()).collect(),
             },
             _ => self.clone(),
         };
