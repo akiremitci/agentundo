@@ -75,8 +75,10 @@ Nothing is in progress. The next phase starts from the first remaining item.
    router, provider, model, execution segment, session, task, operation, change
    set, file and safely separable selections. Multi-branch selection and conflict
    preview are part of this phase. Implemented scopes, lazy hierarchy, line
-   statistics and multi-selection are documented in `docs/recovery-hierarchy.md`;
-   hunk-level merging and independent review remain open.
+   statistics, hunk level merging and partial operation persistence are
+   documented in `docs/recovery-hierarchy.md`; the 21 mandatory scenarios are
+   mapped to tests in `docs/p3-12-coverage.md`. Independent review (P312-1) and a
+   live packaged-window click-through (P312-4) remain open.
 3. **P3-13 — Live Monitoring / AI Command Center.** Real-time counters, active
    agent cards, activity graphs, tool/agent/model distribution, live event
    stream, full-screen mode and theme support. The screen animates only while

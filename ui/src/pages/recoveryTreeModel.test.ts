@@ -14,8 +14,11 @@ import {
     formatTreeLineCount,
     formatTreeRange,
     multipleScope,
+    descendantKeys,
     selectableNodeCount,
+    treeChildRequest,
     treeScopeForNode,
+    treeSelectionState,
 } from './recoveryTreeModel';
 
 function node(overrides: Partial<RecoveryTreeNodeDto>): RecoveryTreeNodeDto {
@@ -50,6 +53,7 @@ function node(overrides: Partial<RecoveryTreeNodeDto>): RecoveryTreeNodeDto {
         lastAt: null,
         undoable: true,
         redoable: false,
+        partiallyUndone: false,
         unknownAttribution: false,
         ...overrides,
     };
@@ -80,7 +84,13 @@ describe('treeScopeForNode', () => {
             treeScopeForNode(
                 node({ level: 'model', model: 'deepseek', agentId: 2, tool: 'opencode' }),
             ),
-        ).toEqual({ kind: 'model', value: 'deepseek', agentId: 2, tool: 'opencode' });
+        ).toEqual({
+            kind: 'model',
+            value: 'deepseek',
+            agentId: 2,
+            tool: 'opencode',
+            routerUnset: true,
+        });
     });
 
     it('refuses to invent an identity for an unknown node', () => {
@@ -139,5 +149,90 @@ describe('tree formatting', () => {
                 node({ level: 'tool', tool: null }),
             ]),
         ).toBe(1);
+    });
+});
+
+describe('tree selection state', () => {
+    it('distinguishes a selected branch from a selected descendant', () => {
+        const children = new Map<string, readonly { key: string }[]>([
+            ['tool:opencode', [{ key: 'agent:1' }]],
+            ['agent:1', [{ key: 'change_set:9' }]],
+        ]);
+        expect(descendantKeys('tool:opencode', children).sort()).toEqual([
+            'agent:1',
+            'change_set:9',
+        ]);
+        expect(treeSelectionState('tool:opencode', [], new Set(['tool:opencode']))).toBe(
+            'checked',
+        );
+        expect(
+            treeSelectionState(
+                'tool:opencode',
+                descendantKeys('tool:opencode', children),
+                new Set(['change_set:9']),
+            ),
+        ).toBe('partial');
+        expect(treeSelectionState('tool:opencode', [], new Set())).toBe('unchecked');
+    });
+
+    it('keeps an unreported router as its own model scope', () => {
+        const scope = treeScopeForNode(
+            node({
+                level: 'model',
+                key: 'model:deepseek',
+                tool: 'opencode',
+                provider: 'acme',
+                model: 'deepseek',
+                router: null,
+            }),
+        );
+        expect(scope).toEqual({
+            kind: 'model',
+            value: 'deepseek',
+            agentId: undefined,
+            tool: 'opencode',
+            routerUnset: true,
+        });
+    });
+});
+
+describe('treeChildRequest', () => {
+    it('sends explicit sentinels for unreported identities and forwards filters', () => {
+        const request = treeChildRequest(
+            node({
+                level: 'segment',
+                tool: 'opencode',
+                instance: null,
+                agentId: null,
+                provider: null,
+                model: 'deepseek',
+                router: null,
+                segmentId: 12,
+            }),
+            {
+                filterAgent: 'orchestrator',
+                filterRouter: 'alpha',
+                fromMs: 1_000,
+                toMs: 2_000,
+                search: 'lib',
+            },
+        );
+        expect(request).toMatchObject({
+            level: 'segment',
+            tool: 'opencode',
+            // An empty instance is a real group, not "any instance".
+            instance: '',
+            agentId: -1,
+            provider: 'unknown',
+            model: 'deepseek',
+            router: 'unknown',
+            segmentId: 12,
+            filterAgent: 'orchestrator',
+            filterRouter: 'alpha',
+            fromMs: 1_000,
+            toMs: 2_000,
+            search: 'lib',
+        });
+        expect(treeChildRequest(node({ level: 'tool', tool: null })).tool).toBe('unknown');
     });
 });

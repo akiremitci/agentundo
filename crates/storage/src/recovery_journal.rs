@@ -32,7 +32,7 @@ use crate::database::Database;
 use crate::error::{StorageError, StorageResult};
 
 const OPERATION_COLUMNS: &str = "SELECT id, project_id, kind, scope_json, status, fingerprint, \
-     target_change_set_id, redo_of, created_at, started_at, finished_at, error_message \
+     target_change_set_id, redo_of, created_at, started_at, finished_at, error_message, partial \
      FROM recovery_operations";
 
 const FILE_ACTION_COLUMNS: &str = "SELECT id, recovery_operation_id, path, action, \
@@ -273,6 +273,12 @@ pub struct RecoveryOperationRecord {
     pub finished_at: Option<Timestamp>,
     /// Failure or rollback explanation.
     pub error_message: Option<String>,
+    /// Whether only a subset of hunks was applied.
+    ///
+    /// A partial undo does not move a change set to "fully undone": the
+    /// remaining hunks are still undoable, and a redo targets exactly the
+    /// recorded hunk selection.
+    pub partial: bool,
     /// File actions of this operation, ordered by insertion.
     pub file_actions: Vec<RecoveryFileActionRecord>,
 }
@@ -325,6 +331,78 @@ impl SqliteRecoveryJournalStore {
             }
             transaction.commit()?;
             Ok(operation_id)
+        })
+    }
+
+    /// Records the hunk subset of a partial operation.
+    ///
+    /// The flag and the hunk rows are written in one transaction, so a redo can
+    /// never observe a partial operation without knowing which hunks it moved.
+    /// An empty selection is rejected: an operation that applied nothing must
+    /// stay a full (or unset) operation.
+    pub fn mark_partial(
+        &self,
+        operation_id: u64,
+        selections: &[(String, usize)],
+    ) -> StorageResult<()> {
+        if selections.is_empty() {
+            return Err(StorageError::InvalidInput {
+                message: "a partial recovery operation requires at least one hunk".to_string(),
+            });
+        }
+        let operation_id_sql = sql_id(operation_id, "recovery operation")?;
+        self.database.with_connection(|connection| {
+            let transaction =
+                Transaction::new_unchecked(connection, TransactionBehavior::Immediate)?;
+            let updated = transaction.execute(
+                "UPDATE recovery_operations SET partial = 1 WHERE id = ?1",
+                [operation_id_sql],
+            )?;
+            if updated == 0 {
+                return Err(StorageError::NotFound {
+                    entity: "recovery operation",
+                    id: operation_id.to_string(),
+                });
+            }
+            for (path, index) in selections {
+                let stored_path = normalize_action_path(path)?;
+                let index = i64::try_from(*index).map_err(|_| StorageError::InvalidInput {
+                    message: format!("hunk index {index} does not fit in storage"),
+                })?;
+                transaction.execute(
+                    "INSERT OR IGNORE INTO recovery_hunk_selections
+                        (recovery_operation_id, path, hunk_index)
+                     VALUES (?1, ?2, ?3)",
+                    params![operation_id_sql, stored_path, index],
+                )?;
+            }
+            transaction.commit()?;
+            Ok(())
+        })
+    }
+
+    /// Returns the recorded hunk selection of an operation, ordered by path and
+    /// index.
+    pub fn hunk_selections(&self, operation_id: u64) -> StorageResult<Vec<(String, usize)>> {
+        let operation_id_sql = sql_id(operation_id, "recovery operation")?;
+        self.database.with_connection(|connection| {
+            let mut statement = connection.prepare(
+                "SELECT path, hunk_index FROM recovery_hunk_selections
+                 WHERE recovery_operation_id = ?1
+                 ORDER BY path, hunk_index",
+            )?;
+            let rows = statement.query_map([operation_id_sql], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })?;
+            let mut selections = Vec::new();
+            for row in rows {
+                let (path, index) = row?;
+                let index = usize::try_from(index).map_err(|_| StorageError::Corrupted {
+                    message: format!("stored hunk index is negative: {index}"),
+                })?;
+                selections.push((path, index));
+            }
+            Ok(selections)
         })
     }
 
@@ -498,6 +576,7 @@ struct OperationRow {
     started_at: Option<i64>,
     finished_at: Option<i64>,
     error_message: Option<String>,
+    partial: i64,
 }
 
 impl OperationRow {
@@ -515,6 +594,7 @@ impl OperationRow {
             started_at: row.get(9)?,
             finished_at: row.get(10)?,
             error_message: row.get(11)?,
+            partial: row.get(12)?,
         })
     }
 }
@@ -688,6 +768,7 @@ fn operation_from_row(row: OperationRow) -> StorageResult<RecoveryOperationRecor
         started_at: stored_timestamp(row.started_at, "recovery operation started_at")?,
         finished_at: stored_timestamp(row.finished_at, "recovery operation finished_at")?,
         error_message: row.error_message,
+        partial: row.partial != 0,
         file_actions: Vec::new(),
     })
 }

@@ -140,6 +140,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   [docs/integration-architecture.md](docs/integration-architecture.md). Concrete
   tool adapters are P3-11 and do not exist yet.
 
+#### Hierarchical tracking and hunk level recovery
+
+- Lazy tracking tree over tool, agent, provider/model/router, execution segment
+  and change set, with line statistics, explicit `unknown` groups and paginated
+  change set leaves.
+- Identity based recovery scopes for the whole hierarchy plus `Multiple`, which
+  deduplicates a change set reached through several selections.
+- Hunk level merge for a drifted file: only hunks with a unique exact anchor and
+  non-overlapping ranges are applied, every untouched byte is preserved, and
+  binary or missing-snapshot files fall back to the existing file conflict.
+- Hunk selection in the recovery plan and screen, with unsafe hunks disabled and
+  their reason shown. Apply rebuilds the same selection, so the fingerprint
+  still binds the written bytes to the reviewed preview.
+- Partial operations are journaled with their exact hunk selection (migration
+  013). A change set stays undoable after a partial undo and is reported as
+  partially undone; a redo replays exactly the recorded hunks.
+- Explicit `router IS NULL` narrowing for the unknown router, both in the
+  recovery scope and the tree filter, and a stable "no execution segment" group
+  for records without a segment.
+
 ### Changed
 
 - Standards scanning evaluates only the rules the assigned profile declares and
@@ -156,6 +176,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   never opted into.
 - `duplicate_profile` honours an optional copy name, validating it before any
   write and falling back to the source name when absent.
+- The unknown router no longer widens a model or tree scope to every router of
+  the model; it is filtered as its own group.
+- The tracking tree no longer fails at the segment level for change sets
+  recorded without an execution segment; they share an explicit "no segment"
+  group instead of a NULL group key.
 - The desktop build and dev hooks no longer fail with a missing
   `ui/ui/package.json`; the Tauri hooks run with the UI directory as their
   working directory.

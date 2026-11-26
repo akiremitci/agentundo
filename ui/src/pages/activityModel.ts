@@ -284,12 +284,18 @@ export function activitySideDisplay(
  * and the user still has to preview a plan explicitly.
  */
 export function recoveryRouteFor(
-    entry: Pick<ActivityEntryDto, 'projectId' | 'sessionId'>,
+    entry: Pick<ActivityEntryDto, 'projectId' | 'sessionId' | 'changeSetId'>,
 ): string {
-    const params = new URLSearchParams({
-        project: String(entry.projectId),
-        scope: 'session',
-        value: String(entry.sessionId),
-    });
+    // A change set is the most precise identifier both screens share. The
+    // session stays as a fallback for an entry whose change set is unknown, so
+    // the hand-over is never wider than the record the user came from.
+    const params = new URLSearchParams({ project: String(entry.projectId) });
+    if (Number.isSafeInteger(entry.changeSetId) && entry.changeSetId > 0) {
+        params.set('scope', 'change_set');
+        params.set('value', String(entry.changeSetId));
+    } else {
+        params.set('scope', 'session');
+        params.set('value', String(entry.sessionId));
+    }
     return `/recovery?${params.toString()}`;
 }

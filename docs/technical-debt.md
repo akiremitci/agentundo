@@ -497,9 +497,9 @@ checked directly. The rows below are the residual findings.
 | ID | Severity | Status | Finding |
 | --- | --- | --- | --- |
 | P312-1 | MAJOR (process gap) | OPEN | No independent reviewer is available in this environment, so P3-12 is unaudited by a read-only reviewer and is **not** reported as independently reviewed. Exit: independent reviewer pass over the P3-12 range. |
-| P312-2 | MINOR | OPEN | Hunk-level safety is conservative: a file whose current content differs from the recorded revision in any way is a conflict and is kept. A "same file, different lines" merge is not offered automatically. Exit: implement and verify a hunk-level merge that proves every untouched region is preserved before offering it. |
-| P312-3 | NIT | OPEN | The tree narrows a router scope only when a router was reported. A node recorded without a router descends with the router filter omitted, so it may include rows from other routers of the same model. The change set ids stay correct for the model; the narrowing is what is loose. Exit: pass an explicit "not reported" sentinel and filter `router IS NULL`. |
-| P312-4 | NIT | OPEN | The recovery tree is exercised by storage and recovery integration tests but not by a live Tauri window interaction; the macOS runtime check covers planning/applying through the engine. Exit: click-through verification of expand, search and multi-select in the packaged app. |
+| P312-2 | MINOR | CLOSED | Fixed after the first P3-12 delivery: `crates/diff` evaluates every hunk (unique exact anchor, no overlap) and `crates/recovery` applies only the safe, selected hunks. `crates/recovery/tests/hunk_merge.rs` proves the untouched regions, another agent's lines and a manual edit stay byte for byte, and the plan fingerprint covers the merged content. |
+| P312-3 | NIT | CLOSED | Fixed: the tree sends `unknown` for an unreported identity, `ScopeQuery`/`HierarchyFilter` translate it to `IS NULL`, and a model scope carries `routerUnset` (mutually exclusive with a router name). Verified by `an_unknown_router_scope_filters_with_is_null_instead_of_widening`, `a_model_scope_can_be_narrowed_to_a_router` and `tree_filters_narrow_by_identity_router_and_date`. |
+| P312-4 | NIT | OPEN | The recovery tree is exercised by storage, recovery and UI helper tests but not by a live Tauri window interaction; the macOS runtime check covers planning/applying through the engine. Exit: click-through verification of expand, search, hunk selection and multi-select in the packaged app. |
 
 ### Carried forward to P3-16 (not closed by P3-12)
 

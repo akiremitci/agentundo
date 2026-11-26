@@ -83,6 +83,10 @@ pub struct HierarchyParent {
 /// Narrowing applied to every level.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HierarchyFilter {
+    /// Only change sets of one effective tool.
+    pub tool: Option<String>,
+    /// Only change sets of one effective agent name.
+    pub agent: Option<String>,
     /// Only change sets whose effective provider matches.
     pub provider: Option<String>,
     /// Only change sets whose effective model matches.
@@ -116,6 +120,11 @@ pub struct ScopeQuery {
     pub provider: Option<String>,
     /// Effective router.
     pub router: Option<String>,
+    /// Whether the query selects only records without a router.
+    ///
+    /// An unknown router is its own scope. Treating it as "any router" would
+    /// pull unrelated change sets into a recovery plan.
+    pub router_unset: bool,
     /// Effective model.
     pub model: Option<String>,
     /// Execution segment id.
@@ -144,6 +153,11 @@ impl ScopeQuery {
                     message: format!("{name} scope must not be blank"),
                 });
             }
+        }
+        if self.router_unset && self.router.is_some() {
+            return Err(StorageError::InvalidInput {
+                message: "a router scope cannot be both set and unset".to_string(),
+            });
         }
         if self
             .path
@@ -221,6 +235,11 @@ pub struct HierarchyNode {
     pub undoable: bool,
     /// Whether an applied undo targeted this change set and a redo can run.
     pub redoable: bool,
+    /// Whether the newest applied undo moved only some recorded hunks.
+    ///
+    /// A partial undo leaves the change set undoable; it must never be shown as
+    /// fully undone.
+    pub partially_undone: bool,
     /// Whether the node groups an identity the tool did not report.
     pub unknown_attribution: bool,
 }
@@ -407,8 +426,11 @@ impl SqliteHierarchyRepository {
     ) -> StorageResult<HierarchyPage> {
         let filter = query.filter_sql(false);
         let sql = format!(
-            "{} SELECT attributed.segment_id AS group_key,
-                    'Segment ' || COALESCE(es.ordinal, 0) AS label,
+            "{} SELECT COALESCE(attributed.segment_id, -1) AS group_key,
+                    CASE
+                        WHEN attributed.segment_id IS NULL THEN 'No execution segment'
+                        ELSE 'Segment ' || COALESCE(es.ordinal, 0)
+                    END AS label,
                     tool_key, tool_display, instance_key,
                     attributed.agent_id, agent_name, agent_kind, parent_agent_id,
                     attributed.provider, attributed.model, attributed.router,
@@ -427,7 +449,7 @@ impl SqliteHierarchyRepository {
              LEFT JOIN file_changes fc ON fc.change_set_id = attributed.change_set_id
              {filter}
              GROUP BY attributed.segment_id, es.ordinal, attributed.session_id, attributed.task_ref
-             ORDER BY MAX(attributed.created_at) DESC, attributed.segment_id DESC
+             ORDER BY MAX(attributed.created_at) DESC, group_key DESC
              LIMIT ? OFFSET ?",
             attributed_cte()
         );
@@ -475,10 +497,12 @@ impl SqliteHierarchyRepository {
                     SUM(COALESCE(fc.deletions, 0)),
                     SUM(CASE WHEN fc.insertions IS NULL THEN 1 ELSE 0 END),
                     MIN(attributed.created_at), MAX(attributed.created_at),
-                    COALESCE(undone.redo_of, 0), COALESCE(undone.applied, 0)
+                    COALESCE(undone.redo_of, 0), COALESCE(undone.applied, 0),
+                    COALESCE(undone.partial, 0)
              FROM attributed
              LEFT JOIN file_changes fc ON fc.change_set_id = attributed.change_set_id
-             LEFT JOIN (SELECT target_change_set_id, COUNT(*) AS redo_of, 1 AS applied
+             LEFT JOIN (SELECT target_change_set_id, COUNT(*) AS redo_of, 1 AS applied,
+                               MAX(partial) AS partial
                         FROM recovery_operations
                         WHERE kind = 'undo' AND status = 'applied'
                           AND target_change_set_id IS NOT NULL
@@ -496,7 +520,7 @@ impl SqliteHierarchyRepository {
         let mut nodes = collect(connection, &sql, &query.values, map_change_set)?;
         for node in &mut nodes {
             node.recompute_unknown();
-            node.undoable = !node.redoable;
+            node.undoable = !node.redoable || node.partially_undone;
         }
         Ok(HierarchyPage { nodes, total })
     }
@@ -612,17 +636,45 @@ impl Query {
         if !self.scope_sql.is_empty() {
             clauses.push(self.scope_sql.trim_start_matches(" WHERE ").to_string());
         }
+        if let Some(tool) = &self.filter.tool {
+            if tool == UNKNOWN {
+                clauses.push("attributed.tool_key IS NULL".to_string());
+            } else {
+                clauses.push("attributed.tool_key = ?".to_string());
+                self.values.push(Value::Text(tool.clone()));
+            }
+        }
+        if let Some(agent) = &self.filter.agent {
+            if agent == UNKNOWN {
+                clauses.push("attributed.agent_name IS NULL".to_string());
+            } else {
+                clauses.push("attributed.agent_name = ?".to_string());
+                self.values.push(Value::Text(agent.clone()));
+            }
+        }
         if let Some(provider) = &self.filter.provider {
-            clauses.push("attributed.provider = ?".to_string());
-            self.values.push(Value::Text(provider.clone()));
+            if provider == UNKNOWN {
+                clauses.push("attributed.provider IS NULL".to_string());
+            } else {
+                clauses.push("attributed.provider = ?".to_string());
+                self.values.push(Value::Text(provider.clone()));
+            }
         }
         if let Some(model) = &self.filter.model {
-            clauses.push("attributed.model = ?".to_string());
-            self.values.push(Value::Text(model.clone()));
+            if model == UNKNOWN {
+                clauses.push("attributed.model IS NULL".to_string());
+            } else {
+                clauses.push("attributed.model = ?".to_string());
+                self.values.push(Value::Text(model.clone()));
+            }
         }
         if let Some(router) = &self.filter.router {
-            clauses.push("attributed.router = ?".to_string());
-            self.values.push(Value::Text(router.clone()));
+            if router == UNKNOWN {
+                clauses.push("attributed.router IS NULL".to_string());
+            } else {
+                clauses.push("attributed.router = ?".to_string());
+                self.values.push(Value::Text(router.clone()));
+            }
         }
         if let Some(from) = self.filter.from_ms {
             clauses.push("attributed.created_at >= ?".to_string());
@@ -766,6 +818,7 @@ fn map_tool(row: &Row<'_>) -> rusqlite::Result<HierarchyNode> {
         last_at: row.get(13)?,
         undoable: true,
         redoable: false,
+        partially_undone: false,
         unknown_attribution: false,
     })
 }
@@ -807,6 +860,7 @@ fn map_agent(row: &Row<'_>) -> rusqlite::Result<HierarchyNode> {
         last_at: row.get(18)?,
         undoable: true,
         redoable: false,
+        partially_undone: false,
         unknown_attribution: false,
     })
 }
@@ -850,6 +904,7 @@ fn map_model(row: &Row<'_>) -> rusqlite::Result<HierarchyNode> {
         last_at: row.get(21)?,
         undoable: true,
         redoable: false,
+        partially_undone: false,
         unknown_attribution: false,
     })
 }
@@ -886,6 +941,7 @@ fn map_segment(row: &Row<'_>) -> rusqlite::Result<HierarchyNode> {
         last_at: row.get(25)?,
         undoable: true,
         redoable: false,
+        partially_undone: false,
         unknown_attribution: false,
     })
 }
@@ -893,6 +949,7 @@ fn map_segment(row: &Row<'_>) -> rusqlite::Result<HierarchyNode> {
 fn map_change_set(row: &Row<'_>) -> rusqlite::Result<HierarchyNode> {
     let redo_of: i64 = row.get(27)?;
     let applied: i64 = row.get(28)?;
+    let partial: i64 = row.get(29)?;
     Ok(HierarchyNode {
         key: format!("change_set:{}", row.get::<_, i64>(0)?),
         level: HierarchyLevel::ChangeSets,
@@ -922,8 +979,9 @@ fn map_change_set(row: &Row<'_>) -> rusqlite::Result<HierarchyNode> {
         line_stats_complete: number(row, 24)? == 0,
         first_at: row.get(25)?,
         last_at: row.get(26)?,
-        undoable: applied == 0,
+        undoable: applied == 0 || partial > 0,
         redoable: applied > 0 && redo_of > 0,
+        partially_undone: partial > 0,
         unknown_attribution: false,
     })
 }

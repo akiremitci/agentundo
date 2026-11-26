@@ -59,6 +59,47 @@ pub struct FileAction {
     pub target_mode: Option<u32>,
     /// Whether the file already is in its target state.
     pub is_idempotent: bool,
+    /// Hunk level merge that produced the target content, when the recorded
+    /// state no longer matches the file exactly and some hunks still apply.
+    ///
+    /// A merged action restores only the selected hunks; every other line on
+    /// disk stays exactly as it is, which is what keeps another agent's or a
+    /// user's edit in the same file. The target hash already reflects the
+    /// selected hunks, so the plan fingerprint binds the reviewed selection.
+    #[serde(default)]
+    pub merge: Option<HunkMerge>,
+}
+
+/// One selectable hunk of a hunk level merge.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HunkChoice {
+    /// Index of the hunk in the recorded before/after diff.
+    pub index: u32,
+    /// Unified header such as `@@ -4,3 +4,4 @@`.
+    pub header: String,
+    /// Unified diff body of this hunk only.
+    pub diff: String,
+    /// Whether this hunk is part of the restored target.
+    pub selected: bool,
+    /// Whether the hunk can be located exactly and does not overlap another.
+    pub safe: bool,
+    /// Why the hunk cannot be selected; `None` when it is safe.
+    pub reason: Option<String>,
+}
+
+/// How hunk level selection narrowed one file.
+///
+/// The file's `target_hash` is the hash of the merged content, not of a stored
+/// snapshot, so apply recomputes the merge and refuses any result whose hash
+/// differs from the reviewed one.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HunkMerge {
+    /// Snapshot hash of the recorded state the file was expected to be in.
+    pub expected_snapshot: String,
+    /// Snapshot hash of the recorded state the operation moves the file to.
+    pub target_snapshot: String,
+    /// Every recorded hunk with its safety and selection state.
+    pub hunks: Vec<HunkChoice>,
 }
 
 /// The kind of action planned for a file.

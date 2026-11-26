@@ -99,6 +99,8 @@ pub enum Selection {
         /// Stored router name.
         name: String,
     },
+    /// Every change set whose router was never reported.
+    RouterUnknown,
     /// Every change set attributed to one model, optionally narrowed to a tool
     /// or an agent so a model shared by several tools is never mixed.
     Model {
@@ -108,6 +110,15 @@ pub enum Selection {
         agent_id: Option<u64>,
         /// Tool key the model selection is narrowed to, when any.
         tool: Option<String>,
+        /// Router the selection is narrowed to, when one was reported.
+        #[serde(default)]
+        router: Option<String>,
+        /// Whether the selection is narrowed to records without a router.
+        ///
+        /// This is mutually exclusive with `router`; an unreported router is a
+        /// real group, not "any router", so it must never widen the scope.
+        #[serde(default)]
+        router_unset: bool,
     },
     /// Every change set of one execution segment.
     ExecutionSegment {
@@ -188,6 +199,7 @@ impl Selection {
             Self::AgentSubtree { .. } => "agent_subtree",
             Self::Provider { .. } => "provider",
             Self::Router { .. } => "router",
+            Self::RouterUnknown => "router_unknown",
             Self::Model { .. } => "model",
             Self::ExecutionSegment { .. } => "execution_segment",
             Self::FileChange { .. } => "file_change",
@@ -251,6 +263,7 @@ impl Selection {
             | Self::Tool { .. }
             | Self::Provider { .. }
             | Self::Router { .. }
+            | Self::RouterUnknown
             | Self::Model { .. }
             | Self::FileChange { .. }
             | Self::Multiple { .. } => {
@@ -278,10 +291,14 @@ impl Selection {
                         name,
                         agent_id,
                         tool,
+                        router,
+                        router_unset,
                     } => Self::Model {
                         name: name.trim().to_string(),
                         agent_id: *agent_id,
                         tool: tool.as_ref().map(|tool| tool.trim().to_string()),
+                        router: router.as_ref().map(|router| router.trim().to_string()),
+                        router_unset: *router_unset,
                     },
                     Self::FileChange {
                         change_set_id,
@@ -325,10 +342,14 @@ impl Selection {
                 name,
                 agent_id,
                 tool,
+                router,
+                router_unset,
             } => Self::Model {
                 name: name.trim().to_string(),
                 agent_id: *agent_id,
                 tool: tool.as_ref().map(|tool| tool.trim().to_string()),
+                router: router.as_ref().map(|router| router.trim().to_string()),
+                router_unset: *router_unset,
             },
             Self::FileChange {
                 change_set_id,

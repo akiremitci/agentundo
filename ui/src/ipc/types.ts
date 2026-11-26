@@ -263,7 +263,16 @@ export type RecoveryScopeKind =
     | 'sessionTree'
     | 'task'
     | 'file'
-    | 'operation';
+    | 'operation'
+    | 'changeSet'
+    | 'tool'
+    | 'toolInstance'
+    | 'agentId'
+    | 'agentSubtree'
+    | 'provider'
+    | 'router'
+    | 'model'
+    | 'executionSegment';
 
 /**
  * `kind` tag of a scope request as the backend deserializes it.
@@ -303,6 +312,10 @@ export interface RecoveryScopeRequestDto {
     agentId?: number;
     /** Tool a model scope is narrowed to. */
     tool?: string;
+    /** Router a model scope is narrowed to. */
+    router?: string;
+    /** Whether a model scope selects only records without a router. */
+    routerUnset?: boolean;
     /** Change set a `file_change` scope narrows to. */
     changeSetId?: number;
     /** Entries of a `multiple` scope. */
@@ -355,6 +368,42 @@ export interface RecoveryPlannedFileDto {
      * current bits and an absent file gets a private default.
      */
     targetMode: number | null;
+    /** Per-hunk view when the file can be restored at hunk level. */
+    merge: RecoveryHunkMergeDto | null;
+}
+
+/** Hunk level view of one planned file. */
+export interface RecoveryHunkMergeDto {
+    /** Snapshot hash of the recorded expected state. */
+    expectedSnapshot: string;
+    /** Snapshot hash of the recorded target state. */
+    targetSnapshot: string;
+    /** Every recorded hunk with its safety and selection state. */
+    hunks: RecoveryHunkDto[];
+}
+
+/** One recorded hunk of a hunk level restore. */
+export interface RecoveryHunkDto {
+    /** Zero-based index in the recorded diff. */
+    index: number;
+    /** Unified header of this hunk. */
+    header: string;
+    /** Unified diff body of this hunk only. */
+    diff: string;
+    /** Whether the previewed plan restores this hunk. */
+    selected: boolean;
+    /** Whether the hunk can be restored without guessing. */
+    safe: boolean;
+    /** Why the hunk cannot be selected; `null` when it is safe. */
+    reason: string | null;
+}
+
+/** Hunk indices selected for one file of a plan. */
+export interface RecoveryHunkSelectionDto {
+    /** Project-relative portable path. */
+    path: string;
+    /** Zero-based hunk indices selected by the user. */
+    indices: number[];
 }
 
 /** One conflict raised by a plan. */
@@ -416,6 +465,16 @@ export interface RecoveryTreeRequestDto {
     router?: string;
     /** Execution segment id of the parent. */
     segmentId?: number;
+    /** Only one tool; `unknown` selects unreported tools. */
+    filterTool?: string;
+    /** Only one agent name; `unknown` selects unreported agents. */
+    filterAgent?: string;
+    /** Only one provider; `unknown` selects unreported providers. */
+    filterProvider?: string;
+    /** Only one model; `unknown` selects unreported models. */
+    filterModel?: string;
+    /** Only one router; `unknown` selects unreported routers. */
+    filterRouter?: string;
     /** Case-insensitive search over file paths and identity labels. */
     search?: string;
     /** Inclusive lower bound of the change set time, in milliseconds. */
@@ -490,6 +549,8 @@ export interface RecoveryTreeNodeDto {
     undoable: boolean;
     /** Whether a redo can target this change set. */
     redoable: boolean;
+    /** Whether the newest undo moved only some recorded hunks. */
+    partiallyUndone: boolean;
     /** Whether the identity was never reported by the tool. */
     unknownAttribution: boolean;
 }
@@ -662,6 +723,8 @@ export interface RecoveryPlanRequestDto {
     direction: RecoveryDirection;
     /** Scope to plan for. */
     scope: RecoveryScopeRequestDto;
+    /** Explicit hunk selection per project-relative path. */
+    hunkSelections?: RecoveryHunkSelectionDto[];
 }
 
 /** Request payload of `recovery_apply`. */
@@ -684,6 +747,13 @@ export interface RecoveryApplyRequestDto {
     fingerprint: string | null;
     /** Per-file conflict resolutions keyed by project-relative path. */
     resolutions: RecoveryConflictResolutionDto[];
+    /**
+     * Hunk selection the previewed plan used.
+     *
+     * Apply rebuilds the plan from this selection so the verified fingerprint
+     * describes exactly what the user reviewed.
+     */
+    hunkSelections?: RecoveryHunkSelectionDto[];
     /** Explicit user confirmation; the backend refuses to apply without it. */
     confirm: boolean;
 }

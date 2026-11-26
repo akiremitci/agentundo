@@ -24,8 +24,8 @@ use std::time::Duration;
 use agentundo_core::path::{normalize_relative, to_portable_string};
 use agentundo_core::{Project, ProjectId, ProjectRepository, SessionId, Timestamp};
 use agentundo_recovery::{
-    ApplyOptions, ApplyOutcome, ApplyResult, ConflictInfo, ConflictOption, RecoveryEngine,
-    Selection, UndoPlan,
+    ApplyOptions, ApplyOutcome, ApplyResult, ConflictInfo, ConflictOption, PlanOptions,
+    RecoveryEngine, Selection, UndoPlan,
 };
 use agentundo_storage::hierarchy::{
     HierarchyFilter, HierarchyLevel, HierarchyNode, HierarchyParent,
@@ -81,6 +81,12 @@ pub struct RecoveryScopeRequestDto {
     /// Optional narrowing of a model scope to one tool key.
     #[serde(default)]
     pub tool: Option<String>,
+    /// Optional narrowing of a model scope to one router.
+    #[serde(default)]
+    pub router: Option<String>,
+    /// Whether a model scope selects only records without a router.
+    #[serde(default)]
+    pub router_unset: bool,
     /// Change set a `file_change` scope narrows to.
     #[serde(default)]
     pub change_set_id: Option<u64>,
@@ -133,6 +139,19 @@ pub struct RecoveryPlanRequestDto {
     pub direction: RecoveryDirection,
     /// Scope to plan for.
     pub scope: RecoveryScopeRequestDto,
+    /// Explicit hunk selection per project-relative path.
+    #[serde(default)]
+    pub hunk_selections: Vec<RecoveryHunkSelectionDto>,
+}
+
+/// Hunk indices selected for one file of a plan.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecoveryHunkSelectionDto {
+    /// Project-relative portable path.
+    pub path: String,
+    /// Zero-based hunk indices selected by the user.
+    pub indices: Vec<u32>,
 }
 
 /// Resolution the user picked for one conflicted file.
@@ -191,6 +210,13 @@ pub struct RecoveryApplyRequestDto {
     /// Per-file conflict resolutions keyed by project-relative path.
     #[serde(default)]
     pub resolutions: Vec<RecoveryConflictResolutionDto>,
+    /// Hunk selection the previewed plan used.
+    ///
+    /// Apply rebuilds the plan from the same selection, so the fingerprint it
+    /// verifies describes exactly what the user reviewed. Omitting it would
+    /// silently widen a partial preview to the whole file.
+    #[serde(default)]
+    pub hunk_selections: Vec<RecoveryHunkSelectionDto>,
     /// Explicit user confirmation; applying is refused while this is `false`.
     #[serde(default)]
     pub confirm: bool,
@@ -240,6 +266,38 @@ pub struct RecoveryPlannedFileDto {
     /// the current bits of an existing file and falls back to a private default
     /// (`0600` for a file, `0700` for a directory) when the file is absent.
     pub target_mode: Option<u32>,
+    /// Per-hunk view when the file can be restored at hunk level.
+    pub merge: Option<RecoveryHunkMergeDto>,
+}
+
+/// Per-hunk view of a planned file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecoveryHunkMergeDto {
+    /// Snapshot hash of the recorded state the file was expected to be in.
+    pub expected_snapshot: String,
+    /// Snapshot hash of the recorded target state.
+    pub target_snapshot: String,
+    /// Every recorded hunk with its safety and selection state.
+    pub hunks: Vec<RecoveryHunkDto>,
+}
+
+/// One recorded hunk of a hunk level restore.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecoveryHunkDto {
+    /// Zero-based index in the recorded diff.
+    pub index: u32,
+    /// Unified header of this hunk.
+    pub header: String,
+    /// Unified diff body of this hunk only.
+    pub diff: String,
+    /// Whether the previewed plan restores this hunk.
+    pub selected: bool,
+    /// Whether the hunk can be restored without guessing.
+    pub safe: bool,
+    /// Why the hunk cannot be selected; `null` when it is safe.
+    pub reason: Option<String>,
 }
 
 /// One conflict raised by a plan.
@@ -449,6 +507,21 @@ pub struct RecoveryTreeRequestDto {
     /// Execution segment id of the parent.
     #[serde(default)]
     pub segment_id: Option<i64>,
+    /// Only change sets of one tool key; `unknown` selects unreported tools.
+    #[serde(default)]
+    pub filter_tool: Option<String>,
+    /// Only change sets of one agent name; `unknown` selects unreported agents.
+    #[serde(default)]
+    pub filter_agent: Option<String>,
+    /// Only change sets of one provider; `unknown` selects unreported ones.
+    #[serde(default)]
+    pub filter_provider: Option<String>,
+    /// Only change sets of one model; `unknown` selects unreported ones.
+    #[serde(default)]
+    pub filter_model: Option<String>,
+    /// Only change sets of one router; `unknown` selects unreported ones.
+    #[serde(default)]
+    pub filter_router: Option<String>,
     /// Case-insensitive search over file paths and identity labels.
     #[serde(default)]
     pub search: Option<String>,
@@ -530,6 +603,8 @@ pub struct RecoveryTreeNodeDto {
     pub undoable: bool,
     /// Whether a redo can target this change set.
     pub redoable: bool,
+    /// Whether the newest undo moved only some recorded hunks.
+    pub partially_undone: bool,
     /// Whether the identity was never reported by the tool.
     pub unknown_attribution: bool,
 }
@@ -707,10 +782,17 @@ fn tree_for(
         router: request.router.clone(),
         segment_id: request.segment_id,
     };
+    let clean = |value: Option<&String>| {
+        value
+            .map(|text| text.trim().to_string())
+            .filter(|text| !text.is_empty())
+    };
     let filter = HierarchyFilter {
-        provider: None,
-        model: None,
-        router: None,
+        tool: clean(request.filter_tool.as_ref()),
+        agent: clean(request.filter_agent.as_ref()),
+        provider: clean(request.filter_provider.as_ref()),
+        model: clean(request.filter_model.as_ref()),
+        router: clean(request.filter_router.as_ref()),
         search: request
             .search
             .clone()
@@ -764,6 +846,7 @@ fn tree_node_dto(node: &HierarchyNode) -> RecoveryTreeNodeDto {
         last_at: node.last_at,
         undoable: node.undoable,
         redoable: node.redoable,
+        partially_undone: node.partially_undone,
         unknown_attribution: node.unknown_attribution,
     }
 }
@@ -880,9 +963,53 @@ fn plan_for(
     let requested_scope = requested_scope(&request.scope)?;
     let selection = resolve_selection(storage, project.id, requested_scope)?;
     let engine = engine(storage)?;
-    let plan = build_plan(&engine, request.direction, &selection, &project.root)?;
+    let options = plan_options(&request.hunk_selections)?;
+    let plan = build_plan_with(
+        &engine,
+        request.direction,
+        &selection,
+        &project.root,
+        &options,
+    )?;
 
     Ok(plan_dto(request.direction, &request.scope, &plan))
+}
+
+/// Converts the request hunk selections into engine plan options.
+///
+/// A path is normalized exactly like the engine normalizes plan keys, and a
+/// duplicate path is rejected: two different selections for one file would make
+/// the previewed plan ambiguous.
+fn plan_options(selections: &[RecoveryHunkSelectionDto]) -> Result<PlanOptions, String> {
+    let mut options = PlanOptions::default();
+    for selection in selections {
+        let key = normalize_conflict_key(&selection.path).map_err(|error| {
+            format!(
+                "hunk selection path {:?} is not a safe project-relative path: {error}",
+                selection.path
+            )
+        })?;
+        if key.is_empty() {
+            return Err("hunk selection path must not be empty".to_string());
+        }
+        let mut indices: Vec<usize> = selection
+            .indices
+            .iter()
+            .map(|index| usize::try_from(*index).unwrap_or(usize::MAX))
+            .collect();
+        indices.sort_unstable();
+        indices.dedup();
+        if options
+            .hunk_selection
+            .insert(key.clone(), indices)
+            .is_some()
+        {
+            return Err(format!(
+                "hunk selection path {key:?} was provided more than once; send exactly one                  selection per file"
+            ));
+        }
+    }
+    Ok(options)
 }
 
 fn apply_for(
@@ -897,7 +1024,14 @@ fn apply_for(
     let requested_scope = requested_scope(&request.scope)?;
     let selection = resolve_selection(storage, project.id, requested_scope)?;
     let engine = engine(storage)?;
-    let plan = build_plan(&engine, request.direction, &selection, &project.root)?;
+    let options_plan = plan_options(&request.hunk_selections)?;
+    let plan = build_plan_with(
+        &engine,
+        request.direction,
+        &selection,
+        &project.root,
+        &options_plan,
+    )?;
     // Every resolution must address an actual conflict of the previewed plan.
     // Without this check a stale or mistyped path would silently fall through to
     // the global `allow_restore_anyway` override and overwrite a file the user
@@ -1042,15 +1176,16 @@ fn engine(storage: &Storage) -> Result<RecoveryEngine, String> {
         .map_err(|error| format!("cannot create the recovery engine: {error}"))
 }
 
-fn build_plan(
+fn build_plan_with(
     engine: &RecoveryEngine,
     direction: RecoveryDirection,
     selection: &Selection,
     project_root: &Path,
+    options: &PlanOptions,
 ) -> Result<UndoPlan, String> {
     match direction {
-        RecoveryDirection::Undo => engine.plan_undo(selection, project_root),
-        RecoveryDirection::Redo => engine.plan_redo(selection, project_root),
+        RecoveryDirection::Undo => engine.plan_undo_with(selection, project_root, options),
+        RecoveryDirection::Redo => engine.plan_redo_with(selection, project_root, options),
     }
     .map_err(|error| format!("cannot plan the recovery operation: {error}"))
 }
@@ -1132,12 +1267,15 @@ fn requested_scope(scope: &RecoveryScopeRequestDto) -> Result<RequestedScope, St
             let name = required_text(scope, "router")?;
             Ok(RequestedScope::Selection(Selection::Router { name }))
         }
+        "router_unknown" => Ok(RequestedScope::Selection(Selection::RouterUnknown)),
         "model" => {
             let name = required_text(scope, "model")?;
             Ok(RequestedScope::Selection(Selection::Model {
                 name,
                 agent_id: scope.agent_id,
                 tool: scope.tool.clone(),
+                router: scope.router.clone(),
+                router_unset: scope.router_unset,
             }))
         }
         "execution_segment" => {
@@ -1295,6 +1433,22 @@ fn plan_dto(
             expected_hash: action.expected_hash.clone(),
             target_executable: action.target_executable,
             target_mode: action.target_mode,
+            merge: action.merge.as_ref().map(|merge| RecoveryHunkMergeDto {
+                expected_snapshot: merge.expected_snapshot.clone(),
+                target_snapshot: merge.target_snapshot.clone(),
+                hunks: merge
+                    .hunks
+                    .iter()
+                    .map(|hunk| RecoveryHunkDto {
+                        index: hunk.index,
+                        header: hunk.header.clone(),
+                        diff: hunk.diff.clone(),
+                        selected: hunk.selected,
+                        safe: hunk.safe,
+                        reason: hunk.reason.clone(),
+                    })
+                    .collect(),
+            }),
         })
         .collect();
 
@@ -1544,6 +1698,7 @@ mod tests {
             expected_hash: Some("c".repeat(64)),
             target_executable: false,
             target_mode: Some(0o644),
+            merge: None,
         }
     }
 
@@ -2396,6 +2551,7 @@ mod tests {
                 value: None,
                 ..RecoveryScopeRequestDto::default()
             },
+            hunk_selections: Vec::new(),
         }
     }
 
@@ -2422,6 +2578,7 @@ mod tests {
                     resolution: *resolution,
                 })
                 .collect(),
+            hunk_selections: Vec::new(),
             confirm,
         }
     }

@@ -46,9 +46,10 @@ mod selection;
 mod undo_plan;
 
 pub use apply_result::{ApplyOptions, ApplyOutcome, ApplyResult, FileApplyResult};
-pub use engine::{EngineConfig, RecoveryEngine, RecoveryStatusSummary};
+pub use engine::{EngineConfig, PlanOptions, RecoveryEngine, RecoveryStatusSummary};
 pub use errors::{RecoveryError, RecoveryResult};
 pub use selection::Selection;
 pub use undo_plan::{
-    ConflictInfo, ConflictOption, FileAction, FileActionType, PlanFingerprint, UndoPlan,
+    ConflictInfo, ConflictOption, FileAction, FileActionType, HunkChoice, HunkMerge,
+    PlanFingerprint, UndoPlan,
 };

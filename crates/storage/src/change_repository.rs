@@ -539,9 +539,15 @@ impl SqliteChangeRepository {
                 values.push(Value::Text(value.clone()));
             }
         };
+        if scope.router_unset {
+            // An unreported router is its own scope: filtering it as "any"
+            // would silently widen a recovery plan to unrelated change sets.
+            clauses.push("attributed.router IS NULL".to_string());
+        } else {
+            push_text(&mut clauses, "router", &scope.router);
+        }
         push_text(&mut clauses, "tool_key", &scope.tool);
         push_text(&mut clauses, "provider", &scope.provider);
-        push_text(&mut clauses, "router", &scope.router);
         push_text(&mut clauses, "model", &scope.model);
         push_text(&mut clauses, "task_ref", &scope.task_ref);
         for (column, value) in [
