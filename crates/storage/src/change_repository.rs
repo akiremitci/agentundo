@@ -351,67 +351,12 @@ impl SqliteChangeRepository {
         attribution: &OperationAttribution<'_>,
         created_at: Timestamp,
     ) -> StorageResult<OperationId> {
-        validate_choice(attribution.kind, OPERATION_VOCABULARY, "operation kind")?;
-        validate_choice(attribution.source, OPERATION_VOCABULARY, "operation source")?;
-        if let Some(instruction) = attribution.instruction {
-            validate_non_empty(instruction, "operation instruction")?;
-        }
-        for (value, what) in [
-            (attribution.provider, "provider"),
-            (attribution.model, "model"),
-            (attribution.router, "router"),
-            (attribution.external_ref, "external reference"),
-            (attribution.attribution_source, "attribution source"),
-        ] {
-            if let Some(value) = value {
-                validate_non_empty(value, what)?;
-            }
-        }
-        if let Some(confidence) = attribution.attribution_confidence {
-            validate_choice(
-                confidence,
-                &["reported", "declared", "observed", "unknown"],
-                "attribution confidence",
-            )?;
-        }
-
         self.database.with_connection(|connection| {
-            connection
-                .execute(
-                    "INSERT INTO operations
-                        (session_id, kind, source, instruction, provider, model, router,
-                         tool_id, tool_instance_id, agent_id, execution_segment_id,
-                         external_ref, attribution_source, attribution_confidence, created_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
-                    params![
-                        session_id.get(),
-                        attribution.kind,
-                        attribution.source,
-                        attribution.instruction,
-                        attribution.provider,
-                        attribution.model,
-                        attribution.router,
-                        attribution.tool_id.map(ToolId::get),
-                        attribution.tool_instance_id.map(ToolInstanceId::get),
-                        attribution.agent_id.map(AgentId::get),
-                        attribution
-                            .execution_segment_id
-                            .map(ExecutionSegmentId::get),
-                        attribution.external_ref,
-                        attribution.attribution_source,
-                        attribution.attribution_confidence,
-                        created_at.as_millis()
-                    ],
-                )
-                .map_err(|error| {
-                    map_constraint(error, "cannot record operation; record the session first")
-                })?;
-
-            OperationId::new(connection.last_insert_rowid()).map_err(|error| {
-                StorageError::Corrupted {
-                    message: format!("inserted operation id is invalid: {error}"),
-                }
-            })
+            let transaction =
+                Transaction::new_unchecked(connection, TransactionBehavior::Immediate)?;
+            let operation = insert_operation(&transaction, session_id, attribution, created_at)?;
+            transaction.commit()?;
+            Ok(operation)
         })
     }
 
@@ -434,16 +379,7 @@ impl SqliteChangeRepository {
     /// unique index, so a duplicate written by another process is still refused
     /// instead of silently splitting one operation into two histories.
     pub fn record_change_set(&self, change_set: &ChangeSet) -> StorageResult<ChangeSetId> {
-        if let Some(existing) = change_set.id() {
-            return Err(StorageError::InvalidInput {
-                message: format!("change set {existing} has already been recorded"),
-            });
-        }
-        if change_set.is_empty() {
-            return Err(StorageError::InvalidInput {
-                message: "change set contains no file changes".to_string(),
-            });
-        }
+        validate_change_set_for_insert(change_set)?;
 
         // Convert and validate everything that does not need the database before
         // taking the write lock.
@@ -456,38 +392,7 @@ impl SqliteChangeRepository {
         self.database.with_connection(|connection| {
             let transaction =
                 Transaction::new_unchecked(connection, TransactionBehavior::Immediate)?;
-
-            ensure_owner_consistency(
-                &transaction,
-                change_set.project(),
-                change_set.session(),
-                change_set.operation(),
-            )?;
-            ensure_change_set_not_recorded(&transaction, change_set.operation())?;
-            ensure_snapshots_stored(&transaction, &values)?;
-
-            transaction
-                .execute(
-                    "INSERT INTO change_sets (project_id, session_id, operation_id, created_at)
-                     VALUES (?1, ?2, ?3, ?4)",
-                    params![
-                        change_set.project().get(),
-                        change_set.session().get(),
-                        change_set.operation().get(),
-                        change_set.created_at().as_millis()
-                    ],
-                )
-                .map_err(|error| map_constraint(error, "cannot record change set"))?;
-
-            let change_set_row_id = transaction.last_insert_rowid();
-            for values in &values {
-                insert_file_change(&transaction, change_set_row_id, values)?;
-            }
-
-            let id =
-                ChangeSetId::new(change_set_row_id).map_err(|error| StorageError::Corrupted {
-                    message: format!("inserted change set id is invalid: {error}"),
-                })?;
+            let id = insert_change_set_with_values(&transaction, change_set, &values)?;
             transaction.commit()?;
             Ok(id)
         })
@@ -999,6 +904,153 @@ pub struct OperationAttribution<'a> {
     pub attribution_source: Option<&'a str>,
     /// Reliability of the attribution.
     pub attribution_confidence: Option<&'a str>,
+}
+
+/// Inserts one operation inside an existing transaction.
+///
+/// The caller validates the attribution and owns the transaction. Keeping the
+/// insert separate lets the integration ingest path record the operation, its
+/// change set and its deduplication claim atomically.
+pub(crate) fn insert_operation(
+    transaction: &Transaction<'_>,
+    session_id: SessionId,
+    attribution: &OperationAttribution<'_>,
+    created_at: Timestamp,
+) -> StorageResult<OperationId> {
+    validate_operation_attribution(attribution)?;
+    transaction
+        .execute(
+            "INSERT INTO operations
+                (session_id, kind, source, instruction, provider, model, router,
+                 tool_id, tool_instance_id, agent_id, execution_segment_id,
+                 external_ref, attribution_source, attribution_confidence, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+            params![
+                session_id.get(),
+                attribution.kind,
+                attribution.source,
+                attribution.instruction,
+                attribution.provider,
+                attribution.model,
+                attribution.router,
+                attribution.tool_id.map(ToolId::get),
+                attribution.tool_instance_id.map(ToolInstanceId::get),
+                attribution.agent_id.map(AgentId::get),
+                attribution
+                    .execution_segment_id
+                    .map(ExecutionSegmentId::get),
+                attribution.external_ref,
+                attribution.attribution_source,
+                attribution.attribution_confidence,
+                created_at.as_millis()
+            ],
+        )
+        .map_err(|error| {
+            map_constraint(error, "cannot record operation; record the session first")
+        })?;
+
+    OperationId::new(transaction.last_insert_rowid()).map_err(|error| StorageError::Corrupted {
+        message: format!("inserted operation id is invalid: {error}"),
+    })
+}
+
+/// Validates an operation attribution before it reaches SQL.
+///
+/// Validation lives here, next to the insert that consumes the values, so every
+/// caller - including the atomic ingest transaction - applies the same rules.
+pub(crate) fn validate_operation_attribution(
+    attribution: &OperationAttribution<'_>,
+) -> StorageResult<()> {
+    validate_choice(attribution.kind, OPERATION_VOCABULARY, "operation kind")?;
+    validate_choice(attribution.source, OPERATION_VOCABULARY, "operation source")?;
+    if let Some(instruction) = attribution.instruction {
+        validate_non_empty(instruction, "operation instruction")?;
+    }
+    for (value, what) in [
+        (attribution.provider, "provider"),
+        (attribution.model, "model"),
+        (attribution.router, "router"),
+        (attribution.external_ref, "external reference"),
+        (attribution.attribution_source, "attribution source"),
+    ] {
+        if let Some(value) = value {
+            validate_non_empty(value, what)?;
+        }
+    }
+    if let Some(confidence) = attribution.attribution_confidence {
+        validate_choice(
+            confidence,
+            &["reported", "declared", "observed", "unknown"],
+            "attribution confidence",
+        )?;
+    }
+    Ok(())
+}
+
+/// Inserts one change set, its consistency checks and its file changes inside an
+/// existing transaction.
+pub(crate) fn insert_change_set_in_tx(
+    transaction: &Transaction<'_>,
+    change_set: &ChangeSet,
+) -> StorageResult<ChangeSetId> {
+    validate_change_set_for_insert(change_set)?;
+    let values = change_set
+        .changes()
+        .iter()
+        .map(file_change_values)
+        .collect::<StorageResult<Vec<_>>>()?;
+    insert_change_set_with_values(transaction, change_set, &values)
+}
+
+fn validate_change_set_for_insert(change_set: &ChangeSet) -> StorageResult<()> {
+    if let Some(existing) = change_set.id() {
+        return Err(StorageError::InvalidInput {
+            message: format!("change set {existing} has already been recorded"),
+        });
+    }
+    if change_set.is_empty() {
+        return Err(StorageError::InvalidInput {
+            message: "change set contains no file changes".to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn insert_change_set_with_values(
+    transaction: &Transaction<'_>,
+    change_set: &ChangeSet,
+    values: &[NewFileChange],
+) -> StorageResult<ChangeSetId> {
+    ensure_owner_consistency(
+        transaction,
+        change_set.project(),
+        change_set.session(),
+        change_set.operation(),
+    )?;
+    ensure_change_set_not_recorded(transaction, change_set.operation())?;
+    ensure_snapshots_stored(transaction, values)?;
+
+    transaction
+        .execute(
+            "INSERT INTO change_sets (project_id, session_id, operation_id, created_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![
+                change_set.project().get(),
+                change_set.session().get(),
+                change_set.operation().get(),
+                change_set.created_at().as_millis()
+            ],
+        )
+        .map_err(|error| map_constraint(error, "cannot record change set"))?;
+
+    let change_set_row_id = transaction.last_insert_rowid();
+    for values in values {
+        insert_file_change(transaction, change_set_row_id, values)?;
+    }
+
+    ChangeSetId::new(change_set_row_id).map_err(|error| StorageError::Corrupted {
+        message: format!("inserted change set id is invalid: {error}"),
+    })
 }
 
 /// Raw column values of `change_sets`, before domain validation.

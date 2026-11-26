@@ -44,7 +44,7 @@
 use agentundo_core::integration::{
     AdapterCapability, AgentIdentity, AgentKind, Attribution, AttributionConfidence,
     CapabilitySupport, IngestOutcome, IntegrationMechanism, ModelContext, OperationKind, RunState,
-    SessionRef, ToolDescriptor, ToolInstanceKey, ToolKey, MAX_EVENT_FILES,
+    SessionRef, ToolDescriptor, ToolInstanceKey, ToolKey, UsageReport, MAX_EVENT_FILES,
 };
 use agentundo_core::{
     AgentId, ChangeSet, ChangeSetId, ExecutionSegmentId, FileChange, ProjectId, SessionId,
@@ -52,7 +52,7 @@ use agentundo_core::{
 };
 use rusqlite::{params, OptionalExtension, Transaction, TransactionBehavior};
 
-use crate::change_repository::{OperationAttribution, SqliteChangeRepository};
+use crate::change_repository::{insert_change_set_in_tx, insert_operation, OperationAttribution};
 use crate::database::Database;
 use crate::error::{StorageError, StorageResult};
 
@@ -122,6 +122,23 @@ pub struct SegmentRecord {
     pub started_at: Timestamp,
     /// Segment end time, when closed.
     pub ended_at: Option<Timestamp>,
+}
+
+/// Runtime status of one adapter inside one project.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdapterStatusRecord {
+    /// Stable tool key.
+    pub tool: String,
+    /// Instance scope; empty when the adapter reports no instance.
+    pub instance_scope: String,
+    /// Whether the adapter last reported itself connected.
+    pub connected: bool,
+    /// Time of the last event the adapter submitted.
+    pub last_event_at: Option<Timestamp>,
+    /// Last adapter error, when one was reported.
+    pub last_error: Option<String>,
+    /// When the status was last updated.
+    pub updated_at: Timestamp,
 }
 
 /// One identity-attributed change to ingest.
@@ -213,7 +230,6 @@ type LatestSegmentRow = (
 #[derive(Clone)]
 pub struct SqliteIntegrationRepository {
     database: Database,
-    changes: SqliteChangeRepository,
 }
 
 impl SqliteIntegrationRepository {
@@ -221,46 +237,12 @@ impl SqliteIntegrationRepository {
     pub fn new(database: &Database) -> Self {
         Self {
             database: database.clone(),
-            changes: SqliteChangeRepository::new(database),
         }
     }
 
     /// Registers a tool or refreshes its display name.
     pub fn ensure_tool(&self, descriptor: &ToolDescriptor, at: Timestamp) -> StorageResult<ToolId> {
-        self.database.with_connection(|connection| {
-            let transaction =
-                Transaction::new_unchecked(connection, TransactionBehavior::Immediate)?;
-            transaction.execute(
-                "INSERT INTO tools (key, display_name, created_at)
-                 VALUES (?1, ?2, ?3)
-                 ON CONFLICT (key) DO UPDATE SET display_name = excluded.display_name",
-                params![
-                    descriptor.key().as_str(),
-                    descriptor.display_name(),
-                    at.as_millis()
-                ],
-            )?;
-            let id: i64 = transaction.query_row(
-                "SELECT id FROM tools WHERE key = ?1",
-                [descriptor.key().as_str()],
-                |row| row.get(0),
-            )?;
-
-            // The descriptor is authoritative: replacing the rows means a
-            // capability the adapter no longer claims stops being advertised.
-            transaction.execute("DELETE FROM tool_capabilities WHERE tool_id = ?1", [id])?;
-            for support in descriptor.capabilities().supports_list() {
-                transaction.execute(
-                    "INSERT INTO tool_capabilities (tool_id, capability, mechanism)
-                     VALUES (?1, ?2, ?3)",
-                    params![id, support.capability.as_str(), support.mechanism.as_str()],
-                )?;
-            }
-
-            let tool = ToolId::new(id)?;
-            transaction.commit()?;
-            Ok(tool)
-        })
+        self.in_transaction(|transaction| ensure_tool_tx(transaction, descriptor, at))
     }
 
     /// Loads the capabilities a registered tool currently claims.
@@ -336,33 +318,8 @@ impl SqliteIntegrationRepository {
         instance: Option<&ToolInstanceKey>,
         at: Timestamp,
     ) -> StorageResult<Option<ToolInstanceId>> {
-        let Some(instance) = instance else {
-            return Ok(None);
-        };
-
-        self.database.with_connection(|connection| {
-            if let Some(id) = connection
-                .query_row(
-                    "SELECT id FROM tool_instances
-                     WHERE project_id = ?1 AND tool_id = ?2 AND instance_key = ?3",
-                    params![project.get(), tool.get(), instance.as_str()],
-                    |row| row.get::<_, i64>(0),
-                )
-                .optional()?
-            {
-                return ToolInstanceId::new(id)
-                    .map(Some)
-                    .map_err(StorageError::from);
-            }
-
-            connection.execute(
-                "INSERT INTO tool_instances (project_id, tool_id, instance_key, created_at)
-                 VALUES (?1, ?2, ?3, ?4)",
-                params![project.get(), tool.get(), instance.as_str(), at.as_millis()],
-            )?;
-            ToolInstanceId::new(connection.last_insert_rowid())
-                .map(Some)
-                .map_err(StorageError::from)
+        self.in_transaction(|transaction| {
+            ensure_instance_tx(transaction, project, tool, instance, at)
         })
     }
 
@@ -380,69 +337,46 @@ impl SqliteIntegrationRepository {
         identity: &AgentIdentity,
         at: Timestamp,
     ) -> StorageResult<AgentId> {
+        self.in_transaction(|transaction| {
+            ensure_agent_tx(transaction, project, tool, instance, scope, identity, at)
+        })
+    }
+
+    /// Loads an agent by its stored identifier.
+    pub fn agent_by_id(&self, id: AgentId) -> StorageResult<Option<AgentRecord>> {
         self.database.with_connection(|connection| {
-            let existing: Option<(i64, String)> = connection
+            connection
                 .query_row(
-                    "SELECT id, kind FROM agents
-                     WHERE project_id = ?1 AND tool_id = ?2 AND instance_key = ?3 AND name = ?4",
-                    params![project.get(), tool.get(), scope, identity.name()],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
+                    "SELECT id, project_id, tool_id, instance_key, name, kind, parent_agent_id
+                     FROM agents WHERE id = ?1",
+                    [id.get()],
+                    |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, i64>(1)?,
+                            row.get::<_, i64>(2)?,
+                            row.get::<_, String>(3)?,
+                            row.get::<_, String>(4)?,
+                            row.get::<_, String>(5)?,
+                            row.get::<_, Option<i64>>(6)?,
+                        ))
+                    },
                 )
-                .optional()?;
-
-            let id = if let Some((id, stored_kind)) = existing {
-                // An adapter may learn a role later. A known role is never
-                // replaced, and an unknown one is only upgraded.
-                if stored_kind == AgentKind::Unknown.as_str()
-                    && identity.kind() != AgentKind::Unknown
-                {
-                    connection.execute(
-                        "UPDATE agents SET kind = ?1 WHERE id = ?2",
-                        params![identity.kind().as_str(), id],
-                    )?;
-                }
-                id
-            } else {
-                let parent = match identity.parent() {
-                    Some(parent_name) => {
-                        let parent: Option<i64> = connection
-                            .query_row(
-                                "SELECT id FROM agents
-                                 WHERE project_id = ?1 AND tool_id = ?2
-                                   AND instance_key = ?3 AND name = ?4",
-                                params![project.get(), tool.get(), scope, parent_name],
-                                |row| row.get(0),
-                            )
-                            .optional()?;
-                        Some(parent.ok_or_else(|| StorageError::Conflict {
-                            message: format!(
-                                "parent agent '{parent_name}' is not registered for this tool instance"
-                            ),
-                        })?)
-                    }
-                    None => None,
-                };
-
-                connection.execute(
-                    "INSERT INTO agents
-                        (project_id, tool_id, tool_instance_id, instance_key, name, kind,
-                         parent_agent_id, created_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                    params![
-                        project.get(),
-                        tool.get(),
-                        instance.map(ToolInstanceId::get),
-                        scope,
-                        identity.name(),
-                        identity.kind().as_str(),
-                        parent,
-                        at.as_millis()
-                    ],
-                )?;
-                connection.last_insert_rowid()
-            };
-
-            AgentId::new(id).map_err(StorageError::from)
+                .optional()?
+                .map(
+                    |(id, project_id, tool_id, instance_key, name, kind, parent)| {
+                        Ok(AgentRecord {
+                            id: AgentId::new(id)?,
+                            project: ProjectId::new(project_id)?,
+                            tool: ToolId::new(tool_id)?,
+                            instance_key,
+                            name,
+                            kind: AgentKind::parse(&kind)?,
+                            parent: parent.map(AgentId::new).transpose()?,
+                        })
+                    },
+                )
+                .transpose()
         })
     }
 
@@ -509,77 +443,18 @@ impl SqliteIntegrationRepository {
         task_ref: Option<&str>,
         at: Timestamp,
     ) -> StorageResult<SessionId> {
-        self.database.with_connection(|connection| {
-            let transaction =
-                Transaction::new_unchecked(connection, TransactionBehavior::Immediate)?;
-
-            if let Some(id) = transaction
-                .query_row(
-                    "SELECT session_id FROM adapter_sessions
-                     WHERE project_id = ?1 AND tool_id = ?2
-                       AND instance_scope = ?3 AND session_ref = ?4",
-                    params![project.get(), tool.get(), scope, session_ref.as_str()],
-                    |row| row.get::<_, i64>(0),
-                )
-                .optional()?
-            {
-                let session = SessionId::new(id)?;
-                transaction.commit()?;
-                return Ok(session);
-            }
-
-            let parent = match parent_ref {
-                Some(parent_ref) => {
-                    let parent: Option<i64> = transaction
-                        .query_row(
-                            "SELECT session_id FROM adapter_sessions
-                             WHERE project_id = ?1 AND tool_id = ?2
-                               AND instance_scope = ?3 AND session_ref = ?4",
-                            params![project.get(), tool.get(), scope, parent_ref.as_str()],
-                            |row| row.get(0),
-                        )
-                        .optional()?;
-                    Some(parent.ok_or_else(|| StorageError::Conflict {
-                        message: format!(
-                            "parent session '{}' is not registered for this tool instance",
-                            parent_ref.as_str()
-                        ),
-                    })?)
-                }
-                None => None,
-            };
-
-            transaction.execute(
-                "INSERT INTO sessions
-                    (project_id, started_at, agent_name, external_ref,
-                     parent_session_id, task_ref)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![
-                    project.get(),
-                    at.as_millis(),
-                    agent.map(AgentIdentity::name),
-                    session_ref.as_str(),
-                    parent,
-                    task_ref
-                ],
-            )?;
-            let session = SessionId::new(transaction.last_insert_rowid())?;
-
-            transaction.execute(
-                "INSERT INTO adapter_sessions
-                    (project_id, tool_id, instance_scope, session_ref, session_id, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![
-                    project.get(),
-                    tool.get(),
-                    scope,
-                    session_ref.as_str(),
-                    session.get(),
-                    at.as_millis()
-                ],
-            )?;
-            transaction.commit()?;
-            Ok(session)
+        self.in_transaction(|transaction| {
+            ensure_session_tx(
+                transaction,
+                project,
+                tool,
+                scope,
+                session_ref,
+                agent,
+                parent_ref,
+                task_ref,
+                at,
+            )
         })
     }
 
@@ -596,99 +471,8 @@ impl SqliteIntegrationRepository {
         model: &ModelContext,
         at: Timestamp,
     ) -> StorageResult<ExecutionSegmentId> {
-        self.database.with_connection(|connection| {
-            let transaction =
-                Transaction::new_unchecked(connection, TransactionBehavior::Immediate)?;
-
-            // The three identifiers come from one request, but this method is
-            // public: a caller must not be able to attach a session and an agent
-            // from two different projects to one segment.
-            let owners: Option<(i64, i64)> = transaction
-                .query_row(
-                    "SELECT s.project_id, a.project_id
-                     FROM sessions s, agents a
-                     WHERE s.id = ?1 AND a.id = ?2",
-                    params![session.get(), agent.get()],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .optional()?;
-            match owners {
-                Some((session_project, agent_project))
-                    if session_project == project.get() && agent_project == project.get() => {}
-                Some(_) => {
-                    return Err(StorageError::Conflict {
-                        message: "session and agent belong to a different project".to_string(),
-                    });
-                }
-                None => {
-                    return Err(StorageError::NotFound {
-                        entity: "session or agent",
-                        id: format!("{session}/{agent}"),
-                    });
-                }
-            }
-
-            let latest: Option<LatestSegmentRow> = transaction
-                .query_row(
-                    "SELECT id, agent_id, router, provider, model, ordinal, ended_at
-                         FROM execution_segments WHERE session_id = ?1
-                         ORDER BY ordinal DESC LIMIT 1",
-                    [session.get()],
-                    |row| {
-                        Ok((
-                            row.get(0)?,
-                            row.get(1)?,
-                            row.get(2)?,
-                            row.get(3)?,
-                            row.get(4)?,
-                            row.get(5)?,
-                            row.get(6)?,
-                        ))
-                    },
-                )
-                .optional()?;
-
-            if let Some((id, stored_agent, router, provider, model_name, _, ended_at)) = &latest {
-                let same_agent = *stored_agent == agent.get();
-                let differs = differs(model.router(), router.as_deref())
-                    || differs(model.provider(), provider.as_deref())
-                    || differs(model.model(), model_name.as_deref());
-                if ended_at.is_none() && same_agent && !differs {
-                    let segment = ExecutionSegmentId::new(*id)?;
-                    transaction.commit()?;
-                    return Ok(segment);
-                }
-            }
-
-            let next_ordinal = latest
-                .as_ref()
-                .map_or(1, |(_, _, _, _, _, ordinal, _)| ordinal + 1);
-            if let Some((id, _, _, _, _, _, None)) = &latest {
-                transaction.execute(
-                    "UPDATE execution_segments SET ended_at = ?1 WHERE id = ?2",
-                    params![at.as_millis(), id],
-                )?;
-            }
-
-            transaction.execute(
-                "INSERT INTO execution_segments
-                    (project_id, session_id, agent_id, ordinal, router, provider, model,
-                     started_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                params![
-                    project.get(),
-                    session.get(),
-                    agent.get(),
-                    next_ordinal,
-                    model.router(),
-                    model.provider(),
-                    model.model(),
-                    at.as_millis()
-                ],
-            )?;
-            let segment = ExecutionSegmentId::new(transaction.last_insert_rowid())?;
-            transaction.commit()?;
-            Ok(segment)
+        self.in_transaction(|transaction| {
+            ensure_segment_tx(transaction, project, session, agent, model, at)
         })
     }
 
@@ -776,7 +560,228 @@ impl SqliteIntegrationRepository {
         })
     }
 
+    /// Looks up the local session recorded for an adapter reference.
+    pub fn session_by_ref(
+        &self,
+        project: ProjectId,
+        tool: ToolId,
+        scope: &str,
+        session_ref: &SessionRef,
+    ) -> StorageResult<Option<SessionId>> {
+        self.database.with_connection(|connection| {
+            connection
+                .query_row(
+                    "SELECT session_id FROM adapter_sessions
+                     WHERE project_id = ?1 AND tool_id = ?2
+                       AND instance_scope = ?3 AND session_ref = ?4",
+                    params![project.get(), tool.get(), scope, session_ref.as_str()],
+                    |row| row.get::<_, i64>(0),
+                )
+                .optional()?
+                .map(|id| SessionId::new(id).map_err(StorageError::from))
+                .transpose()
+        })
+    }
+
+    /// Loads the newest execution segment of a session, open or closed.
+    pub fn latest_segment(&self, session: SessionId) -> StorageResult<Option<SegmentRecord>> {
+        self.database.with_connection(|connection| {
+            connection
+                .query_row(
+                    "SELECT id, session_id, agent_id, ordinal, router, provider, model,
+                            run_state, started_at, ended_at
+                     FROM execution_segments WHERE session_id = ?1
+                     ORDER BY ordinal DESC LIMIT 1",
+                    [session.get()],
+                    |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, i64>(1)?,
+                            row.get::<_, i64>(2)?,
+                            row.get::<_, i64>(3)?,
+                            row.get::<_, Option<String>>(4)?,
+                            row.get::<_, Option<String>>(5)?,
+                            row.get::<_, Option<String>>(6)?,
+                            row.get::<_, Option<String>>(7)?,
+                            row.get::<_, i64>(8)?,
+                            row.get::<_, Option<i64>>(9)?,
+                        ))
+                    },
+                )
+                .optional()?
+                .map(|row| {
+                    Ok(SegmentRecord {
+                        id: ExecutionSegmentId::new(row.0)?,
+                        session: SessionId::new(row.1)?,
+                        agent: AgentId::new(row.2)?,
+                        ordinal: u32::try_from(row.3).map_err(|_| StorageError::Corrupted {
+                            message: format!("segment ordinal {} is out of range", row.3),
+                        })?,
+                        router: row.4,
+                        provider: row.5,
+                        model: row.6,
+                        run_state: row.7.as_deref().map(RunState::parse).transpose()?,
+                        started_at: Timestamp::from_millis(row.8)?,
+                        ended_at: row.9.map(Timestamp::from_millis).transpose()?,
+                    })
+                })
+                .transpose()
+        })
+    }
+
+    /// Adds reported token usage to one execution segment.
+    ///
+    /// Usage is accumulated, never averaged or estimated. A tool that cannot
+    /// report usage never calls this method.
+    pub fn add_usage(&self, segment: ExecutionSegmentId, usage: UsageReport) -> StorageResult<()> {
+        self.database.with_connection(|connection| {
+            let updated = connection.execute(
+                "UPDATE execution_segments
+                 SET tokens_input = tokens_input + ?1, tokens_output = tokens_output + ?2
+                 WHERE id = ?3",
+                params![
+                    usage.input_tokens as i64,
+                    usage.output_tokens as i64,
+                    segment.get()
+                ],
+            )?;
+            if updated == 0 {
+                return Err(StorageError::NotFound {
+                    entity: "execution segment",
+                    id: segment.to_string(),
+                });
+            }
+            Ok(())
+        })
+    }
+
+    /// Opens a segment for a new model context using the newest agent.
+    pub fn ensure_segment_for_session(
+        &self,
+        project: ProjectId,
+        session: SessionId,
+        model: &ModelContext,
+        at: Timestamp,
+    ) -> StorageResult<ExecutionSegmentId> {
+        let latest = self.latest_segment(session)?;
+        let agent = latest.ok_or_else(|| StorageError::Conflict {
+            message: "a model change needs an execution segment to change from".to_string(),
+        })?;
+        self.ensure_segment(project, session, agent.agent, model, at)
+    }
+
+    /// Closes the open segment and opens one for a newly reported agent.
+    pub fn switch_agent(
+        &self,
+        project: ProjectId,
+        session: SessionId,
+        agent: AgentId,
+        model: &ModelContext,
+        at: Timestamp,
+    ) -> StorageResult<ExecutionSegmentId> {
+        self.ensure_segment(project, session, agent, model, at)
+    }
+
+    /// Ends a session addressed by an adapter reference.
+    pub fn end_session_by_ref(
+        &self,
+        project: ProjectId,
+        tool: ToolId,
+        scope: &str,
+        session_ref: &SessionRef,
+        at: Timestamp,
+    ) -> StorageResult<()> {
+        match self.session_by_ref(project, tool, scope, session_ref)? {
+            Some(session) => self.end_session(session, at),
+            None => Ok(()),
+        }
+    }
+
+    /// Records the runtime state of one adapter inside one project.
+    ///
+    /// The row is presentation and diagnostics only; capabilities are never
+    /// derived from it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_adapter_status(
+        &self,
+        project: ProjectId,
+        tool: ToolId,
+        scope: &str,
+        connected: bool,
+        last_event_at: Option<Timestamp>,
+        last_error: Option<&str>,
+        at: Timestamp,
+    ) -> StorageResult<()> {
+        self.database.with_connection(|connection| {
+            connection.execute(
+                "INSERT INTO adapter_status
+                    (project_id, tool_id, instance_scope, connected, last_event_at,
+                     last_error, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT (project_id, tool_id, instance_scope) DO UPDATE SET
+                    connected = excluded.connected,
+                    last_event_at = COALESCE(excluded.last_event_at, adapter_status.last_event_at),
+                    last_error = excluded.last_error,
+                    updated_at = excluded.updated_at",
+                params![
+                    project.get(),
+                    tool.get(),
+                    scope,
+                    i64::from(connected),
+                    last_event_at.map(Timestamp::as_millis),
+                    last_error,
+                    at.as_millis()
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Loads the runtime state of every adapter known for one project.
+    pub fn adapter_statuses(&self, project: ProjectId) -> StorageResult<Vec<AdapterStatusRecord>> {
+        self.database.with_connection(|connection| {
+            let mut statement = connection.prepare(
+                "SELECT t.key, s.instance_scope, s.connected, s.last_event_at, s.last_error,
+                        s.updated_at
+                 FROM adapter_status s
+                 JOIN tools t ON t.id = s.tool_id
+                 WHERE s.project_id = ?1
+                 ORDER BY t.key, s.instance_scope",
+            )?;
+            let rows = statement
+                .query_map([project.get()], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, Option<i64>>(3)?,
+                        row.get::<_, Option<String>>(4)?,
+                        row.get::<_, i64>(5)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+
+            rows.into_iter()
+                .map(|row| {
+                    Ok(AdapterStatusRecord {
+                        tool: row.0,
+                        instance_scope: row.1,
+                        connected: row.2 != 0,
+                        last_event_at: row.3.map(Timestamp::from_millis).transpose()?,
+                        last_error: row.4,
+                        updated_at: Timestamp::from_millis(row.5)?,
+                    })
+                })
+                .collect()
+        })
+    }
+
     /// Records one attributed change through the shared ingest path.
+    ///
+    /// The claim, identity resolution, operation and change set are written in
+    /// one immediate transaction. A crash therefore rolls the whole delivery
+    /// back: no delivery can be left "in progress" forever, a retry records the
+    /// work exactly once and a successful delivery is never applied twice.
     pub fn ingest_change_set(&self, request: IngestRequest) -> StorageResult<IngestOutcome> {
         if request.files.is_empty() {
             return Err(StorageError::InvalidInput {
@@ -795,69 +800,78 @@ impl SqliteIntegrationRepository {
         validate_reference(request.external_ref.as_deref(), "external reference")?;
         validate_reference(request.task_ref.as_deref(), "task reference")?;
         validate_bounded_text(request.instruction.as_deref(), "instruction", 4096)?;
+        // The instance scope is read again after `files` is moved into the
+        // change set, so keep an owned copy for the final claim completion.
+        let scope = request.instance_scope().to_owned();
 
-        let tool = self.ensure_tool(&request.tool, request.at)?;
-        // Claim before resolving anything else. A duplicate delivery must not
-        // create an instance, session or segment as a side effect, especially
-        // not a segment that would reopen an old model context.
-        let claim = match request.dedup_key.as_deref() {
-            Some(key) => match self.claim_event(
+        self.in_transaction(|transaction| {
+            let tool = ensure_tool_tx(transaction, &request.tool, request.at)?;
+            // The claim is taken inside the same transaction as the record. A
+            // duplicate delivery finds the completed claim and returns the
+            // original change set; a legacy in-progress row is reclaimed only
+            // after it is old enough to be provably abandoned.
+            if let Some(key) = request.dedup_key.as_deref() {
+                match claim_event_tx(
+                    transaction,
+                    request.project,
+                    tool,
+                    request.instance_scope(),
+                    key,
+                    request.at,
+                )? {
+                    ClaimOutcome::Claimed => {}
+                    ClaimOutcome::Duplicate(change_set) => {
+                        return Ok(IngestOutcome::Duplicate {
+                            change_set: Some(change_set),
+                        });
+                    }
+                }
+            }
+
+            let instance = ensure_instance_tx(
+                transaction,
+                request.project,
+                tool,
+                request.instance.as_ref(),
+                request.at,
+            )?;
+            let agent = match request.agent.as_ref() {
+                Some(identity) => Some(ensure_agent_tx(
+                    transaction,
+                    request.project,
+                    tool,
+                    instance,
+                    request.instance_scope(),
+                    identity,
+                    request.at,
+                )?),
+                None => None,
+            };
+            let session = ensure_session_tx(
+                transaction,
                 request.project,
                 tool,
                 request.instance_scope(),
-                key,
+                &request.session,
+                request.agent.as_ref(),
+                request.parent_session.as_ref(),
+                request.task_ref.as_deref(),
                 request.at,
-            )? {
-                EventClaim::Duplicate { change_set } => {
-                    return Ok(IngestOutcome::Duplicate { change_set });
-                }
-                EventClaim::Claimed { event } => Some(event),
-                EventClaim::InProgress => {
-                    return Err(StorageError::Conflict {
-                        message: "a delivery with this deduplication key is still being recorded"
-                            .to_string(),
-                    });
-                }
-            },
-            None => None,
-        };
+            )?;
+            let segment = match agent {
+                Some(agent) => Some(ensure_segment_tx(
+                    transaction,
+                    request.project,
+                    session,
+                    agent,
+                    &request.model,
+                    request.at,
+                )?),
+                None => None,
+            };
 
-        let instance =
-            self.ensure_instance(request.project, tool, request.instance.as_ref(), request.at)?;
-        let agent = match request.agent.as_ref() {
-            Some(identity) => Some(self.ensure_agent(
-                request.project,
-                tool,
-                instance,
-                request.instance_scope(),
-                identity,
-                request.at,
-            )?),
-            None => None,
-        };
-        let session = self.ensure_session(
-            request.project,
-            tool,
-            request.instance_scope(),
-            &request.session,
-            request.agent.as_ref(),
-            request.parent_session.as_ref(),
-            request.task_ref.as_deref(),
-            request.at,
-        )?;
-        let segment = match agent {
-            Some(agent) => Some(self.ensure_segment(
-                request.project,
-                session,
-                agent,
-                &request.model,
-                request.at,
-            )?),
-            None => None,
-        };
-
-        let outcome = (|| {
-            let operation = self.changes.record_operation_with_attribution(
+            let operation = insert_operation(
+                transaction,
                 session,
                 &OperationAttribution {
                     kind: request.kind.as_str(),
@@ -883,21 +897,127 @@ impl SqliteIntegrationRepository {
                 request.at,
                 request.files,
             )?;
-            let change_set = self.changes.record_change_set(&change_set)?;
-            if let Some(event) = claim {
-                self.complete_event(event, change_set)?;
+            let change_set = insert_change_set_in_tx(transaction, &change_set)?;
+            if let Some(key) = request.dedup_key.as_deref() {
+                complete_event_tx(transaction, request.project, tool, &scope, key, change_set)?;
             }
             Ok(IngestOutcome::Recorded { change_set })
-        })();
+        })
+    }
 
-        if outcome.is_err() {
-            if let Some(event) = claim {
-                // Releasing the claim lets a retry record the work instead of
-                // leaving a permanent "in progress" row behind.
-                let _ = self.release_event(event);
-            }
+    /// Reads the saved incremental cursor of one adapter in one project.
+    ///
+    /// The value is adapter-owned JSON; storage stores and returns it verbatim.
+    /// A missing row simply means the adapter has not polled yet.
+    pub fn adapter_cursor(
+        &self,
+        project: ProjectId,
+        tool: ToolId,
+    ) -> StorageResult<Option<String>> {
+        self.database.with_connection(|connection| {
+            Ok(connection
+                .query_row(
+                    "SELECT cursor FROM adapter_cursors WHERE project_id = ?1 AND tool_id = ?2",
+                    params![project.get(), tool.get()],
+                    |row| row.get(0),
+                )
+                .optional()?)
+        })
+    }
+
+    /// Saves the incremental cursor of one adapter in one project.
+    ///
+    /// The size is bounded so a broken adapter cannot grow the database without
+    /// limit; a cursor beyond the bound is refused instead of truncated.
+    pub fn save_adapter_cursor(
+        &self,
+        project: ProjectId,
+        tool: ToolId,
+        cursor: &str,
+        at: Timestamp,
+    ) -> StorageResult<()> {
+        const MAX_CURSOR_LENGTH: usize = 1024 * 1024;
+        if cursor.len() > MAX_CURSOR_LENGTH {
+            return Err(StorageError::InvalidInput {
+                message: format!("an adapter cursor is longer than {MAX_CURSOR_LENGTH} bytes"),
+            });
         }
-        outcome
+        self.database.with_connection(|connection| {
+            connection.execute(
+                "INSERT INTO adapter_cursors (project_id, tool_id, cursor, updated_at)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT (project_id, tool_id) DO UPDATE SET
+                    cursor = excluded.cursor,
+                    updated_at = excluded.updated_at",
+                params![project.get(), tool.get(), cursor, at.as_millis()],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Attaches trusted adapter metadata to an already recorded change set.
+    ///
+    /// This is the late-metadata case: the built-in watcher can record a file
+    /// revision first, and an adapter learns the agent, model or external
+    /// reference afterwards. The original change set is **not** rewritten; a
+    /// single explicit annotation row is added, and readers can show the link.
+    /// An annotation that already exists is left untouched, so re-delivery never
+    /// changes recorded history.
+    #[allow(clippy::too_many_arguments)]
+    pub fn annotate_change_set(
+        &self,
+        project: ProjectId,
+        change_set: ChangeSetId,
+        tool: ToolId,
+        instance: Option<ToolInstanceId>,
+        agent: Option<AgentId>,
+        segment: Option<ExecutionSegmentId>,
+        model: &ModelContext,
+        external_ref: Option<&str>,
+        attribution: &Attribution,
+        at: Timestamp,
+    ) -> StorageResult<bool> {
+        validate_reference(external_ref, "external reference")?;
+        self.database.with_connection(|connection| {
+            // The annotation is scoped to the change set's own project; a
+            // mismatched project is refused instead of linking across projects.
+            let owner: Option<i64> = connection
+                .query_row(
+                    "SELECT project_id FROM change_sets WHERE id = ?1",
+                    [change_set.get()],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if owner != Some(project.get()) {
+                return Err(StorageError::NotFound {
+                    entity: "change set",
+                    id: change_set.get().to_string(),
+                });
+            }
+            let inserted = connection.execute(
+                "INSERT INTO change_set_annotations
+                    (change_set_id, tool_id, tool_instance_id, agent_id,
+                     execution_segment_id, router, provider, model, external_ref,
+                     attribution_source, attribution_confidence, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                 ON CONFLICT (change_set_id) DO NOTHING",
+                params![
+                    change_set.get(),
+                    tool.get(),
+                    instance.map(ToolInstanceId::get),
+                    agent.map(AgentId::get),
+                    segment.map(ExecutionSegmentId::get),
+                    model.router(),
+                    model.provider(),
+                    model.model(),
+                    external_ref,
+                    attribution.source(),
+                    attribution.confidence().as_str(),
+                    at.as_millis()
+                ],
+            )?;
+            Ok(inserted > 0)
+        })
     }
 
     /// Reads the attribution of one recorded change set.
@@ -1048,90 +1168,427 @@ impl SqliteIntegrationRepository {
         })
     }
 
-    fn claim_event(
+    fn in_transaction<T>(
         &self,
-        project: ProjectId,
-        tool: ToolId,
-        scope: &str,
-        key: &str,
-        at: Timestamp,
-    ) -> StorageResult<EventClaim> {
+        work: impl FnOnce(&Transaction<'_>) -> StorageResult<T>,
+    ) -> StorageResult<T> {
         self.database.with_connection(|connection| {
-            if let Some((_id, change_set)) = connection
-                .query_row(
-                    "SELECT id, change_set_id FROM integration_events
-                     WHERE project_id = ?1 AND tool_id = ?2
-                       AND instance_scope = ?3 AND dedup_key = ?4",
-                    params![project.get(), tool.get(), scope, key],
-                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<i64>>(1)?)),
-                )
-                .optional()?
-            {
-                return match change_set {
-                    Some(change_set) => Ok(EventClaim::Duplicate {
-                        change_set: Some(ChangeSetId::new(change_set)?),
-                    }),
-                    None => Ok(EventClaim::InProgress),
-                };
+            let transaction =
+                Transaction::new_unchecked(connection, TransactionBehavior::Immediate)?;
+            let value = work(&transaction)?;
+            transaction.commit()?;
+            Ok(value)
+        })
+    }
+}
+
+/// Duration after which a legacy in-progress claim is considered abandoned.
+///
+/// The current ingest path writes the claim and the record in one transaction,
+/// so it can never leave an in-progress row behind. Only rows written by the
+/// previous two-step implementation can be stale; reclaiming them after this
+/// bound lets an upgraded installation recover instead of blocking the key
+/// forever.
+const STALE_CLAIM_MILLIS: i64 = 5 * 60 * 1000;
+
+fn ensure_tool_tx(
+    transaction: &Transaction<'_>,
+    descriptor: &ToolDescriptor,
+    at: Timestamp,
+) -> StorageResult<ToolId> {
+    transaction.execute(
+        "INSERT INTO tools (key, display_name, created_at)
+         VALUES (?1, ?2, ?3)
+         ON CONFLICT (key) DO UPDATE SET display_name = excluded.display_name",
+        params![
+            descriptor.key().as_str(),
+            descriptor.display_name(),
+            at.as_millis()
+        ],
+    )?;
+    let id: i64 = transaction.query_row(
+        "SELECT id FROM tools WHERE key = ?1",
+        [descriptor.key().as_str()],
+        |row| row.get(0),
+    )?;
+
+    // The descriptor is authoritative: replacing the rows means a capability
+    // the adapter no longer claims stops being advertised.
+    transaction.execute("DELETE FROM tool_capabilities WHERE tool_id = ?1", [id])?;
+    for support in descriptor.capabilities().supports_list() {
+        transaction.execute(
+            "INSERT INTO tool_capabilities (tool_id, capability, mechanism)
+             VALUES (?1, ?2, ?3)",
+            params![id, support.capability.as_str(), support.mechanism.as_str()],
+        )?;
+    }
+
+    ToolId::new(id).map_err(StorageError::from)
+}
+
+fn ensure_instance_tx(
+    transaction: &Transaction<'_>,
+    project: ProjectId,
+    tool: ToolId,
+    instance: Option<&ToolInstanceKey>,
+    at: Timestamp,
+) -> StorageResult<Option<ToolInstanceId>> {
+    let Some(instance) = instance else {
+        return Ok(None);
+    };
+
+    if let Some(id) = transaction
+        .query_row(
+            "SELECT id FROM tool_instances
+             WHERE project_id = ?1 AND tool_id = ?2 AND instance_key = ?3",
+            params![project.get(), tool.get(), instance.as_str()],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?
+    {
+        return ToolInstanceId::new(id)
+            .map(Some)
+            .map_err(StorageError::from);
+    }
+
+    transaction.execute(
+        "INSERT INTO tool_instances (project_id, tool_id, instance_key, created_at)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![project.get(), tool.get(), instance.as_str(), at.as_millis()],
+    )?;
+    ToolInstanceId::new(transaction.last_insert_rowid())
+        .map(Some)
+        .map_err(StorageError::from)
+}
+
+fn ensure_agent_tx(
+    transaction: &Transaction<'_>,
+    project: ProjectId,
+    tool: ToolId,
+    instance: Option<ToolInstanceId>,
+    scope: &str,
+    identity: &AgentIdentity,
+    at: Timestamp,
+) -> StorageResult<AgentId> {
+    let existing: Option<(i64, String)> = transaction
+        .query_row(
+            "SELECT id, kind FROM agents
+             WHERE project_id = ?1 AND tool_id = ?2 AND instance_key = ?3 AND name = ?4",
+            params![project.get(), tool.get(), scope, identity.name()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+
+    let id = if let Some((id, stored_kind)) = existing {
+        // An adapter may learn a role later. A known role is never replaced,
+        // and an unknown one is only upgraded.
+        if stored_kind == AgentKind::Unknown.as_str() && identity.kind() != AgentKind::Unknown {
+            transaction.execute(
+                "UPDATE agents SET kind = ?1 WHERE id = ?2",
+                params![identity.kind().as_str(), id],
+            )?;
+        }
+        id
+    } else {
+        let parent = match identity.parent() {
+            Some(parent_name) => {
+                let parent: Option<i64> = transaction
+                    .query_row(
+                        "SELECT id FROM agents
+                         WHERE project_id = ?1 AND tool_id = ?2
+                           AND instance_key = ?3 AND name = ?4",
+                        params![project.get(), tool.get(), scope, parent_name],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                Some(parent.ok_or_else(|| StorageError::Conflict {
+                    message: format!(
+                        "parent agent '{parent_name}' is not registered for this tool instance"
+                    ),
+                })?)
             }
+            None => None,
+        };
 
-            connection.execute(
-                "INSERT INTO integration_events
-                    (project_id, tool_id, instance_scope, dedup_key, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![project.get(), tool.get(), scope, key, at.as_millis()],
-            )?;
-            Ok(EventClaim::Claimed {
-                event: EventId::new(connection.last_insert_rowid())?,
-            })
-        })
-    }
+        transaction.execute(
+            "INSERT INTO agents
+                (project_id, tool_id, tool_instance_id, instance_key, name, kind,
+                 parent_agent_id, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                project.get(),
+                tool.get(),
+                instance.map(ToolInstanceId::get),
+                scope,
+                identity.name(),
+                identity.kind().as_str(),
+                parent,
+                at.as_millis()
+            ],
+        )?;
+        transaction.last_insert_rowid()
+    };
 
-    fn complete_event(&self, event: EventId, change_set: ChangeSetId) -> StorageResult<()> {
-        self.database.with_connection(|connection| {
-            connection.execute(
-                "UPDATE integration_events SET change_set_id = ?1 WHERE id = ?2",
-                params![change_set.get(), event.get()],
-            )?;
-            Ok(())
-        })
-    }
-
-    fn release_event(&self, event: EventId) -> StorageResult<()> {
-        self.database.with_connection(|connection| {
-            connection.execute(
-                "DELETE FROM integration_events WHERE id = ?1 AND change_set_id IS NULL",
-                [event.get()],
-            )?;
-            Ok(())
-        })
-    }
+    AgentId::new(id).map_err(StorageError::from)
 }
 
-/// Result of claiming a deduplication key.
-enum EventClaim {
-    Claimed { event: EventId },
-    Duplicate { change_set: Option<ChangeSetId> },
-    InProgress,
+#[allow(clippy::too_many_arguments)]
+fn ensure_session_tx(
+    transaction: &Transaction<'_>,
+    project: ProjectId,
+    tool: ToolId,
+    scope: &str,
+    session_ref: &SessionRef,
+    agent: Option<&AgentIdentity>,
+    parent_ref: Option<&SessionRef>,
+    task_ref: Option<&str>,
+    at: Timestamp,
+) -> StorageResult<SessionId> {
+    if let Some(id) = transaction
+        .query_row(
+            "SELECT session_id FROM adapter_sessions
+             WHERE project_id = ?1 AND tool_id = ?2
+               AND instance_scope = ?3 AND session_ref = ?4",
+            params![project.get(), tool.get(), scope, session_ref.as_str()],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?
+    {
+        return SessionId::new(id).map_err(StorageError::from);
+    }
+
+    let parent = match parent_ref {
+        Some(parent_ref) => {
+            let parent: Option<i64> = transaction
+                .query_row(
+                    "SELECT session_id FROM adapter_sessions
+                     WHERE project_id = ?1 AND tool_id = ?2
+                       AND instance_scope = ?3 AND session_ref = ?4",
+                    params![project.get(), tool.get(), scope, parent_ref.as_str()],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Some(parent.ok_or_else(|| StorageError::Conflict {
+                message: format!(
+                    "parent session '{}' is not registered for this tool instance",
+                    parent_ref.as_str()
+                ),
+            })?)
+        }
+        None => None,
+    };
+
+    transaction.execute(
+        "INSERT INTO sessions
+            (project_id, started_at, agent_name, external_ref,
+             parent_session_id, task_ref)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            project.get(),
+            at.as_millis(),
+            agent.map(AgentIdentity::name),
+            session_ref.as_str(),
+            parent,
+            task_ref
+        ],
+    )?;
+    let session = SessionId::new(transaction.last_insert_rowid())?;
+
+    transaction.execute(
+        "INSERT INTO adapter_sessions
+            (project_id, tool_id, instance_scope, session_ref, session_id, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            project.get(),
+            tool.get(),
+            scope,
+            session_ref.as_str(),
+            session.get(),
+            at.as_millis()
+        ],
+    )?;
+    Ok(session)
 }
 
-/// Identifier of one `integration_events` row.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct EventId(i64);
-
-impl EventId {
-    fn new(value: i64) -> StorageResult<Self> {
-        if value <= 0 {
-            return Err(StorageError::Corrupted {
-                message: format!("integration event id must be positive, got {value}"),
+fn ensure_segment_tx(
+    transaction: &Transaction<'_>,
+    project: ProjectId,
+    session: SessionId,
+    agent: AgentId,
+    model: &ModelContext,
+    at: Timestamp,
+) -> StorageResult<ExecutionSegmentId> {
+    // The three identifiers come from one request, but this path is public: a
+    // caller must not be able to attach a session and an agent from two
+    // different projects to one segment.
+    let owners: Option<(i64, i64)> = transaction
+        .query_row(
+            "SELECT s.project_id, a.project_id
+             FROM sessions s, agents a
+             WHERE s.id = ?1 AND a.id = ?2",
+            params![session.get(), agent.get()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    match owners {
+        Some((session_project, agent_project))
+            if session_project == project.get() && agent_project == project.get() => {}
+        Some(_) => {
+            return Err(StorageError::Conflict {
+                message: "session and agent belong to a different project".to_string(),
             });
         }
-        Ok(Self(value))
+        None => {
+            return Err(StorageError::NotFound {
+                entity: "session or agent",
+                id: format!("{session}/{agent}"),
+            });
+        }
     }
 
-    fn get(self) -> i64 {
-        self.0
+    let latest: Option<LatestSegmentRow> = transaction
+        .query_row(
+            "SELECT id, agent_id, router, provider, model, ordinal, ended_at
+                 FROM execution_segments WHERE session_id = ?1
+                 ORDER BY ordinal DESC LIMIT 1",
+            [session.get()],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                ))
+            },
+        )
+        .optional()?;
+
+    if let Some((id, stored_agent, router, provider, model_name, _, ended_at)) = &latest {
+        let same_agent = *stored_agent == agent.get();
+        let differs = differs(model.router(), router.as_deref())
+            || differs(model.provider(), provider.as_deref())
+            || differs(model.model(), model_name.as_deref());
+        if ended_at.is_none() && same_agent && !differs {
+            return ExecutionSegmentId::new(*id).map_err(StorageError::from);
+        }
     }
+
+    let next_ordinal = latest
+        .as_ref()
+        .map_or(1, |(_, _, _, _, _, ordinal, _)| ordinal + 1);
+    if let Some((id, _, _, _, _, _, None)) = &latest {
+        transaction.execute(
+            "UPDATE execution_segments SET ended_at = ?1 WHERE id = ?2",
+            params![at.as_millis(), id],
+        )?;
+    }
+
+    transaction.execute(
+        "INSERT INTO execution_segments
+            (project_id, session_id, agent_id, ordinal, router, provider, model,
+             started_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            project.get(),
+            session.get(),
+            agent.get(),
+            next_ordinal,
+            model.router(),
+            model.provider(),
+            model.model(),
+            at.as_millis()
+        ],
+    )?;
+    ExecutionSegmentId::new(transaction.last_insert_rowid()).map_err(StorageError::from)
+}
+
+/// Result of claiming a deduplication key inside the ingest transaction.
+enum ClaimOutcome {
+    /// The caller owns the key and must complete it.
+    Claimed,
+    /// The delivery was already recorded.
+    Duplicate(ChangeSetId),
+}
+
+/// Claims a deduplication key, or reports the change set already recorded.
+///
+/// A legacy in-progress row is deleted and reclaimed only after
+/// [`STALE_CLAIM_MILLIS`], so a concurrent delivery that is still inside its own
+/// transaction is never stolen.
+fn claim_event_tx(
+    transaction: &Transaction<'_>,
+    project: ProjectId,
+    tool: ToolId,
+    scope: &str,
+    key: &str,
+    at: Timestamp,
+) -> StorageResult<ClaimOutcome> {
+    if let Some((_id, change_set, created_at)) = transaction
+        .query_row(
+            "SELECT id, change_set_id, created_at FROM integration_events
+             WHERE project_id = ?1 AND tool_id = ?2
+               AND instance_scope = ?3 AND dedup_key = ?4",
+            params![project.get(), tool.get(), scope, key],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, Option<i64>>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            },
+        )
+        .optional()?
+    {
+        if let Some(change_set) = change_set {
+            return Ok(ClaimOutcome::Duplicate(ChangeSetId::new(change_set)?));
+        }
+        let age = at.as_millis().saturating_sub(created_at);
+        if age < STALE_CLAIM_MILLIS {
+            return Err(StorageError::Conflict {
+                message: "a delivery with this deduplication key is still being recorded"
+                    .to_string(),
+            });
+        }
+        transaction.execute(
+            "DELETE FROM integration_events
+             WHERE project_id = ?1 AND tool_id = ?2
+               AND instance_scope = ?3 AND dedup_key = ?4 AND change_set_id IS NULL",
+            params![project.get(), tool.get(), scope, key],
+        )?;
+    }
+
+    transaction.execute(
+        "INSERT INTO integration_events
+            (project_id, tool_id, instance_scope, dedup_key, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![project.get(), tool.get(), scope, key, at.as_millis()],
+    )?;
+    Ok(ClaimOutcome::Claimed)
+}
+
+fn complete_event_tx(
+    transaction: &Transaction<'_>,
+    project: ProjectId,
+    tool: ToolId,
+    scope: &str,
+    key: &str,
+    change_set: ChangeSetId,
+) -> StorageResult<()> {
+    let updated = transaction.execute(
+        "UPDATE integration_events SET change_set_id = ?1
+         WHERE project_id = ?2 AND tool_id = ?3
+           AND instance_scope = ?4 AND dedup_key = ?5 AND change_set_id IS NULL",
+        params![change_set.get(), project.get(), tool.get(), scope, key],
+    )?;
+    if updated != 1 {
+        return Err(StorageError::Conflict {
+            message: "the deduplication claim disappeared while recording".to_string(),
+        });
+    }
+    Ok(())
 }
 
 /// Validates an optional reference supplied outside the typed event model.
@@ -1268,6 +1725,57 @@ mod tests {
             model,
             files,
         }
+    }
+
+    #[test]
+    fn an_adapter_cursor_round_trips_and_survives_a_reopen() {
+        let (temp, storage, project) = fixture();
+        let at = Timestamp::from_millis(1_000).expect("timestamp");
+        let descriptor = descriptor("opencode", "OpenCode");
+        let integrations = storage.integrations();
+        let tool = integrations.ensure_tool(&descriptor, at).expect("tool");
+
+        assert_eq!(
+            integrations.adapter_cursor(project, tool).expect("reads"),
+            None
+        );
+        integrations
+            .save_adapter_cursor(project, tool, r#"{"counters":{"x":1}}"#, at)
+            .expect("saves");
+        assert_eq!(
+            integrations.adapter_cursor(project, tool).expect("reads"),
+            Some(r#"{"counters":{"x":1}}"#.to_string())
+        );
+
+        // Reopening the database keeps the position: a restart resumes instead
+        // of replaying old records or counting tokens twice.
+        drop(storage);
+        let paths = DataPaths::from_root(temp.path().join("data")).expect("paths");
+        let reopened = crate::Storage::open(paths).expect("reopens");
+        assert_eq!(
+            reopened
+                .integrations()
+                .adapter_cursor(project, tool)
+                .expect("reads"),
+            Some(r#"{"counters":{"x":1}}"#.to_string())
+        );
+    }
+
+    #[test]
+    fn an_oversized_adapter_cursor_is_refused_instead_of_truncated() {
+        let (_temp, storage, project) = fixture();
+        let at = Timestamp::from_millis(1_000).expect("timestamp");
+        let descriptor = descriptor("opencode", "OpenCode");
+        let integrations = storage.integrations();
+        let tool = integrations.ensure_tool(&descriptor, at).expect("tool");
+        let oversized = "x".repeat(1024 * 1024 + 1);
+        assert!(integrations
+            .save_adapter_cursor(project, tool, &oversized, at)
+            .is_err());
+        assert_eq!(
+            integrations.adapter_cursor(project, tool).expect("reads"),
+            None
+        );
     }
 
     #[test]
@@ -1907,5 +2415,162 @@ mod tests {
             .tool(&ToolKey::new("opencode").expect("key"))
             .expect("reads")
             .is_none());
+    }
+
+    fn count_uncompleted_claims(storage: &crate::Storage) -> i64 {
+        storage
+            .database()
+            .with_connection(|connection| {
+                connection
+                    .query_row(
+                        "SELECT COUNT(*) FROM integration_events WHERE change_set_id IS NULL",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .map_err(StorageError::from)
+            })
+            .expect("counts")
+    }
+
+    #[test]
+    fn a_successful_ingest_leaves_no_open_claim() {
+        let (_temp, storage, project) = fixture();
+        let integrations = storage.integrations();
+        let mut request = request(
+            project,
+            descriptor("opencode", "OpenCode"),
+            Some("workspace"),
+            "session-1",
+            Some("main"),
+            model("deepseek", "deepseek-v4.1"),
+            changes(&storage, "src/lib.rs", b"content"),
+            1_000,
+        );
+        request.dedup_key = Some("event-1".to_string());
+
+        assert!(matches!(
+            integrations.ingest_change_set(request).expect("records"),
+            IngestOutcome::Recorded { .. }
+        ));
+        assert_eq!(count_uncompleted_claims(&storage), 0);
+    }
+
+    #[test]
+    fn a_fresh_legacy_claim_blocks_and_a_stale_one_is_reclaimed() {
+        let (_temp, storage, project) = fixture();
+        let integrations = storage.integrations();
+        let tool = integrations
+            .ensure_tool(
+                &descriptor("opencode", "OpenCode"),
+                Timestamp::from_millis(1_000).expect("timestamp"),
+            )
+            .expect("tool");
+
+        // Simulate the previous two-step implementation dying between claiming
+        // and recording.
+        let insert_claim = |created_at: i64| {
+            storage
+                .database()
+                .with_connection(|connection| {
+                    connection.execute(
+                        "INSERT INTO integration_events
+                            (project_id, tool_id, instance_scope, dedup_key, created_at)
+                         VALUES (?1, ?2, 'workspace', 'event-1', ?3)",
+                        rusqlite::params![project.get(), tool.get(), created_at],
+                    )?;
+                    Ok(())
+                })
+                .expect("inserts");
+        };
+
+        insert_claim(999_000);
+        let mut fresh = request(
+            project,
+            descriptor("opencode", "OpenCode"),
+            Some("workspace"),
+            "session-1",
+            Some("main"),
+            model("deepseek", "deepseek-v4.1"),
+            changes(&storage, "src/lib.rs", b"content"),
+            1_000_000,
+        );
+        fresh.dedup_key = Some("event-1".to_string());
+        let error = integrations
+            .ingest_change_set(fresh)
+            .expect_err("a fresh claim must not be stolen");
+        assert!(matches!(error, StorageError::Conflict { .. }), "{error}");
+
+        // The abandoned row is old enough to reclaim, so the delivery records.
+        storage
+            .database()
+            .with_connection(|connection| {
+                connection.execute("UPDATE integration_events SET created_at = 600000", [])?;
+                Ok(())
+            })
+            .expect("ages the claim");
+        let mut stale = request(
+            project,
+            descriptor("opencode", "OpenCode"),
+            Some("workspace"),
+            "session-1",
+            Some("main"),
+            model("deepseek", "deepseek-v4.1"),
+            changes(&storage, "src/lib.rs", b"content"),
+            1_000_000,
+        );
+        stale.dedup_key = Some("event-1".to_string());
+        assert!(matches!(
+            integrations.ingest_change_set(stale).expect("records"),
+            IngestOutcome::Recorded { .. }
+        ));
+        assert_eq!(count_uncompleted_claims(&storage), 0);
+    }
+
+    #[test]
+    fn concurrent_deliveries_of_one_event_record_exactly_once() {
+        let (_temp, storage, project) = fixture();
+        let files = changes(&storage, "src/lib.rs", b"content");
+        let tool = descriptor("opencode", "OpenCode");
+
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let storage = storage.clone();
+            let template = request(
+                project,
+                tool.clone(),
+                Some("workspace"),
+                "session-1",
+                Some("main"),
+                model("deepseek", "deepseek-v4.1"),
+                files.clone(),
+                1_000,
+            );
+            handles.push(std::thread::spawn(move || {
+                let mut request = template;
+                request.dedup_key = Some("event-1".to_string());
+                storage.integrations().ingest_change_set(request)
+            }));
+        }
+
+        let mut recorded = 0;
+        let mut duplicates = 0;
+        for handle in handles {
+            match handle.join().expect("thread").expect("ingest") {
+                IngestOutcome::Recorded { .. } => recorded += 1,
+                IngestOutcome::Duplicate { .. } => duplicates += 1,
+                IngestOutcome::Applied => panic!("ingest cannot apply without a change set"),
+            }
+        }
+        assert_eq!(recorded, 1);
+        assert_eq!(duplicates, 3);
+        assert_eq!(count_uncompleted_claims(&storage), 0);
+        assert_eq!(
+            storage
+                .integrations()
+                .change_sets_for_tool(project, tool.key())
+                .expect("lists")
+                .len(),
+            1
+        );
     }
 }
