@@ -28,6 +28,7 @@ pub mod change_repository;
 pub mod data_dir;
 pub mod database;
 pub mod error;
+pub mod integration_repository;
 pub mod migrations;
 mod permissions;
 pub mod project_lock;
@@ -38,7 +39,13 @@ pub mod standards_profiles;
 pub mod storage;
 
 pub use app_settings::SqliteSettingsRepository;
-pub use change_repository::{OperationModelRecord, SessionTrackingRecord, SqliteChangeRepository};
+pub use change_repository::{
+    OperationAttribution, OperationModelRecord, SessionTrackingRecord, SqliteChangeRepository,
+};
+pub use integration_repository::{
+    AgentRecord, ChangeSetAttribution, IngestRequest, InstanceRecord, SegmentRecord,
+    SqliteIntegrationRepository, ToolRecord,
+};
 
 pub use data_dir::{DataPaths, Platform, BLOBS_DIR_NAME, DATABASE_FILE_NAME, DATA_DIR_ENV_VAR};
 pub use database::Database;

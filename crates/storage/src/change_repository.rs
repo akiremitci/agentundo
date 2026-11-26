@@ -31,8 +31,8 @@ use std::path::Path;
 use agentundo_core::path::{normalize_relative, to_portable_string};
 use agentundo_core::{
     ActivityDimension, ActivityEntry, ActivityPage, ActivityQuery, ActivityStatBucket,
-    ActivityStats, ChangeKind, ChangeSet, ChangeSetId, ContentHash, FileChange, FileState,
-    OperationId, ProjectId, SessionId, Timestamp,
+    ActivityStats, AgentId, ChangeKind, ChangeSet, ChangeSetId, ContentHash, ExecutionSegmentId,
+    FileChange, FileState, OperationId, ProjectId, SessionId, Timestamp, ToolId, ToolInstanceId,
 };
 use rusqlite::types::Value;
 use rusqlite::{
@@ -323,6 +323,83 @@ impl SqliteChangeRepository {
                         instruction,
                         provider,
                         model,
+                        created_at.as_millis()
+                    ],
+                )
+                .map_err(|error| {
+                    map_constraint(error, "cannot record operation; record the session first")
+                })?;
+
+            OperationId::new(connection.last_insert_rowid()).map_err(|error| {
+                StorageError::Corrupted {
+                    message: format!("inserted operation id is invalid: {error}"),
+                }
+            })
+        })
+    }
+
+    /// Records an operation with its full integration attribution.
+    ///
+    /// This is the superset of [`Self::record_operation_with_model`]: it also
+    /// stores the tool, tool instance, agent, execution segment, router and the
+    /// attribution's source and confidence. Every value is optional and is
+    /// stored exactly as given; an absent value stays `NULL`, so an integration
+    /// that cannot observe a fact never invents one.
+    pub fn record_operation_with_attribution(
+        &self,
+        session_id: SessionId,
+        attribution: &OperationAttribution<'_>,
+        created_at: Timestamp,
+    ) -> StorageResult<OperationId> {
+        validate_choice(attribution.kind, OPERATION_VOCABULARY, "operation kind")?;
+        validate_choice(attribution.source, OPERATION_VOCABULARY, "operation source")?;
+        if let Some(instruction) = attribution.instruction {
+            validate_non_empty(instruction, "operation instruction")?;
+        }
+        for (value, what) in [
+            (attribution.provider, "provider"),
+            (attribution.model, "model"),
+            (attribution.router, "router"),
+            (attribution.external_ref, "external reference"),
+            (attribution.attribution_source, "attribution source"),
+        ] {
+            if let Some(value) = value {
+                validate_non_empty(value, what)?;
+            }
+        }
+        if let Some(confidence) = attribution.attribution_confidence {
+            validate_choice(
+                confidence,
+                &["reported", "declared", "observed", "unknown"],
+                "attribution confidence",
+            )?;
+        }
+
+        self.database.with_connection(|connection| {
+            connection
+                .execute(
+                    "INSERT INTO operations
+                        (session_id, kind, source, instruction, provider, model, router,
+                         tool_id, tool_instance_id, agent_id, execution_segment_id,
+                         external_ref, attribution_source, attribution_confidence, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                    params![
+                        session_id.get(),
+                        attribution.kind,
+                        attribution.source,
+                        attribution.instruction,
+                        attribution.provider,
+                        attribution.model,
+                        attribution.router,
+                        attribution.tool_id.map(ToolId::get),
+                        attribution.tool_instance_id.map(ToolInstanceId::get),
+                        attribution.agent_id.map(AgentId::get),
+                        attribution
+                            .execution_segment_id
+                            .map(ExecutionSegmentId::get),
+                        attribution.external_ref,
+                        attribution.attribution_source,
+                        attribution.attribution_confidence,
                         created_at.as_millis()
                     ],
                 )
@@ -887,6 +964,41 @@ pub struct OperationModelRecord {
     pub provider: Option<String>,
     /// Model in use when the operation was recorded.
     pub model: Option<String>,
+}
+
+/// Full attribution stored on one operation.
+///
+/// Every field except `kind` and `source` is optional. The router, provider and
+/// model are independent: a request that goes through an API router keeps that
+/// router in `router` and its real provider in `provider`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OperationAttribution<'a> {
+    /// How the operation came to be (`agent`, `user`, `cli` or `watcher`).
+    pub kind: &'a str,
+    /// Who reported it; shares the operation vocabulary.
+    pub source: &'a str,
+    /// User instruction that triggered the operation.
+    pub instruction: Option<&'a str>,
+    /// Real provider behind the model.
+    pub provider: Option<&'a str>,
+    /// Model identifier.
+    pub model: Option<&'a str>,
+    /// API router the request passed through, when any.
+    pub router: Option<&'a str>,
+    /// Tool that produced the operation.
+    pub tool_id: Option<ToolId>,
+    /// Concrete tool instance, when reported.
+    pub tool_instance_id: Option<ToolInstanceId>,
+    /// Agent that performed the operation.
+    pub agent_id: Option<AgentId>,
+    /// Execution segment the operation belongs to.
+    pub execution_segment_id: Option<ExecutionSegmentId>,
+    /// The adapter's own operation identifier.
+    pub external_ref: Option<&'a str>,
+    /// Identifier of the reporting path, for example `opencode.plugin`.
+    pub attribution_source: Option<&'a str>,
+    /// Reliability of the attribution.
+    pub attribution_confidence: Option<&'a str>,
 }
 
 /// Raw column values of `change_sets`, before domain validation.
