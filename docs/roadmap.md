@@ -1,0 +1,72 @@
+<!--
+  Copyright (c) 2026 Ahmet Kiremitci.
+  Licensed under the Apache License, Version 2.0.
+
+  File: roadmap.md
+  Author: Ahmet Kiremitci
+  Description: Agreed remaining development order for AgentUndo
+-->
+
+# AgentUndo Roadmap
+
+## Purpose
+
+This file records the agreed remaining development order. Phases are completed in
+the listed order, and each phase closes only after its tests pass, a read-only
+review has run, and the work has been merged to `main`. Completed work is recorded
+in [CHANGELOG.md](../CHANGELOG.md); deferred debt lives in
+[technical-debt.md](technical-debt.md). This document therefore carries only what
+is still ahead, plus a short summary of what is already closed.
+
+## Completed
+
+- **Phase 1 — Foundation.** Workspace, core contracts, SQLite storage foundation,
+  the CLI skeleton, the Tauri 2 shell, and the frontend skeleton.
+- **Phase 2 — Recovery and storage hardening.** Snapshots, plan/apply with a
+  fingerprint guard, dry run and anchored filesystem operations; closed for
+  macOS and Linux. Windows remains compile-verified and runtime-unverified
+  (`WIN-2` in `docs/technical-debt.md`).
+- **Phase 3 — Screens P3-1..P3-5.** Projects, Activity History, Dashboard,
+  Recovery UX, and Settings.
+- **P3-6 — Standards compliance.** Deterministic offline scan over project files
+  plus the Standards Compliance screen.
+- **P3-7A/B/C — AI provider infrastructure.** Provider core, local Ollama,
+  consent, quota and keychain.
+- **P3-7E — Standards profiles.** Profile registry, SQLite persistence, IPC CRUD
+  and per-project assignment.
+- **Release infrastructure and build repair.** Tauri hooks, application
+  identifier, icons, CI, and the changelog/README baseline.
+
+See [CHANGELOG.md](../CHANGELOG.md) for the detail of each item.
+
+## In progress
+
+**P3-8 — Agent/model/task-level tracking and agent-level undo/redo.**
+
+- Record the provider, model, parent session and task for every change set.
+- Aggregate statistics per agent, model and task.
+- Agent-level undo/redo scopes, including task scope and the orchestrator session
+  tree scope.
+- Duplicate prevention, so a repeated or replayed record never produces a second
+  change set.
+
+## Remaining (user-approved order)
+
+1. Background operation when the window is closed: macOS menu bar and
+   Windows/Linux system tray, pause and resume of tracking, optional start at
+   login, and a safe full exit.
+2. AI Review.
+3. Code Improvement.
+4. End-to-end tests against real OpenCode multi-agent scenarios. This includes a
+   real OpenCode event integration: today tracking is recorded manually through
+   `agentundo changes record`, and no automatic OpenCode event ingestion exists
+   yet.
+5. Platform packaging and release validation: Windows and Linux installer
+   verification, plus code signing and notarization as a product decision.
+
+## Notes
+
+- AI provider usage stays optional. Free and local models are preferred, and a
+  paid API requires explicit user approval before it is used.
+- Windows items are not closed without real Windows runtime evidence (`WIN-2`);
+  a compile or clippy pass for a Windows target is not runtime proof.
