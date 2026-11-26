@@ -48,6 +48,7 @@ version = "0.1.0-alpha"
 dependencies = [
  "agentundo-ai",
  "agentundo-core",
+ "agentundo-integrations",
  "agentundo-recovery",
  "agentundo-storage",
  "notify",
@@ -88,6 +89,17 @@ name = "agentundo-diff"
 version = "0.1.0"
 dependencies = [
  "agentundo-core",
+]
+
+[[package]]
+name = "agentundo-integrations"
+version = "0.1.0-alpha"
+dependencies = [
+ "agentundo-core",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

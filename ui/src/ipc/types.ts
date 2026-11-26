@@ -42,6 +42,9 @@ export const IPC_COMMANDS = {
     startupStatus: 'startup_status',
     startupSetAutostart: 'startup_set_autostart',
     desktopSetLocale: 'desktop_set_locale',
+    // Tool integrations (P3-11)
+    integrationStatus: 'integration_status',
+    integrationSetEnabled: 'integration_set_enabled',
 } as const;
 
 /** Union of every exposed IPC command name. */
@@ -716,6 +719,68 @@ export interface MonitorStatusDto {
     lastRecordedAt: string | null;
     /** Last watcher error, shown instead of hiding a failure. */
     lastError: string | null;
+}
+
+
+/** Support level of one capability, as proven by the adapter. */
+export type IntegrationCapabilityStatus = 'supported' | 'partial' | 'unsupported';
+
+/** One capability row of an adapter's honest capability matrix. */
+export interface IntegrationCapabilityRowDto {
+    /** Stable capability key such as `tool-detection` or `file-changes`. */
+    capability: string;
+    /** What the adapter can actually report. */
+    status: IntegrationCapabilityStatus;
+    /** How the fact is learned, when supported. */
+    mechanism: string | null;
+}
+
+/** One adapter as shown in the integration management screen. */
+export interface IntegrationAdapterDto {
+    /** Stable tool key. */
+    tool: string;
+    /** Display name. */
+    displayName: string;
+    /** Whether the tool's local data was detected. */
+    installed: boolean;
+    /** Reported tool version, when a record exposes one. */
+    version: string | null;
+    /** Whether the adapter is enabled. */
+    enabled: boolean;
+    /** Last adapter error, shown instead of hiding a failure. */
+    lastError: string | null;
+    /** Time of the last event in Unix milliseconds. */
+    lastEventAt: number | null;
+    /** Every capability, with its honest support level. */
+    capabilities: readonly IntegrationCapabilityRowDto[];
+    /** Limitation note from detection. */
+    note: string | null;
+    /** Steps the user may take to make the adapter useful. */
+    setupSteps: readonly string[];
+}
+
+/** One live event emitted by the integration runtime. */
+export interface IntegrationLiveEventDto {
+    /** Stable event kind such as `session.started` or `file.changed`. */
+    kind: string;
+    /** Stable tool key. */
+    tool: string;
+    /** Project the event belongs to. */
+    projectId: number;
+    /** Adapter session reference, when the event has one. */
+    session: string | null;
+    /** Agent name, when reported. */
+    agent: string | null;
+    /** Router, when reported. */
+    router: string | null;
+    /** Provider, when reported. */
+    provider: string | null;
+    /** Model, when reported. */
+    model: string | null;
+    /** Observation time in Unix milliseconds. */
+    at: number;
+    /** Human readable detail for errors and notes. */
+    message: string | null;
 }
 
 /** Auto-start state as reported by the operating system. */

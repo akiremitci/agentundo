@@ -7,7 +7,7 @@
 
 [workspace]
 resolver = "2"
-members = ["crates/core", "crates/storage", "crates/diff", "crates/recovery", "crates/ai", "crates/cli", "src-tauri"]
+members = ["crates/core", "crates/storage", "crates/diff", "crates/recovery", "crates/ai", "crates/integrations", "crates/cli", "src-tauri"]
 
 [workspace.package]
 version = "0.1.0-alpha"
@@ -22,6 +22,7 @@ agentundo-storage = { path = "crates/storage", version = "0.1.0-alpha" }
 agentundo-diff = { path = "crates/diff", version = "0.1.0" }
 agentundo-recovery = { path = "crates/recovery", version = "0.1.0" }
 agentundo-ai = { path = "crates/ai", version = "0.1.0-alpha" }
+agentundo-integrations = { path = "crates/integrations", version = "0.1.0-alpha" }
 thiserror = "1"
 sha2 = "0.10"
 rusqlite = { version = "0.42", features = ["bundled"] }

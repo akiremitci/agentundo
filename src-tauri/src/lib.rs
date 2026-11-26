@@ -18,6 +18,7 @@
 mod activity;
 mod commands;
 mod desktop;
+mod integration_runtime;
 mod monitor;
 mod recovery;
 mod state;
@@ -39,6 +40,10 @@ pub use commands::{
 pub use desktop::{
     desktop_set_locale, monitor_set_paused, monitor_set_watcher, monitor_status,
     startup_set_autostart, startup_status, DesktopState, StartupStatusDto,
+};
+pub use integration_runtime::{
+    integration_set_enabled, integration_status, IntegrationAdapterDto,
+    IntegrationCapabilityRowDto, IntegrationLiveEvent, IntegrationService,
 };
 pub use monitor::{Monitor, MonitorStatus};
 pub use recovery::{
@@ -74,9 +79,11 @@ pub fn run() {
         .manage(AppState::new())
         .manage(Monitor::new())
         .manage(DesktopState::new())
+        .manage(IntegrationService::new())
         .setup(|app| {
             tray::setup(app.handle())?;
             desktop::initialise(app.handle());
+            integration_runtime::initialise(app.handle());
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -117,7 +124,9 @@ pub fn run() {
             desktop::monitor_set_watcher,
             desktop::startup_status,
             desktop::startup_set_autostart,
-            desktop::desktop_set_locale
+            desktop::desktop_set_locale,
+            integration_runtime::integration_status,
+            integration_runtime::integration_set_enabled
         ])
         .build(tauri::generate_context!())
         .expect("failed to build the AgentUndo desktop shell")
@@ -133,9 +142,13 @@ pub fn run() {
                     return;
                 }
                 state.begin_quit();
+                app.state::<IntegrationService>().shutdown();
                 app.state::<Monitor>().shutdown();
             }
-            tauri::RunEvent::Exit => app.state::<Monitor>().shutdown(),
+            tauri::RunEvent::Exit => {
+                app.state::<IntegrationService>().shutdown();
+                app.state::<Monitor>().shutdown();
+            }
             #[cfg(target_os = "macos")]
             tauri::RunEvent::Reopen { .. } => desktop::show_main_window(app),
             _ => {}

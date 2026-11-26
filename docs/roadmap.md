@@ -65,7 +65,7 @@ Nothing is in progress. The next phase starts from the first remaining item.
 
 ## Remaining (user-approved order)
 
-1. **P3-11 — Multi-tool adapters and dynamic agent/model tracking.** Separate
+1. **P3-11 — Multi-tool adapters and dynamic agent/model tracking (implemented).** Separate
    integration work for OpenCode, Claude Code, Google Antigravity, OpenAI Codex
    and Cursor. Each adapter may be enabled and disabled independently, and its
    supported capabilities, mechanisms and limits must be documented from

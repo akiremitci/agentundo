@@ -28,8 +28,10 @@ pub mod change_repository;
 pub mod data_dir;
 pub mod database;
 pub mod error;
+pub mod event_sink;
 pub mod integration_repository;
 pub mod migrations;
+pub mod observe;
 mod permissions;
 pub mod project_lock;
 pub mod project_repository;
@@ -43,13 +45,14 @@ pub use change_repository::{
     OperationAttribution, OperationModelRecord, SessionTrackingRecord, SqliteChangeRepository,
 };
 pub use integration_repository::{
-    AgentRecord, ChangeSetAttribution, IngestRequest, InstanceRecord, SegmentRecord,
-    SqliteIntegrationRepository, ToolRecord,
+    AdapterStatusRecord, AgentRecord, ChangeSetAttribution, IngestRequest, InstanceRecord,
+    SegmentRecord, SqliteIntegrationRepository, ToolRecord,
 };
 
 pub use data_dir::{DataPaths, Platform, BLOBS_DIR_NAME, DATABASE_FILE_NAME, DATA_DIR_ENV_VAR};
 pub use database::Database;
 pub use error::{StorageError, StorageResult};
+pub use event_sink::StorageEventSink;
 pub use migrations::{latest_version, MIGRATIONS};
 pub use project_lock::{LockHolderInfo, LockLiveness, ProjectLock};
 pub use project_repository::SqliteProjectRepository;

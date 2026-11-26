@@ -1,0 +1,655 @@
+// Copyright (c) 2026 Ahmet Kiremitci.
+// Licensed under the Apache License, Version 2.0.
+//
+// File: opencode.rs
+// Author: Ahmet Kiremitci
+// Description: Read-only OpenCode adapter over its local SQLite database
+
+//! OpenCode adapter.
+//!
+//! OpenCode stores sessions, messages and tool parts in `opencode.db`. The
+//! adapter opens that database strictly read-only and translates the documented
+//! `session_v2` and `session_part` rows into neutral events:
+//!
+//! - `session_v2` supplies the session, parent session, agent, model, provider,
+//!   token totals and archive time.
+//! - `session_part` rows named `edit`, `write`, `patch` or `apply_patch` supply
+//!   the changed paths.
+//! - `model-switched` and `agent-switched` message rows are read as the same
+//!   facts the `session_v2` columns expose; the poller compares them with the
+//!   last observed state.
+//!
+//! No capability is claimed for a fact the database does not contain. A router,
+//! for example, is not stored by OpenCode, so the descriptor omits router
+//! detection instead of guessing it from the provider.
+
+use std::collections::BTreeSet;
+use std::path::{Component, Path, PathBuf};
+
+use agentundo_core::integration::{
+    AdapterCapability, AdapterEvent, AdapterEventKind, AgentIdentity, AgentKind, ModelContext,
+    ObservedFile, OperationObservation, SessionRef, ToolDescriptor, ToolEventContext, UsageReport,
+};
+use agentundo_core::Timestamp;
+use rusqlite::Connection;
+
+use crate::discovery::opencode_database;
+use crate::{
+    descriptor, AdapterError, CapabilityPairs, PollContext, PollCursor, ToolAdapter, ToolDetection,
+    OPENCODE_KEY,
+};
+
+/// Model context reported by an OpenCode session row.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ReportedModel {
+    provider: Option<String>,
+    model: Option<String>,
+}
+
+impl ReportedModel {
+    fn context(&self) -> ModelContext {
+        let mut context = ModelContext::unknown();
+        if let Some(provider) = &self.provider {
+            if let Ok(next) = context.clone().with_provider(provider) {
+                context = next;
+            }
+        }
+        if let Some(model) = &self.model {
+            if let Ok(next) = context.clone().with_model(model) {
+                context = next;
+            }
+        }
+        context
+    }
+
+    fn signature(&self) -> String {
+        format!(
+            "{}|{}",
+            self.provider.as_deref().unwrap_or(""),
+            self.model.as_deref().unwrap_or("")
+        )
+    }
+}
+
+/// OpenCode adapter implementation.
+pub struct OpenCodeAdapter;
+
+impl ToolAdapter for OpenCodeAdapter {
+    fn key(&self) -> &'static str {
+        OPENCODE_KEY
+    }
+
+    fn descriptor(&self) -> ToolDescriptor {
+        const CAPABILITIES: CapabilityPairs = &[
+            (
+                AdapterCapability::ToolDetection,
+                agentundo_core::integration::IntegrationMechanism::StateFile,
+            ),
+            (
+                AdapterCapability::AgentDetection,
+                agentundo_core::integration::IntegrationMechanism::StateFile,
+            ),
+            (
+                AdapterCapability::SubagentDetection,
+                agentundo_core::integration::IntegrationMechanism::StateFile,
+            ),
+            (
+                AdapterCapability::ModelDetection,
+                agentundo_core::integration::IntegrationMechanism::StateFile,
+            ),
+            (
+                AdapterCapability::ProviderDetection,
+                agentundo_core::integration::IntegrationMechanism::StateFile,
+            ),
+            (
+                AdapterCapability::SessionDetection,
+                agentundo_core::integration::IntegrationMechanism::StateFile,
+            ),
+            (
+                AdapterCapability::FileChanges,
+                agentundo_core::integration::IntegrationMechanism::StateFile,
+            ),
+            (
+                AdapterCapability::ModelChanges,
+                agentundo_core::integration::IntegrationMechanism::StateFile,
+            ),
+            (
+                AdapterCapability::AgentChanges,
+                agentundo_core::integration::IntegrationMechanism::StateFile,
+            ),
+            (
+                AdapterCapability::TokenUsage,
+                agentundo_core::integration::IntegrationMechanism::StateFile,
+            ),
+        ];
+        descriptor(OPENCODE_KEY, "OpenCode", CAPABILITIES)
+    }
+
+    fn detect(&self, home: &Path) -> ToolDetection {
+        crate::discovery::detect_opencode(home)
+    }
+
+    fn poll(
+        &self,
+        context: &PollContext<'_>,
+        cursor: &mut PollCursor,
+    ) -> Result<Vec<AdapterEvent>, AdapterError> {
+        let home = context.home;
+        let database = opencode_database(home);
+        if !database.is_file() {
+            return Err(AdapterError::unavailable("opencode.db was not found"));
+        }
+        poll_database(&database, context, cursor)
+    }
+}
+
+/// Polls one OpenCode database. Exposed for fixture tests.
+pub fn poll_database(
+    database: &Path,
+    context: &PollContext<'_>,
+    cursor: &mut PollCursor,
+) -> Result<Vec<AdapterEvent>, AdapterError> {
+    let connection = crate::open_read_only(database).map_err(|error| AdapterError::Database {
+        path: database.to_path_buf(),
+        message: error.to_string(),
+    })?;
+
+    let has_v2: bool = connection
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'session_v2')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|error| AdapterError::Database {
+            path: database.to_path_buf(),
+            message: error.to_string(),
+        })?;
+    if !has_v2 {
+        return Err(AdapterError::unavailable(
+            "this OpenCode database has no session_v2 table; the legacy schema is not supported by this adapter yet",
+        ));
+    }
+
+    let root = context.root.to_string_lossy().to_string();
+    let like = format!("{root}/%");
+
+    // The first poll starts at "now": a fresh installation must not replay
+    // pre-monitoring history into the activity log. The cursor is persisted, so
+    // later polls resume from the last observed record.
+    let mut watermark = cursor.counter("opencode.watermark");
+    if watermark == 0 {
+        watermark = context.now.as_millis();
+        cursor.set_counter("opencode.watermark", watermark);
+    }
+    let mut statement = connection
+        .prepare(
+            "SELECT id, parent_id, agent, model, tokens_input, tokens_output,
+                    time_created, time_updated, time_archived
+             FROM session_v2
+             WHERE (directory = ?1 OR path = ?1 OR directory LIKE ?2)
+               AND time_updated >= ?3
+             ORDER BY time_updated DESC
+             LIMIT 50",
+        )
+        .map_err(|error| AdapterError::Database {
+            path: database.to_path_buf(),
+            message: error.to_string(),
+        })?;
+    let sessions = statement
+        .query_map(
+            [root.as_str(), like.as_str(), &watermark.to_string()],
+            |row| {
+                Ok(SessionRow {
+                    id: row.get(0)?,
+                    parent_id: row.get(1)?,
+                    agent: row.get(2)?,
+                    model: row.get(3)?,
+                    tokens_input: row.get::<_, i64>(4)?.max(0) as u64,
+                    tokens_output: row.get::<_, i64>(5)?.max(0) as u64,
+                    time_created: row.get(6)?,
+                    time_updated: row.get(7)?,
+                    time_archived: row.get(8)?,
+                })
+            },
+        )
+        .map_err(|error| AdapterError::Database {
+            path: database.to_path_buf(),
+            message: error.to_string(),
+        })?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| AdapterError::Database {
+            path: database.to_path_buf(),
+            message: error.to_string(),
+        })?;
+    drop(statement);
+
+    let mut events = Vec::new();
+    let mut newest = watermark;
+
+    for session in &sessions {
+        let at = Timestamp::from_millis(session.time_updated.max(session.time_created)).map_err(
+            |error| AdapterError::unavailable(format!("invalid OpenCode session time: {error}")),
+        )?;
+        let session_ref = SessionRef::new(&session.id).map_err(|error| {
+            AdapterError::unavailable(format!("invalid OpenCode session id: {error}"))
+        })?;
+        let model = parse_model(session.model.as_deref());
+        let agent_name = session
+            .agent
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty());
+
+        let state_key = format!("opencode.session.{}", session.id);
+        let state = format!(
+            "{}|{}|{}",
+            agent_name.unwrap_or(""),
+            model.signature(),
+            session.parent_id.as_deref().unwrap_or("")
+        );
+        if cursor.mark(&state_key).is_none() {
+            let agent =
+                agent_name.and_then(|name| AgentIdentity::new(name, AgentKind::Unknown).ok());
+            events.push(event(
+                context,
+                &session_ref,
+                at,
+                AdapterEventKind::SessionStarted {
+                    agent,
+                    task_ref: None,
+                    parent: session
+                        .parent_id
+                        .as_deref()
+                        .and_then(|parent| SessionRef::new(parent).ok()),
+                },
+            ));
+            cursor.set_mark(state_key.clone(), state.clone());
+            if model.provider.is_some() || model.model.is_some() {
+                events.push(event(
+                    context,
+                    &session_ref,
+                    at,
+                    AdapterEventKind::ModelChanged(model.context()),
+                ));
+            }
+        } else {
+            let previous = cursor.mark(&state_key).unwrap_or("").to_string();
+            let (previous_agent, previous_model) = split_state(&previous);
+            if previous_agent != agent_name.unwrap_or("") {
+                if let Some(name) = agent_name {
+                    if let Ok(identity) = AgentIdentity::new(name, AgentKind::Unknown) {
+                        events.push(event(
+                            context,
+                            &session_ref,
+                            at,
+                            AdapterEventKind::AgentChanged(identity),
+                        ));
+                    }
+                }
+            }
+            if previous_model != model.signature()
+                && (model.provider.is_some() || model.model.is_some())
+            {
+                events.push(event(
+                    context,
+                    &session_ref,
+                    at,
+                    AdapterEventKind::ModelChanged(model.context()),
+                ));
+            }
+            cursor.set_mark(state_key.clone(), state);
+        }
+
+        // Token totals are cumulative per session; only the delta is reported so
+        // a repeated poll never inflates the recorded usage.
+        let in_key = format!("opencode.tokens.{}.in", session.id);
+        let out_key = format!("opencode.tokens.{}.out", session.id);
+        let previous_input = cursor.counter(&in_key).max(0) as u64;
+        let previous_output = cursor.counter(&out_key).max(0) as u64;
+        if session.time_updated >= watermark
+            && (session.tokens_input > previous_input || session.tokens_output > previous_output)
+        {
+            events.push(event(
+                context,
+                &session_ref,
+                at,
+                AdapterEventKind::UsageReported(UsageReport::new(
+                    session.tokens_input.saturating_sub(previous_input),
+                    session.tokens_output.saturating_sub(previous_output),
+                )),
+            ));
+            cursor.set_counter(in_key, session.tokens_input as i64);
+            cursor.set_counter(out_key, session.tokens_output as i64);
+        }
+
+        if session.time_archived.is_some() {
+            let key = format!("opencode.ended.{}", session.id);
+            if cursor.mark(&key).is_none() {
+                events.push(event(
+                    context,
+                    &session_ref,
+                    at,
+                    AdapterEventKind::SessionEnded,
+                ));
+                cursor.set_mark(key, "1");
+            }
+        }
+
+        let parts = change_parts(&connection, &session.id, watermark).map_err(|error| {
+            AdapterError::Database {
+                path: database.to_path_buf(),
+                message: error.to_string(),
+            }
+        })?;
+        for part in parts {
+            newest = newest.max(part.time_created);
+            let Some(observed) = part.change_kind() else {
+                continue;
+            };
+            let Some(relative) = normalize_reported_path(&observed.path, context.root) else {
+                continue;
+            };
+            let Ok(file) = ObservedFile::new(&relative) else {
+                continue;
+            };
+            let dedup = format!(
+                "opencode:{}:{}:{}",
+                session.id, part.message_id, part.ordinal
+            );
+            let at = Timestamp::from_millis(part.time_created).unwrap_or(context.now);
+            events.push(event(
+                context,
+                &session_ref,
+                at,
+                AdapterEventKind::ChangesObserved {
+                    operation: OperationObservation {
+                        kind: agentundo_core::integration::OperationKind::Agent,
+                        instruction: None,
+                        external_ref: observed.part_id.clone(),
+                        dedup_key: Some(dedup),
+                        model: model.context(),
+                    },
+                    files: vec![file],
+                },
+            ));
+        }
+    }
+
+    if newest > watermark {
+        cursor.set_counter("opencode.watermark", newest);
+    }
+    Ok(events)
+}
+
+fn change_parts(
+    connection: &Connection,
+    session_id: &str,
+    watermark: i64,
+) -> Result<Vec<PartRow>, rusqlite::Error> {
+    let mut statement = connection.prepare(
+        "SELECT message_id, ordinal, data, time_created
+         FROM session_part
+         WHERE session_id = ?1 AND type = 'tool' AND time_created >= ?2
+         ORDER BY time_created ASC
+         LIMIT 2000",
+    )?;
+    let rows = statement.query_map([session_id, &watermark.to_string()], |row| {
+        Ok(PartRow {
+            message_id: row.get(0)?,
+            ordinal: row.get(1)?,
+            data: row.get(2)?,
+            time_created: row.get(3)?,
+        })
+    })?;
+    rows.collect()
+}
+
+struct SessionRow {
+    id: String,
+    parent_id: Option<String>,
+    agent: Option<String>,
+    model: Option<String>,
+    tokens_input: u64,
+    tokens_output: u64,
+    time_created: i64,
+    time_updated: i64,
+    time_archived: Option<i64>,
+}
+
+struct PartRow {
+    message_id: String,
+    ordinal: i64,
+    data: String,
+    time_created: i64,
+}
+
+impl PartRow {
+    fn change_kind(&self) -> Option<ObservedPart> {
+        let value: serde_json::Value = serde_json::from_str(&self.data).ok()?;
+        let name = value.get("name")?.as_str()?;
+        if !matches!(
+            name,
+            "edit" | "write" | "patch" | "apply_patch" | "multiedit"
+        ) {
+            return None;
+        }
+        let state = value.get("state")?;
+        if state.get("status").and_then(|status| status.as_str()) != Some("completed") {
+            return None;
+        }
+        let input = state.get("input")?;
+        let path = ["path", "filePath", "file_path", "target_file"]
+            .iter()
+            .find_map(|key| input.get(*key).and_then(|value| value.as_str()))?;
+        Some(ObservedPart {
+            path: path.to_owned(),
+            part_id: value
+                .get("id")
+                .and_then(|id| id.as_str())
+                .map(str::to_owned),
+        })
+    }
+}
+
+struct ObservedPart {
+    path: String,
+    part_id: Option<String>,
+}
+
+fn parse_model(raw: Option<&str>) -> ReportedModel {
+    let Some(raw) = raw else {
+        return ReportedModel::default();
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return ReportedModel::default();
+    };
+    ReportedModel {
+        provider: value
+            .get("providerID")
+            .or_else(|| value.get("provider_id"))
+            .and_then(|value| value.as_str())
+            .map(str::to_owned),
+        model: value
+            .get("id")
+            .or_else(|| value.get("modelID"))
+            .and_then(|value| value.as_str())
+            .map(str::to_owned),
+    }
+}
+
+fn split_state(state: &str) -> (String, String) {
+    let mut parts = state.split('|');
+    (
+        parts.next().unwrap_or("").to_owned(),
+        format!(
+            "{}|{}",
+            parts.next().unwrap_or(""),
+            parts.next().unwrap_or("")
+        ),
+    )
+}
+
+fn event(
+    context: &PollContext<'_>,
+    session: &SessionRef,
+    at: Timestamp,
+    kind: AdapterEventKind,
+) -> AdapterEvent {
+    AdapterEvent::new(
+        ToolEventContext {
+            tool: agentundo_core::integration::ToolKey::new(OPENCODE_KEY)
+                .expect("constant tool key"),
+            instance: None,
+            attribution: agentundo_core::integration::Attribution::new(
+                "opencode.database",
+                agentundo_core::integration::AttributionConfidence::Reported,
+            )
+            .expect("constant attribution"),
+        },
+        context.project,
+        session.clone(),
+        at,
+        kind,
+    )
+}
+
+/// Converts a tool-reported path to a project-relative path when possible.
+///
+/// A path outside the project is ignored: the adapter must never point the
+/// reader at a file the user did not register.
+fn normalize_reported_path(path: &str, root: &Path) -> Option<PathBuf> {
+    let path = Path::new(path);
+    let relative = if path.is_absolute() {
+        path.strip_prefix(root).ok()?.to_path_buf()
+    } else {
+        path.to_path_buf()
+    };
+    if relative.is_absolute()
+        || relative
+            .components()
+            .any(|component| !matches!(component, Component::Normal(_)))
+    {
+        return None;
+    }
+    Some(relative)
+}
+
+/// Returns the set of file tools that produce recoverable changes.
+pub fn file_tools() -> BTreeSet<&'static str> {
+    ["edit", "write", "patch", "apply_patch", "multiedit"]
+        .into_iter()
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn model_json_is_split_into_provider_and_model() {
+        let model = parse_model(Some(
+            r#"{"id":"deepseek-v4.1-flash","providerID":"evren","variant":"default"}"#,
+        ));
+        assert_eq!(model.provider.as_deref(), Some("evren"));
+        assert_eq!(model.model.as_deref(), Some("deepseek-v4.1-flash"));
+        assert_eq!(parse_model(Some("not json")), ReportedModel::default());
+    }
+
+    #[test]
+    fn absolute_paths_inside_the_root_become_relative() {
+        assert_eq!(
+            normalize_reported_path("/work/project/src/lib.rs", Path::new("/work/project")),
+            Some(PathBuf::from("src/lib.rs"))
+        );
+        assert_eq!(
+            normalize_reported_path("/etc/passwd", Path::new("/work/project")),
+            None
+        );
+        assert_eq!(
+            normalize_reported_path("../outside.rs", Path::new("/work/project")),
+            None
+        );
+    }
+
+    #[test]
+    fn the_descriptor_does_not_claim_a_router() {
+        let adapter = OpenCodeAdapter;
+        let descriptor = adapter.descriptor();
+        let supports = descriptor.capabilities().supports_list();
+        assert!(!supports
+            .iter()
+            .any(|support| support.capability == AdapterCapability::RouterDetection));
+        assert!(supports
+            .iter()
+            .any(|support| support.capability == AdapterCapability::TokenUsage));
+    }
+
+    #[test]
+    fn changes_and_identity_are_read_from_a_fixture_database() {
+        let temp = tempfile::tempdir().expect("temp");
+        let root = temp.path().join("project");
+        std::fs::create_dir(&root).expect("project");
+        let database = temp.path().join("opencode.db");
+        let now = Timestamp::from_millis(2_000_000_000_000).expect("timestamp");
+        {
+            let connection = rusqlite::Connection::open(&database).expect("opens");
+            connection
+                .execute_batch(
+                    "CREATE TABLE session_v2 (
+                        id TEXT PRIMARY KEY, parent_id TEXT, agent TEXT, model TEXT,
+                        tokens_input INTEGER, tokens_output INTEGER,
+                        time_created INTEGER, time_updated INTEGER, time_archived INTEGER,
+                        directory TEXT, path TEXT
+                    );
+                    CREATE TABLE session_part (
+                        message_id TEXT, session_id TEXT, ordinal INTEGER, type TEXT,
+                        data TEXT, time_created INTEGER, time_updated INTEGER
+                    );",
+                )
+                .expect("schema");
+            connection
+                .execute(
+                    "INSERT INTO session_v2 VALUES
+                        ('ses_1', NULL, 'main', '{\"id\":\"deepseek\",\"providerID\":\"evren\"}',
+                         10, 4, ?1, ?1, NULL, ?2, NULL)",
+                    rusqlite::params![now.as_millis(), root.to_string_lossy()],
+                )
+                .expect("session");
+            connection
+                .execute(
+                    "INSERT INTO session_part VALUES
+                        ('msg_1', 'ses_1', 0, 'tool',
+                         '{\"name\":\"edit\",\"id\":\"part_1\",\"state\":{\"status\":\"completed\",\"input\":{\"path\":\"src/lib.rs\"}}}',
+                         ?1, ?1)",
+                    [now.as_millis()],
+                )
+                .expect("part");
+        }
+
+        let context = PollContext {
+            project: agentundo_core::ProjectId::new(1).expect("project"),
+            root: &root,
+            home: temp.path(),
+            now,
+        };
+        let mut cursor = PollCursor::default();
+        let first = poll_database(&database, &context, &mut cursor).expect("polls");
+        assert!(first
+            .iter()
+            .any(|event| matches!(event.kind, AdapterEventKind::SessionStarted { .. })));
+        assert!(first.iter().any(|event| matches!(
+            &event.kind,
+            AdapterEventKind::ChangesObserved { files, .. }
+                if files.iter().any(|file| file.path() == Path::new("src/lib.rs"))
+        )));
+        assert!(first.iter().any(|event| matches!(
+            event.kind,
+            AdapterEventKind::UsageReported(usage) if usage.input_tokens == 10
+        )));
+
+        let second = poll_database(&database, &context, &mut cursor).expect("polls");
+        assert!(!second
+            .iter()
+            .any(|event| matches!(event.kind, AdapterEventKind::SessionStarted { .. })));
+    }
+}

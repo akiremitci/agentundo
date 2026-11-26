@@ -26,6 +26,7 @@ agentundo-core.workspace = true
 agentundo-recovery.workspace = true
 agentundo-storage.workspace = true
 agentundo-ai.workspace = true
+agentundo-integrations.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tauri.workspace = true

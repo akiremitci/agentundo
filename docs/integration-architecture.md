@@ -240,11 +240,83 @@ An adapter must:
 The integration must be independent: enabling or disabling one adapter never
 affects another, and adding a new tool must not require a core code change.
 
+
+## P3-11 adapters (implemented)
+
+Five independent adapters live in `agentundo-integrations`. Each one reads only
+its tool's documented local state, in read-only mode, and submits neutral
+`AdapterEvent` values through the shared `StorageEventSink`. No adapter writes a
+tool configuration, installs a plugin or sends file content.
+
+| Tool | Source | Version seen | Notes |
+| --- | --- | --- | --- |
+| OpenCode | `~/.local/share/opencode/opencode.db` (`session_v2`, `session_message`, `session_part`) | 2.3.0 | SQLite opened with `SQLITE_OPEN_READ_ONLY`; WAL readers do not block the tool |
+| OpenAI Codex | `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl` | codex-cli 0.155.1 | `session_meta`, `turn_context`, `task_started/complete`, `token_count`, `apply_patch` |
+| Claude Code | `~/.claude/projects/<slug>/<session>.jsonl` | schema observed | No provider field; sample sessions contained `billing_error`, so claims are limited to what the file shape proves |
+| Cursor | `~/.cursor/projects/<slug>/agent-transcripts/**/*.jsonl` and `~/.cursor/ai-tracking/ai-code-tracking.db` | Cursor 3.32.4 | Transcript has no timestamps or tokens; file modification time is used only as observation time |
+| Google Antigravity | `~/Library/Application Support/Antigravity` | not verified | No documented machine-readable event source; only installation is detected |
+
+### Verified capability matrix
+
+`Supported` means the adapter reads the fact from its tool's own record.
+`Partial` means the record covers only part of the fact and the limitation is
+shown in the UI. An unsupported fact is absent from the descriptor; nothing is
+inferred from a process name or timestamp proximity.
+
+| Capability | OpenCode | Codex | Claude Code | Cursor | Antigravity |
+| --- | --- | --- | --- | --- | --- |
+| Tool detection | Supported | Supported | Supported | Supported | Supported |
+| Agent detection | Supported | Supported | Supported | Partial | Unsupported |
+| Subagent detection | Supported | Supported | Partial | Partial | Unsupported |
+| Model detection | Supported | Supported | Supported | Partial | Unsupported |
+| Provider detection | Supported | Supported | Unsupported | Unsupported | Unsupported |
+| Router detection | Unsupported | Unsupported | Unsupported | Unsupported | Unsupported |
+| Session detection | Supported | Supported | Supported | Supported | Unsupported |
+| Task detection | Unsupported | Unsupported | Unsupported | Unsupported | Unsupported |
+| File changes | Supported | Supported | Partial | Supported | Unsupported |
+| Model changes | Supported | Supported | Supported | Unsupported | Unsupported |
+| Agent changes | Supported | Unsupported | Supported | Unsupported | Unsupported |
+| Run state | Unsupported | Supported | Unsupported | Unsupported | Unsupported |
+| Token usage | Supported | Supported | Supported | Unsupported | Unsupported |
+| Realtime events | Unsupported | Unsupported | Unsupported | Unsupported | Unsupported |
+
+Every adapter polls; polling is not claimed as a realtime event stream.
+
+### Restart, retry and duplicate safety
+
+- `adapter_cursors` (migration 011) stores one JSON read position per project and
+  adapter. A restart resumes file offsets, session state and cumulative token
+  baselines instead of replaying history.
+- Appended logs are read up to the last complete line; a half-written record is
+  left for the next poll.
+- Codex, Claude Code and Cursor deduplicate with stable record identifiers.
+  OpenCode uses the session/message/part identity, and usage is reported as a
+  delta against the persisted cumulative totals.
+- The watcher and an adapter can observe the same revision. The second observer
+  finds no tracked difference and records no second change set; trusted metadata
+  that arrives late is written to `change_set_annotations`, never into the
+  original change set.
+- An adapter that cannot find its tool reports that error. It never stops another
+  adapter, and each adapter can be disabled on its own.
+
+### What the adapter cannot claim yet
+
+- No tool exposes a router distinct from its provider/model chain, so router
+  detection stays unsupported everywhere. Jackal is not treated as present.
+- Antigravity has no verified machine-readable source. Simulating events for it
+  would be dishonest, so the adapter is detection-only.
+- Cursor's tracking database maps a file hash and conversation to a model, but
+  agent transcripts carry no token or run-state fields.
+- Claude Code's provider is not stored separately. The observed sessions on the
+  development machine used `<synthetic>` models, billing-error records and no
+  `tool_use` content, so file changes are reported as partial until a normal
+  session proves the tool-use shape.
+
 ## Remaining work
 
-- P3-11: concrete adapters and their verified capability matrices. Each tool's
-  supported mechanisms and limits must be documented from evidence, not
-  assumption.
+- P3-11 follow-up: re-verify the matrix against real sessions for Claude Code
+  and Cursor on a machine with active paid/free usage; current claims are limited
+  to what the observed record shapes prove.
 - P3-12: hierarchical tracking and selective undo/redo built from these
   identities and segments.
 - P3-13: Live Monitoring consumes the same data; it must not invent counters.
