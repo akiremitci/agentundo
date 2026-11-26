@@ -15,6 +15,7 @@ import { ipc, isTauriRuntime } from '../ipc/client';
 import type {
     ActivityChangeSetDto,
     ActivityEntryDto,
+    IntegrationLiveEventDto,
     ProjectSummary,
 } from '../ipc/types';
 import {
@@ -81,6 +82,15 @@ export function ActivityHistoryPage() {
 
     const [selectedId, setSelectedId] = useState<number | null>(null);
     const [detail, setDetail] = useState<ActivityDetailState | null>(null);
+
+    /**
+     * Whether a tool adapter reported new activity since this list was read.
+     *
+     * The list is not reloaded automatically: replacing rows while the user is
+     * reading or has a detail panel open would be disorienting. The banner
+     * offers an explicit refresh instead.
+     */
+    const [liveActivityPending, setLiveActivityPending] = useState(false);
 
     /**
      * Monotonic token of the newest list read.
@@ -184,6 +194,41 @@ export function ActivityHistoryPage() {
     useEffect(() => {
         void loadPage(filters);
     }, [filters, loadPage]);
+
+    // Adapter events are a signal, not a replacement for the recorded history:
+    // the banner points at the refresh, which reads the same backend list.
+    useEffect(() => {
+        if (!isTauriRuntime()) {
+            return;
+        }
+        let stop: (() => void) | undefined;
+        let cancelled = false;
+        void import('@tauri-apps/api/event')
+            .then(({ listen }) =>
+                listen<IntegrationLiveEventDto>('agentundo://integration-event', (event) => {
+                    if (
+                        event.payload.kind === 'file.changed' ||
+                        event.payload.kind === 'operation.recorded'
+                    ) {
+                        setLiveActivityPending(true);
+                    }
+                }),
+            )
+            .then((unlisten) => {
+                if (cancelled) {
+                    unlisten();
+                } else {
+                    stop = unlisten;
+                }
+            })
+            .catch(() => {
+                // A missing event bridge must not break the activity screen.
+            });
+        return () => {
+            cancelled = true;
+            stop?.();
+        };
+    }, []);
 
     // The text filters are debounced as one group: every keystroke would
     // otherwise issue its own query. A blank field resets that filter instead of
@@ -472,6 +517,33 @@ export function ActivityHistoryPage() {
                         </span>
                     )}
                 </div>
+
+                {liveActivityPending && (
+                    <div className="recovery-alert" role="status">
+                        <div>
+                            <p>{t('activity.liveActivityRecorded')}</p>
+                        </div>
+                        <div className="settings-actions">
+                            <button
+                                type="button"
+                                className="recovery-button"
+                                onClick={() => {
+                                    setLiveActivityPending(false);
+                                    void loadPage(filters);
+                                }}
+                            >
+                                {t('activity.liveActivityRefresh')}
+                            </button>
+                            <button
+                                type="button"
+                                className="recovery-button recovery-button--ghost"
+                                onClick={() => setLiveActivityPending(false)}
+                            >
+                                {t('activity.liveActivityDismiss')}
+                            </button>
+                        </div>
+                    </div>
+                )}
 
                 {listError !== null && (
                     <div className="recovery-alert" role="alert">

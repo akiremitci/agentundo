@@ -10,10 +10,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 
 import { LOCALE_LABELS, useI18n } from '../i18n';
-import type { Locale } from '../i18n/types';
+import type { Locale, TranslationKey } from '../i18n/types';
 import { ipc, isTauriRuntime } from '../ipc/client';
 import type {
     AppVersionInfo,
+    IntegrationAdapterDto,
+    IntegrationLiveEventDto,
     MonitorStatusDto,
     StartupStatusDto,
     StorageInfoDto,
@@ -41,6 +43,16 @@ function reportedTauriVersion(info: AppVersionInfo | null): string | null {
     return info.tauriVersion;
 }
 
+
+/** Formats a Unix millisecond timestamp in the active locale. */
+function formatEventTime(millis: number, locale: string): string {
+    const date = new Date(millis);
+    if (Number.isNaN(date.getTime())) {
+        return String(millis);
+    }
+    return date.toLocaleString(locale);
+}
+
 /** Settings screen: preferences, runtime information and the safety safeguards. */
 export function SettingsPage() {
     const { t, locale, setLocale, localeOptions } = useI18n();
@@ -64,6 +76,14 @@ export function SettingsPage() {
     const [startup, setStartup] = useState<StartupStatusDto | null>(null);
     const [startupError, setStartupError] = useState<string | null>(null);
     const [startupBusy, setStartupBusy] = useState(false);
+
+    const [integrations, setIntegrations] = useState<
+        readonly IntegrationAdapterDto[] | null
+    >(null);
+    const [integrationError, setIntegrationError] = useState<string | null>(null);
+    const [integrationBusy, setIntegrationBusy] = useState<string | null>(null);
+    /** Newest live events, capped so the screen never grows without bound. */
+    const [liveEvents, setLiveEvents] = useState<readonly IntegrationLiveEventDto[]>([]);
 
     /**
      * Monotonic token of the newest version read.
@@ -147,9 +167,55 @@ export function SettingsPage() {
         }
     }, []);
 
+    const loadIntegrations = useCallback(async () => {
+        setIntegrationError(null);
+        try {
+            setIntegrations(await ipc.integrationStatus());
+        } catch (cause) {
+            setIntegrations(null);
+            setIntegrationError(messageOf(cause));
+        }
+    }, []);
+
     useEffect(() => {
-        void Promise.all([loadVersion(), loadStorage(), loadMonitor(), loadStartup()]);
-    }, [loadStorage, loadMonitor, loadStartup, loadVersion]);
+        void Promise.all([
+            loadVersion(),
+            loadStorage(),
+            loadMonitor(),
+            loadStartup(),
+            loadIntegrations(),
+        ]);
+    }, [loadIntegrations, loadStorage, loadMonitor, loadStartup, loadVersion]);
+
+    // Adapter events arrive from the backend while this screen is open. Only
+    // the newest handful are kept; the full history lives in Activity.
+    useEffect(() => {
+        if (!isTauriRuntime()) {
+            return;
+        }
+        let stop: (() => void) | undefined;
+        let cancelled = false;
+        void import('@tauri-apps/api/event')
+            .then(({ listen }) =>
+                listen<IntegrationLiveEventDto>('agentundo://integration-event', (event) => {
+                    setLiveEvents((current) => [event.payload, ...current].slice(0, 12));
+                }),
+            )
+            .then((unlisten) => {
+                if (cancelled) {
+                    unlisten();
+                } else {
+                    stop = unlisten;
+                }
+            })
+            .catch(() => {
+                // A missing event bridge must not break the settings screen.
+            });
+        return () => {
+            cancelled = true;
+            stop?.();
+        };
+    }, []);
 
     // A tray action can change the state while this screen is open, so the
     // backend event is followed instead of leaving a stale badge on screen.
@@ -185,9 +251,27 @@ export function SettingsPage() {
     const handleRefresh = async () => {
         setRefreshing(true);
         try {
-            await Promise.all([loadVersion(), loadStorage(), loadMonitor(), loadStartup()]);
+            await Promise.all([
+                loadVersion(),
+                loadStorage(),
+                loadMonitor(),
+                loadStartup(),
+                loadIntegrations(),
+            ]);
         } finally {
             setRefreshing(false);
+        }
+    };
+
+    const handleIntegrationToggle = async (tool: string, enabled: boolean) => {
+        setIntegrationBusy(tool);
+        setIntegrationError(null);
+        try {
+            setIntegrations(await ipc.integrationSetEnabled(tool, enabled));
+        } catch (cause) {
+            setIntegrationError(`${t('settings.integrationsToggleFailed')}: ${messageOf(cause)}`);
+        } finally {
+            setIntegrationBusy(null);
         }
     };
 
@@ -446,6 +530,199 @@ export function SettingsPage() {
                             </label>
                             <p className="recovery-panel__hint">{t('settings.watcherHint')}</p>
                             <p className="recovery-panel__hint">{t('settings.pauseHint')}</p>
+                        </>
+                    )}
+                </section>
+
+                <section
+                    className="recovery-panel settings-card settings-card--wide"
+                    aria-labelledby="settings-integrations-title"
+                >
+                    <h2 className="recovery-panel__title" id="settings-integrations-title">
+                        {t('settings.integrationsTitle')}
+                    </h2>
+                    <p className="recovery-panel__hint">{t('settings.integrationsHint')}</p>
+
+                    {integrationError !== null && (
+                        <div className="recovery-alert" role="alert">
+                            <div>
+                                <strong>{t('settings.integrationsErrorTitle')}</strong>
+                                <p>{integrationError}</p>
+                            </div>
+                            <button
+                                type="button"
+                                className="recovery-button recovery-button--ghost"
+                                onClick={() => void loadIntegrations()}
+                            >
+                                {t('settings.retry')}
+                            </button>
+                        </div>
+                    )}
+
+                    {integrations === null ? (
+                        integrationError === null && (
+                            <p className="recovery-empty" role="status">
+                                {t('settings.integrationsLoading')}
+                            </p>
+                        )
+                    ) : integrations.length === 0 ? (
+                        <p className="recovery-empty" role="status">
+                            {t('settings.integrationsEmpty')}
+                        </p>
+                    ) : (
+                        <ul className="integration-list">
+                            {integrations.map((adapter) => (
+                                <li className="integration-card" key={adapter.tool}>
+                                    <div className="integration-card__head">
+                                        <div>
+                                            <h3 className="integration-card__title">
+                                                {adapter.displayName}
+                                            </h3>
+                                            <div className="integration-card__meta">
+                                                <span
+                                                    className={`recovery-badge ${
+                                                        adapter.installed
+                                                            ? 'recovery-badge--applied'
+                                                            : 'recovery-badge--keep-current'
+                                                    }`}
+                                                >
+                                                    {adapter.installed
+                                                        ? t('settings.integrationsInstalled')
+                                                        : t('settings.integrationsNotInstalled')}
+                                                </span>
+                                                {adapter.version !== null && (
+                                                    <span className="integration-card__detail">
+                                                        {t('settings.integrationsVersion')}:{' '}
+                                                        {adapter.version}
+                                                    </span>
+                                                )}
+                                                <span className="integration-card__detail">
+                                                    {t('settings.integrationsLastEvent')}:{' '}
+                                                    {adapter.lastEventAt === null
+                                                        ? t('settings.integrationsNoEvent')
+                                                        : formatEventTime(
+                                                              adapter.lastEventAt,
+                                                              locale,
+                                                          )}
+                                                </span>
+                                            </div>
+                                        </div>
+                                        <label className="settings-toggle">
+                                            <input
+                                                type="checkbox"
+                                                checked={adapter.enabled}
+                                                disabled={integrationBusy === adapter.tool}
+                                                onChange={(event) =>
+                                                    void handleIntegrationToggle(
+                                                        adapter.tool,
+                                                        event.target.checked,
+                                                    )
+                                                }
+                                            />
+                                            <span>
+                                                {adapter.enabled
+                                                    ? t('settings.integrationsEnabled')
+                                                    : t('settings.integrationsDisabled')}
+                                            </span>
+                                        </label>
+                                    </div>
+
+                                    {adapter.note !== null && (
+                                        <p className="recovery-panel__hint">
+                                            <strong>{t('settings.integrationsNote')}:</strong>{' '}
+                                            {adapter.note}
+                                        </p>
+                                    )}
+                                    {adapter.lastError !== null && (
+                                        <div className="recovery-alert" role="alert">
+                                            <div>
+                                                <strong>{t('settings.integrationsError')}</strong>
+                                                <p>{adapter.lastError}</p>
+                                            </div>
+                                        </div>
+                                    )}
+
+                                    <details className="integration-card__details">
+                                        <summary>{t('settings.integrationsCapabilities')}</summary>
+                                        <ul className="integration-capabilities">
+                                            {adapter.capabilities.map((row) => (
+                                                <li key={row.capability}>
+                                                    <span
+                                                        className={`recovery-badge ${
+                                                            row.status === 'supported'
+                                                                ? 'recovery-badge--applied'
+                                                                : row.status === 'partial'
+                                                                  ? 'recovery-badge--keep-current'
+                                                                  : ''
+                                                        }`}
+                                                    >
+                                                        {t(
+                                                            `settings.integrationStatus.${row.status}` as TranslationKey,
+                                                        )}
+                                                    </span>
+                                                    <span>
+                                                        {t(
+                                                            `settings.capability.${row.capability}` as TranslationKey,
+                                                        )}
+                                                    </span>
+                                                    {row.mechanism !== null && (
+                                                        <span className="integration-card__detail">
+                                                            {row.mechanism}
+                                                        </span>
+                                                    )}
+                                                </li>
+                                            ))}
+                                        </ul>
+                                    </details>
+
+                                    <details className="integration-card__details">
+                                        <summary>{t('settings.integrationsSetup')}</summary>
+                                        {adapter.setupSteps.length === 0 ? (
+                                            <p className="recovery-panel__hint">
+                                                {t('settings.integrationsNoSetup')}
+                                            </p>
+                                        ) : (
+                                            <ol className="settings-policy">
+                                                {adapter.setupSteps.map((step) => (
+                                                    <li key={step}>{step}</li>
+                                                ))}
+                                            </ol>
+                                        )}
+                                    </details>
+                                </li>
+                            ))}
+                        </ul>
+                    )}
+
+                    <h3 className="integration-card__title">
+                        {t('settings.integrationsLiveEvents')}
+                    </h3>
+                    {liveEvents.length === 0 ? (
+                        <p className="recovery-panel__hint">
+                            {t('settings.integrationsAwaitingEvents')}
+                        </p>
+                    ) : (
+                        <>
+                            <ul className="integration-events">
+                                {liveEvents.map((event, index) => (
+                                    <li key={`${event.tool}-${event.at}-${index}`}>
+                                        <span className="recovery-mono">
+                                            {formatEventTime(event.at, locale)}
+                                        </span>{' '}
+                                        <strong>{event.tool}</strong> {event.kind}
+                                        {event.message !== null && ` — ${event.message}`}
+                                    </li>
+                                ))}
+                            </ul>
+                            <div className="settings-actions">
+                                <button
+                                    type="button"
+                                    className="recovery-button recovery-button--ghost"
+                                    onClick={() => setLiveEvents([])}
+                                >
+                                    {t('settings.integrationsClearEvents')}
+                                </button>
+                            </div>
                         </>
                     )}
                 </section>

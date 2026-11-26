@@ -19,6 +19,7 @@ import {
     type DeleteProfileResponseDto,
     type DuplicateProfileRequestDto,
     type IpcCommand,
+    type IntegrationAdapterDto,
     type ListProfilesResponseDto,
     type MonitorStatusDto,
     type ProjectRemovalSummary,
@@ -174,6 +175,10 @@ export const BROWSER_PREVIEW_APPLY_OUTCOME: RecoveryApplyOutcomeDto = {
     safetySnapshots: {},
     safetySnapshotCount: 0,
 };
+
+
+/** Adapter list served outside the desktop shell: no adapters are attached. */
+export const BROWSER_PREVIEW_INTEGRATIONS: readonly IntegrationAdapterDto[] = [];
 
 /** Monitor status served outside the desktop shell: nothing is monitored. */
 export const BROWSER_PREVIEW_MONITOR: MonitorStatusDto = {
@@ -512,6 +517,27 @@ export const ipc = {
             IPC_COMMANDS.startupSetAutostart,
             () => refuseDesktopWrite(IPC_COMMANDS.startupSetAutostart),
             { enabled },
+        );
+    },
+
+
+    /** Reads the honest status of every bundled tool adapter. */
+    integrationStatus(): Promise<readonly IntegrationAdapterDto[]> {
+        return invokeCommand(
+            IPC_COMMANDS.integrationStatus,
+            () => BROWSER_PREVIEW_INTEGRATIONS,
+        );
+    },
+
+    /** Enables or disables one adapter and returns the refreshed list. */
+    integrationSetEnabled(
+        tool: string,
+        enabled: boolean,
+    ): Promise<readonly IntegrationAdapterDto[]> {
+        return invokeCommand(
+            IPC_COMMANDS.integrationSetEnabled,
+            () => refuseDesktopWrite(IPC_COMMANDS.integrationSetEnabled),
+            { tool, enabled },
         );
     },
 

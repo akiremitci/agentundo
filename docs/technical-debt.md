@@ -84,10 +84,10 @@ commit `d7b3447`. The items below are what remains open after that close-out.
 | P39-2 | MINOR | OPEN | Auto-start enable/disable not exercised at runtime on macOS | desktop-engineer |
 | P39-3 | NIT | OPEN | Tray menu and window-lifecycle handlers have no automated test | desktop-engineer |
 | P39-4 | NIT | ACCEPTED | Changes made while paused are not reconstructed retroactively | rust-engineer / desktop-engineer |
-| P310-1 | MINOR | OPEN | A crash after a deduplication claim leaves an "in progress" row | rust-engineer |
+| P310-1 | MINOR | CLOSED | Fixed in P3-11: claim, identity, operation and change set are written in one `TransactionBehavior::Immediate` transaction; stale legacy claims are reclaimed after a bounded age | rust-engineer |
 | P310-2 | MAJOR (process gap) | OPEN | Independent reviewer audit for P3-10 not performed | orchestrator/docs |
 | P310-3 | MINOR | OPEN | Migration 007 duplicate-history fallback not validated at runtime | rust-engineer |
-| P310-4 | NIT | ACCEPTED | Adapter-event-to-ingest bridge not implemented until P3-11 | rust-engineer |
+| P310-4 | NIT | CLOSED | `StorageEventSink` now bridges adapter events to the shared ingest path | rust-engineer |
 | P34-1 | MINOR | OPEN | `handleCrashRecover` lacks a monotonic request token | desktop-engineer |
 | P34-2 | MINOR | OPEN | "Newest request only" `finally` guards unpinned by tests | desktop-engineer |
 | P34-3 | NIT | OPEN | Stale `handOverDropped` note after auto-selection | desktop-engineer |
@@ -478,7 +478,16 @@ checked directly. The rows below are the residual findings.
 
 | Id | Severity | Status | Item |
 | --- | --- | --- | --- |
-| P310-1 | MINOR | OPEN | `integration_repository.rs` claims a deduplication key in its own transaction, then records the operation and change set in later transactions. If the process crashes between the claim and `complete_event`, the claim row keeps `change_set_id = NULL` and every retry reports "still being recorded" instead of recovering. No duplicate is written and no history is lost, but the delivery can stay stuck. Exit: reclaim a claim older than a bounded age inside one transaction, or record the claim and change set atomically. |
+| P310-1 | MINOR | CLOSED | Fixed in P3-11. Original finding: `integration_repository.rs` claimed a deduplication key in its own transaction, then records the operation and change set in later transactions. If the process crashes between the claim and `complete_event`, the claim row keeps `change_set_id = NULL` and every retry reports "still being recorded" instead of recovering. No duplicate is written and no history is lost, but the delivery can stay stuck. Exit: reclaim a claim older than a bounded age inside one transaction, or record the claim and change set atomically. |
 | P310-2 | MAJOR (process gap) | OPEN | P3-8, P3-9 and P3-10 have no independent read-only reviewer audit. Their close-outs used structured self-review, which is not a substitute and is not reported as independent review. Exit: an independent reviewer pass over each phase range, with any findings recorded here. |
 | P310-3 | MINOR | OPEN | Migration 007 falls back to a plain index when a database already carries duplicate change sets for one operation. The fallback is covered by unit tests that construct the duplicate fixture directly, but it has not been exercised against a real pre-007 database copy. Exit: run the migration on a copied real database with duplicates and verify every row and owner survives. |
-| P310-4 | NIT | ACCEPTED | The core `EventSink`/`IntegrationAdapter` traits describe the adapter contract, while the built-in watcher records through `IngestRequest` directly because it owns its safety-checked file reader. A future adapter must bridge native events to an ingest request; that bridge does not exist until P3-11. Accepted as planned work, not a hidden implementation. |
+| P310-4 | NIT | CLOSED | Fixed in P3-11: `StorageEventSink` translates `AdapterEvent` into the shared ingest path. The watcher keeps recording directly because it owns its safety-checked reader, which is the same reader the sink uses. |
+
+## P3-11 close-out findings (recorded 2026-11-26)
+
+| ID | Severity | Status | Finding |
+| --- | --- | --- | --- |
+| P311-1 | MAJOR (process gap) | OPEN | No independent reviewer/subagent is available in this environment, so P3-8, P3-9, P3-10 and P3-11 are still unaudited by a read-only reviewer. The close-out used structured self-review and is **not** reported as independent review. Exit: independent reviewer pass over each phase range, findings recorded here. |
+| P311-2 | MINOR | OPEN | Antigravity ships only installation detection. No documented machine-readable session or event source was verified. Exit: document a supported source and implement it when Google publishes one. |
+| P311-3 | MINOR | OPEN | Claude Code claims are limited by the available sample: the observed sessions contained `<synthetic>` models and `billing_error` records and no real edit tool calls. Provider detection is deliberately not claimed. Exit: verify Edit/Write/tool_use and usage fields against a normal session. |
+| P311-4 | NIT | OPEN | Cursor agent transcripts have no timestamps or token counts, so the adapter uses the file modification time and claims neither usage nor run state. Exit: verify any newer transcript format that carries these fields. |
