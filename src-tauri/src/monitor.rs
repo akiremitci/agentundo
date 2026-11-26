@@ -40,8 +40,7 @@
 //! editor writes into one change set. When the watcher is off, no thread runs.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
@@ -53,10 +52,8 @@ use agentundo_core::integration::{
     IngestOutcome, IntegrationMechanism, ModelContext, OperationKind, SessionRef, ToolDescriptor,
     ToolInstanceKey, ToolKey,
 };
-use agentundo_core::path::to_portable_string;
-use agentundo_core::{
-    FileChange, FileState, Project, ProjectId, ProjectRepository, SnapshotStore, Timestamp,
-};
+use agentundo_core::{Project, ProjectId, ProjectRepository, Timestamp};
+use agentundo_storage::observe::{is_relevant_path, observe_changes};
 use agentundo_storage::Storage;
 use notify::{EventKind, RecursiveMode, Watcher};
 use serde::Serialize;
@@ -81,26 +78,12 @@ const WATCHER_INSTANCE_KEY: &str = "watcher";
 /// millisecond.
 static WATCH_SESSION_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
-/// Maximum file size the watcher will snapshot.
-///
-/// A larger file is skipped and reported, never read into memory, so a stray
-/// multi-gigabyte artifact cannot make the background thread allocate without
-/// bound.
-const MAX_WATCHED_FILE_SIZE: u64 = 8 * 1024 * 1024;
-
 /// Quiet period that ends a burst of filesystem events.
 const DEBOUNCE_QUIET: Duration = Duration::from_millis(350);
 /// Upper bound on how long one burst is coalesced.
 const DEBOUNCE_MAX: Duration = Duration::from_secs(5);
 /// How long the event loop sleeps before re-checking the stop flag.
 const IDLE_TICK: Duration = Duration::from_millis(500);
-
-/// Directory names the watcher never follows.
-///
-/// `node_modules`, `target` and `dist` are build output with enormous churn;
-/// `.git` and `.agentundo` are internal state. Recording them would flood the
-/// history with noise the user never asked for.
-const SKIPPED_DIRECTORIES: &[&str] = &[".git", ".agentundo", "node_modules", "target", "dist"];
 
 /// Global monitor state as shown to the user.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -515,46 +498,8 @@ fn record_project_batch(
     project_id: ProjectId,
     relatives: &BTreeSet<PathBuf>,
 ) -> Result<bool, String> {
-    let snapshots = storage
-        .snapshots()
-        .map_err(|error| format!("cannot open the snapshot store: {error}"))?;
-    let mut changes = Vec::new();
-
-    for relative in relatives {
-        let previous = previous_state(storage, project_id, relative);
-        let observed = match read_observed(root, relative) {
-            Ok(observed) => observed,
-            Err(message) => {
-                // A path rejected for safety (symlink) or an unreadable file is
-                // skipped, never written. Reporting it keeps the failure visible.
-                return Err(message);
-            }
-        };
-        let after = match observed {
-            Observation::Missing => None,
-            Observation::Skipped => continue,
-            Observation::File(file) => {
-                let stored = snapshots
-                    .store_bytes(&file.bytes)
-                    .map_err(|error| format!("cannot store a snapshot: {error}"))?;
-                let mut state = FileState::new(stored.hash, stored.size, file.executable);
-                if let Some(mode) = file.mode {
-                    state = state.with_mode(mode);
-                }
-                Some(state)
-            }
-        };
-
-        if same_tracked_state(&previous, &after) {
-            continue;
-        }
-
-        match FileChange::from_states(relative, previous, after) {
-            Ok(Some(change)) => changes.push(change),
-            Ok(None) => {}
-            Err(error) => return Err(format!("cannot describe a change: {error}")),
-        }
-    }
+    let changes = observe_changes(storage, project_id, root, relatives)
+        .map_err(|error| format!("cannot observe the changed files: {error}"))?;
 
     if changes.is_empty() {
         return Ok(false);
@@ -592,166 +537,6 @@ fn record_project_batch(
         })
         .map_err(|error| format!("cannot store the observed change set: {error}"))?;
     Ok(matches!(outcome, IngestOutcome::Recorded { .. }))
-}
-
-/// The `after` state of the newest recorded revision of a path.
-fn previous_state(storage: &Storage, project_id: ProjectId, relative: &Path) -> Option<FileState> {
-    let portable = to_portable_string(relative);
-    let change_sets = storage
-        .changes()
-        .change_sets_for_file(project_id, relative, 1)
-        .ok()?;
-    for change_set in &change_sets {
-        for change in change_set.changes() {
-            if to_portable_string(change.path()) == portable {
-                return change.after().cloned();
-            }
-        }
-    }
-    None
-}
-
-fn same_tracked_state(before: &Option<FileState>, after: &Option<FileState>) -> bool {
-    match (before, after) {
-        (None, None) => true,
-        (Some(before), Some(after)) => {
-            before.hash == after.hash
-                && before.size == after.size
-                && before.executable == after.executable
-        }
-        _ => false,
-    }
-}
-
-/// How one observed path is treated.
-#[derive(Debug)]
-enum Observation {
-    /// The path does not exist any more.
-    Missing,
-    /// The path exists but is not a regular file the watcher may read.
-    Skipped,
-    /// A regular file that was read successfully.
-    File(ObservedFile),
-}
-
-#[derive(Debug)]
-struct ObservedFile {
-    bytes: Vec<u8>,
-    executable: bool,
-    /// Permission bits; `None` off Unix.
-    mode: Option<u32>,
-}
-
-/// Reads one working-tree file without ever following a symbolic link.
-///
-/// The watcher runs in the background without a user watching each read, so the
-/// same rule as the recovery engine applies: no component of the path may be a
-/// symlink, otherwise an external link could make AgentUndo snapshot content
-/// from outside the project. Anything suspicious is skipped, not followed.
-fn read_observed(root: &Path, relative: &Path) -> Result<Observation, String> {
-    if relative.is_absolute()
-        || relative
-            .components()
-            .any(|component| !matches!(component, Component::Normal(_)))
-    {
-        return Err(format!(
-            "the watcher rejected a non-relative path: {}",
-            relative.display()
-        ));
-    }
-
-    let mut current = root.to_path_buf();
-    for (index, component) in relative.components().enumerate() {
-        current.push(component);
-        match fs::symlink_metadata(&current) {
-            Ok(metadata) => {
-                if metadata.file_type().is_symlink() {
-                    return Err(format!(
-                        "the watcher skipped a symbolic link: {}",
-                        to_portable_string(relative)
-                    ));
-                }
-                let is_last = index + 1 == relative.components().count();
-                if is_last {
-                    if !metadata.is_file() {
-                        return Ok(Observation::Skipped);
-                    }
-                    if metadata.len() > MAX_WATCHED_FILE_SIZE {
-                        return Err(format!(
-                            "the watcher skipped an oversized file: {}",
-                            to_portable_string(relative)
-                        ));
-                    }
-                } else if !metadata.is_dir() {
-                    return Ok(Observation::Skipped);
-                }
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Observation::Missing)
-            }
-            Err(error) => {
-                return Err(format!(
-                    "the watcher cannot inspect {}: {error}",
-                    to_portable_string(relative)
-                ))
-            }
-        }
-    }
-
-    let metadata = fs::symlink_metadata(&current).map_err(|error| {
-        format!(
-            "the watcher cannot inspect {}: {error}",
-            to_portable_string(relative)
-        )
-    })?;
-    let bytes = fs::read(&current).map_err(|error| {
-        format!(
-            "the watcher cannot read {}: {error}",
-            to_portable_string(relative)
-        )
-    })?;
-    Ok(Observation::File(ObservedFile {
-        bytes,
-        executable: is_executable(&metadata),
-        mode: file_mode(&metadata),
-    }))
-}
-
-fn is_executable(metadata: &fs::Metadata) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        metadata.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = metadata;
-        false
-    }
-}
-
-fn file_mode(metadata: &fs::Metadata) -> Option<u32> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        Some(metadata.permissions().mode() & 0o7777)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = metadata;
-        None
-    }
-}
-
-/// Rejects paths inside build output and internal state directories.
-fn is_relevant_path(path: &Path) -> bool {
-    path.components().all(|component| match component {
-        Component::Normal(name) => {
-            let name = name.to_string_lossy();
-            !SKIPPED_DIRECTORIES.contains(&name.as_ref())
-        }
-        _ => true,
-    })
 }
 
 fn lock_inner(shared: &Arc<Mutex<Inner>>) -> std::sync::MutexGuard<'_, Inner> {
@@ -796,76 +581,7 @@ fn is_dropping(shared: &Arc<Mutex<Inner>>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn build_output_directories_are_ignored() {
-        assert!(is_relevant_path(Path::new("/work/src/main.rs")));
-        assert!(!is_relevant_path(Path::new("/work/target/debug/app")));
-        assert!(!is_relevant_path(Path::new("/work/.git/HEAD")));
-        assert!(!is_relevant_path(Path::new(
-            "/work/node_modules/pkg/index.js"
-        )));
-        assert!(!is_relevant_path(Path::new(
-            "/work/.agentundo/project.lock"
-        )));
-    }
-
-    #[test]
-    fn same_state_compares_hash_size_and_executable() {
-        let hash = agentundo_core::ContentHash::from_bytes(b"content");
-        let before = Some(FileState::new(hash.clone(), 7, false));
-        let after = Some(FileState::new(hash, 7, false));
-        assert!(same_tracked_state(&before, &after));
-        assert!(!same_tracked_state(
-            &before,
-            &Some(FileState::new(
-                agentundo_core::ContentHash::from_bytes(b"other"),
-                5,
-                false
-            ))
-        ));
-        assert!(!same_tracked_state(&None, &after));
-    }
-
-    #[test]
-    fn the_watcher_rejects_a_symlink_leaf() {
-        let temp = tempfile::tempdir().expect("temp dir");
-        let outside = temp.path().join("outside.txt");
-        fs::write(&outside, b"secret").expect("writes");
-        let root = temp.path().join("project");
-        fs::create_dir(&root).expect("creates");
-        let link = root.join("link.txt");
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(&outside, &link).expect("creates link");
-
-        #[cfg(unix)]
-        {
-            let error = read_observed(&root, Path::new("link.txt")).expect_err("must reject");
-            assert!(error.contains("symbolic link"), "{error}");
-        }
-    }
-
-    #[test]
-    fn the_watcher_reads_a_regular_file_and_reports_missing_ones() {
-        let temp = tempfile::tempdir().expect("temp dir");
-        let root = temp.path().join("project");
-        fs::create_dir(&root).expect("creates");
-        fs::write(root.join("app.txt"), b"hello").expect("writes");
-
-        match read_observed(&root, Path::new("app.txt")).expect("reads") {
-            Observation::File(file) => assert_eq!(file.bytes, b"hello"),
-            _ => panic!("expected a file observation"),
-        }
-        assert!(matches!(
-            read_observed(&root, Path::new("missing.txt")).expect("reads"),
-            Observation::Missing
-        ));
-        fs::create_dir(root.join("folder")).expect("creates");
-        assert!(matches!(
-            read_observed(&root, Path::new("folder")).expect("reads"),
-            Observation::Skipped
-        ));
-    }
+    use std::fs;
 
     #[test]
     fn pausing_and_resuming_never_touches_recorded_state() {
