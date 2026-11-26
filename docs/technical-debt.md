@@ -84,6 +84,10 @@ commit `d7b3447`. The items below are what remains open after that close-out.
 | P39-2 | MINOR | OPEN | Auto-start enable/disable not exercised at runtime on macOS | desktop-engineer |
 | P39-3 | NIT | OPEN | Tray menu and window-lifecycle handlers have no automated test | desktop-engineer |
 | P39-4 | NIT | ACCEPTED | Changes made while paused are not reconstructed retroactively | rust-engineer / desktop-engineer |
+| P310-1 | MINOR | OPEN | A crash after a deduplication claim leaves an "in progress" row | rust-engineer |
+| P310-2 | MAJOR (process gap) | OPEN | Independent reviewer audit for P3-10 not performed | orchestrator/docs |
+| P310-3 | MINOR | OPEN | Migration 007 duplicate-history fallback not validated at runtime | rust-engineer |
+| P310-4 | NIT | ACCEPTED | Adapter-event-to-ingest bridge not implemented until P3-11 | rust-engineer |
 | P34-1 | MINOR | OPEN | `handleCrashRecover` lacks a monotonic request token | desktop-engineer |
 | P34-2 | MINOR | OPEN | "Newest request only" `finally` guards unpinned by tests | desktop-engineer |
 | P34-3 | NIT | OPEN | Stale `handOverDropped` note after auto-selection | desktop-engineer |
@@ -464,3 +468,17 @@ window around an apply.
 | P39-2 | MINOR | OPEN | Auto-start reads the real operating-system state at startup (the stored value was confirmed to follow it), but enabling and disabling the login item was never exercised in a release build, because doing so would leave a login item behind on the development machine. Exit: a manual enable/disable check on a clean machine, including removing the item by hand while AgentUndo runs. |
 | P39-3 | NIT | OPEN | `desktop.rs`, `tray.rs` and the window-event handlers are exercised only by unit tests of the pure state machines (`DesktopState`, the monitor) and by manual scenario runs. `CloseRequested`, `ExitRequested`, tray clicks and the notifier bridge have no automated test, because they need a real Tauri event loop. Exit: an integration harness, or a documented manual checklist repeated per release. |
 | P39-4 | NIT | ACCEPTED | Changes made while monitoring is paused are not reconstructed retroactively. The watcher only records what it observes, so a file changed during the pause is recorded at its next observation after resuming, compared against its last recorded revision. This is deliberate: replaying a paused interval would either need a full tree scan (recording every pre-existing file as created) or claim changes nobody observed. The behaviour is stated in the Settings screen in both languages. |
+
+## P3-10 close-out findings (recorded 2026-11-26)
+
+The P3-10 universal-integration slice was implemented and validated without an
+independent reviewer agent: none was available in this session, so no independent
+review is claimed. The changed paths, build, tests and the shared ingest path were
+checked directly. The rows below are the residual findings.
+
+| Id | Severity | Status | Item |
+| --- | --- | --- | --- |
+| P310-1 | MINOR | OPEN | `integration_repository.rs` claims a deduplication key in its own transaction, then records the operation and change set in later transactions. If the process crashes between the claim and `complete_event`, the claim row keeps `change_set_id = NULL` and every retry reports "still being recorded" instead of recovering. No duplicate is written and no history is lost, but the delivery can stay stuck. Exit: reclaim a claim older than a bounded age inside one transaction, or record the claim and change set atomically. |
+| P310-2 | MAJOR (process gap) | OPEN | P3-8, P3-9 and P3-10 have no independent read-only reviewer audit. Their close-outs used structured self-review, which is not a substitute and is not reported as independent review. Exit: an independent reviewer pass over each phase range, with any findings recorded here. |
+| P310-3 | MINOR | OPEN | Migration 007 falls back to a plain index when a database already carries duplicate change sets for one operation. The fallback is covered by unit tests that construct the duplicate fixture directly, but it has not been exercised against a real pre-007 database copy. Exit: run the migration on a copied real database with duplicates and verify every row and owner survives. |
+| P310-4 | NIT | ACCEPTED | The core `EventSink`/`IntegrationAdapter` traits describe the adapter contract, while the built-in watcher records through `IngestRequest` directly because it owns its safety-checked file reader. A future adapter must bridge native events to an ingest request; that bridge does not exist until P3-11. Accepted as planned work, not a hidden implementation. |

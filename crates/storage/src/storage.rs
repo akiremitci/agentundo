@@ -10,6 +10,7 @@ use crate::change_repository::SqliteChangeRepository;
 use crate::data_dir::DataPaths;
 use crate::database::Database;
 use crate::error::StorageResult;
+use crate::integration_repository::SqliteIntegrationRepository;
 use crate::project_repository::SqliteProjectRepository;
 use crate::recovery_journal::SqliteRecoveryJournalStore;
 use crate::snapshot_store::{FileSnapshotStore, SqliteSnapshotStore};
@@ -69,6 +70,11 @@ impl Storage {
     /// Returns the change set repository.
     pub fn changes(&self) -> SqliteChangeRepository {
         SqliteChangeRepository::new(&self.database)
+    }
+
+    /// Returns the tool-agnostic integration identity and ingest repository.
+    pub fn integrations(&self) -> SqliteIntegrationRepository {
+        SqliteIntegrationRepository::new(&self.database)
     }
 
     /// Returns the standards profiles repository.

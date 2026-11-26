@@ -30,6 +30,7 @@ pub mod clock;
 pub mod error;
 pub mod hash;
 pub mod id;
+pub mod integration;
 pub mod path;
 pub mod project;
 pub mod repository;
@@ -46,7 +47,10 @@ pub use change::{ChangeKind, ChangeSet, DraftChangeSet, FileChange, FileState, P
 pub use clock::Timestamp;
 pub use error::{CoreError, CoreResult};
 pub use hash::ContentHash;
-pub use id::{ChangeSetId, OperationId, ProjectId, SessionId};
+pub use id::{
+    AgentId, ChangeSetId, ExecutionSegmentId, OperationId, ProjectId, SessionId, ToolId,
+    ToolInstanceId,
+};
 pub use project::{Project, ProjectName};
 pub use repository::ProjectRepository;
 pub use snapshot::{SnapshotMetadata, SnapshotStore, StoredSnapshot};

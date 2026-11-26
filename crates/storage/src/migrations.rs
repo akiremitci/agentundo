@@ -65,6 +65,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "app_settings",
         sql: include_str!("migrations/008_app_settings.sql"),
     },
+    Migration {
+        version: 9,
+        name: "universal_integration",
+        sql: include_str!("migrations/009_universal_integration.sql"),
+    },
 ];
 
 /// Version of the migration that declares "at most one change set per operation".
@@ -285,9 +290,9 @@ mod tests {
         // Migration 002 registers the Phase 2 recovery journal, 003 adds
         // recorded file permission bits, 004 adds the soft project removal
         // marker, 005 the standards profiles, 006 fixes their rules primary key,
-        // 007 adds agent, model and task tracking and 008 the durable desktop
-        // settings.
-        assert_eq!(latest_version(), 8);
+        // 007 adds agent, model and task tracking, 008 the durable desktop
+        // settings and 009 the universal integration identity tables.
+        assert_eq!(latest_version(), 9);
     }
 
     #[test]
@@ -529,6 +534,7 @@ mod tests {
                 (6, "fix_rules_primary_key".to_string()),
                 (7, "agent_model_tracking".to_string()),
                 (8, "app_settings".to_string()),
+                (9, "universal_integration".to_string()),
             ]
         );
     }
@@ -537,11 +543,11 @@ mod tests {
     fn file_permissions_migration_is_additive_and_adds_nullable_modes() {
         let connection = migrated_connection();
 
-        assert_eq!(latest_version(), 8);
+        assert_eq!(latest_version(), 9);
         assert_eq!(
             current_version(&connection).expect("version"),
-            8,
-            "every migration up to 008 must be applied"
+            9,
+            "every migration up to 009 must be applied"
         );
 
         // Both mode columns exist, are nullable and carry no default: NULL means
@@ -609,6 +615,7 @@ mod tests {
                 (6, "fix_rules_primary_key".to_string()),
                 (7, "agent_model_tracking".to_string()),
                 (8, "app_settings".to_string()),
+                (9, "universal_integration".to_string()),
             ]
         );
     }
@@ -649,10 +656,7 @@ mod tests {
             )
             .expect("legacy rows");
 
-        assert_eq!(
-            apply(&mut connection).expect("applies 003, 004, 005, 006, 007 and 008"),
-            8
-        );
+        assert_eq!(apply(&mut connection).expect("applies 003 through 009"), 9);
 
         // The legacy row survived and its modes stayed NULL.
         let modes: (Option<i64>, Option<i64>) = connection
@@ -754,10 +758,7 @@ mod tests {
             )
             .expect("legacy rows");
 
-        assert_eq!(
-            apply(&mut connection).expect("applies 004, 005, 006, 007 and 008"),
-            8
-        );
+        assert_eq!(apply(&mut connection).expect("applies 004 through 009"), 9);
 
         // The existing project row is untouched and starts active: removal is a
         // marker, not a rewrite of the registry.
@@ -802,14 +803,14 @@ mod tests {
         assert_eq!(*default, None, "removed_at must have no default");
 
         // Reapplying is idempotent: no migration row is repeated and the
-        // version stays at 8.
-        assert_eq!(apply(&mut connection).expect("second apply"), 8);
+        // version stays at 9.
+        assert_eq!(apply(&mut connection).expect("second apply"), 9);
         let recorded: i64 = connection
             .query_row("SELECT COUNT(*) FROM schema_migrations", [], |row| {
                 row.get(0)
             })
             .expect("count");
-        assert_eq!(recorded, 8);
+        assert_eq!(recorded, 9);
     }
 
     #[test]
@@ -1000,6 +1001,7 @@ mod tests {
                 (6, "fix_rules_primary_key".to_string()),
                 (7, "agent_model_tracking".to_string()),
                 (8, "app_settings".to_string()),
+                (9, "universal_integration".to_string()),
             ]
         );
     }
@@ -1026,7 +1028,7 @@ mod tests {
         seed_change_sets(&connection, 2);
         assert!(has_duplicate_change_set_operations(&connection).expect("reads duplicates"));
 
-        assert_eq!(apply(&mut connection).expect("applies 007 and 008"), 8);
+        assert_eq!(apply(&mut connection).expect("applies 007 through 009"), 9);
 
         // Both rows are still there: a migration never destroys history.
         let stored: i64 = connection
@@ -1081,7 +1083,7 @@ mod tests {
             .expect("a plain index does not reject a duplicate");
 
         // Reapplying is idempotent and does not try the unique index again.
-        assert_eq!(apply(&mut connection).expect("second apply"), 8);
+        assert_eq!(apply(&mut connection).expect("second apply"), 9);
     }
 
     #[test]
@@ -1091,7 +1093,7 @@ mod tests {
         let mut connection = connection_at_version(7);
         seed_change_sets(&connection, 1);
 
-        assert_eq!(apply(&mut connection).expect("applies 007 and 008"), 8);
+        assert_eq!(apply(&mut connection).expect("applies 007 through 009"), 9);
 
         // The legacy row survived byte for byte and its new columns stay NULL.
         let row: (i64, i64, i64, i64, Option<i64>, Option<String>) = connection
@@ -1120,6 +1122,141 @@ mod tests {
             "change_sets",
             "change_sets_operation_unique",
             1,
+        );
+    }
+
+    #[test]
+    fn universal_integration_migration_adds_scoped_identity_tables() {
+        let connection = migrated_connection();
+
+        for table in [
+            "tools",
+            "tool_instances",
+            "tool_capabilities",
+            "agents",
+            "execution_segments",
+            "adapter_sessions",
+            "integration_events",
+        ] {
+            assert!(
+                table_exists(&connection, table),
+                "migration 009 is missing table {table}"
+            );
+        }
+
+        // Attribution columns are nullable and have no default: NULL means the
+        // integration did not report the value.
+        for column in [
+            "tool_id",
+            "tool_instance_id",
+            "agent_id",
+            "execution_segment_id",
+            "router",
+            "external_ref",
+            "attribution_source",
+            "attribution_confidence",
+        ] {
+            let specs = table_column_specs(&connection, "operations");
+            let (_, notnull, default) = specs
+                .iter()
+                .find(|(name, _, _)| name == column)
+                .unwrap_or_else(|| panic!("operations is missing column {column}"));
+            assert_eq!(*notnull, 0, "operations.{column} must be nullable");
+            assert_eq!(*default, None, "operations.{column} must have no default");
+        }
+
+        // The earlier schema is untouched: 009 only adds.
+        for table in [
+            "projects",
+            "snapshots",
+            "sessions",
+            "operations",
+            "change_sets",
+            "file_changes",
+            "recovery_operations",
+            "app_settings",
+        ] {
+            assert!(
+                table_exists(&connection, table),
+                "migration 009 dropped {table}"
+            );
+        }
+
+        // A tool key is unique, and agent uniqueness is scoped by project, tool
+        // and instance key rather than being global.
+        connection
+            .execute_batch(
+                "PRAGMA foreign_keys = ON;
+                 INSERT INTO projects (id, name, root_path, created_at, updated_at)
+                     VALUES (1, 'demo', '/work/demo', 1, 1);
+                 INSERT INTO tools (id, key, display_name, created_at)
+                     VALUES (1, 'opencode', 'OpenCode', 1);",
+            )
+            .expect("tool fixture");
+
+        let error = connection
+            .execute(
+                "INSERT INTO tools (key, display_name, created_at)
+                 VALUES ('opencode', 'OpenCode again', 2)",
+                [],
+            )
+            .expect_err("duplicate tool key must be rejected");
+        assert!(error.to_string().to_lowercase().contains("unique"));
+
+        connection
+            .execute_batch(
+                "INSERT INTO tool_instances (project_id, tool_id, instance_key, created_at)
+                     VALUES (1, 1, 'workspace-a', 1);
+                 INSERT INTO agents
+                     (project_id, tool_id, tool_instance_id, instance_key, name, kind, created_at)
+                     VALUES (1, 1, 1, 'workspace-a', 'main', 'main', 1);
+                 INSERT INTO sessions (id, project_id, started_at) VALUES (1, 1, 1);
+                 INSERT INTO execution_segments
+                     (project_id, session_id, agent_id, ordinal, provider, model, started_at)
+                     VALUES (1, 1, 1, 1, 'deepseek', 'deepseek-v4.1', 1);",
+            )
+            .expect("identity fixture");
+
+        let error = connection
+            .execute(
+                "INSERT INTO agents
+                    (project_id, tool_id, tool_instance_id, instance_key, name, kind, created_at)
+                 VALUES (1, 1, 1, 'workspace-a', 'main', 'main', 2)",
+                [],
+            )
+            .expect_err("agent name must be unique inside its scope");
+        assert!(error.to_string().to_lowercase().contains("unique"));
+
+        let error = connection
+            .execute(
+                "INSERT INTO execution_segments
+                    (project_id, session_id, agent_id, ordinal, started_at)
+                 VALUES (1, 1, 1, 1, 2)",
+                [],
+            )
+            .expect_err("segment ordinals must be unique inside a session");
+        assert!(error.to_string().to_lowercase().contains("unique"));
+
+        // A run state outside the documented vocabulary is rejected.
+        let error = connection
+            .execute(
+                "UPDATE execution_segments SET run_state = 'vibing' WHERE id = 1",
+                [],
+            )
+            .expect_err("invalid run state must be rejected");
+        assert!(error.to_string().to_lowercase().contains("check"));
+
+        // The recorded migration rows stay append-only in version order.
+        let recorded: Vec<(i64, String)> = connection
+            .prepare("SELECT version, name FROM schema_migrations ORDER BY version")
+            .expect("prepare")
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .expect("query")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("rows");
+        assert_eq!(
+            recorded.last(),
+            Some(&(9, "universal_integration".to_string()))
         );
     }
 }

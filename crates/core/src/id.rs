@@ -77,6 +77,26 @@ define_id_type!(
     ChangeSetId,
     "change set"
 );
+define_id_type!(
+    /// Identifies a registered development tool.
+    ToolId,
+    "tool"
+);
+define_id_type!(
+    /// Identifies one instance of a development tool inside a project.
+    ToolInstanceId,
+    "tool instance"
+);
+define_id_type!(
+    /// Identifies a real agent identity, scoped to a project and tool.
+    AgentId,
+    "agent"
+);
+define_id_type!(
+    /// Identifies one uninterrupted execution segment of a session.
+    ExecutionSegmentId,
+    "execution segment"
+);
 
 #[cfg(test)]
 mod tests {

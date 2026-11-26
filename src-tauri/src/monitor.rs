@@ -42,16 +42,20 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use agentundo_core::integration::{
+    AdapterCapability, Attribution, AttributionConfidence, CapabilitySet, CapabilitySupport,
+    IngestOutcome, IntegrationMechanism, ModelContext, OperationKind, SessionRef, ToolDescriptor,
+    ToolInstanceKey, ToolKey,
+};
 use agentundo_core::path::to_portable_string;
 use agentundo_core::{
-    ChangeSet, FileChange, FileState, Project, ProjectId, ProjectRepository, SnapshotStore,
-    Timestamp,
+    FileChange, FileState, Project, ProjectId, ProjectRepository, SnapshotStore, Timestamp,
 };
 use agentundo_storage::Storage;
 use notify::{EventKind, RecursiveMode, Watcher};
@@ -69,6 +73,13 @@ pub const SETTING_LOCALE: &str = "ui.locale";
 /// It is deliberately distinct from `agent` and `user`: the watcher observes a
 /// change but cannot know who made it, so the record must not claim either.
 const WATCHER_SOURCE: &str = "watcher";
+
+/// Stable key of the built-in watcher's only instance inside a project.
+const WATCHER_INSTANCE_KEY: &str = "watcher";
+
+/// Makes every watcher batch's session reference unique even within one
+/// millisecond.
+static WATCH_SESSION_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
 /// Maximum file size the watcher will snapshot.
 ///
@@ -469,6 +480,31 @@ fn record_batches(
     }
 }
 
+/// Descriptor of the built-in filesystem watcher.
+///
+/// Only the facts the watcher can actually report are claimed: it sees file
+/// changes and pushes events as they happen, but it cannot know an agent, a
+/// model or a session. Those remain absent from the capability set.
+fn watcher_descriptor() -> ToolDescriptor {
+    let capabilities = CapabilitySet::new([
+        CapabilitySupport::new(
+            AdapterCapability::FileChanges,
+            IntegrationMechanism::FileWatch,
+        ),
+        CapabilitySupport::new(
+            AdapterCapability::RealtimeEvents,
+            IntegrationMechanism::FileWatch,
+        ),
+    ])
+    .expect("the watcher capability set is static and valid");
+    ToolDescriptor::new(
+        ToolKey::new(WATCHER_SOURCE).expect("the watcher tool key is static and valid"),
+        "Filesystem watcher",
+        capabilities,
+    )
+    .expect("the watcher descriptor is static and valid")
+}
+
 /// Records one project's batch as a single change set.
 ///
 /// Returns `Ok(true)` when a change set was stored, `Ok(false)` when every path
@@ -482,7 +518,6 @@ fn record_project_batch(
     let snapshots = storage
         .snapshots()
         .map_err(|error| format!("cannot open the snapshot store: {error}"))?;
-    let changes_repository = storage.changes();
     let mut changes = Vec::new();
 
     for relative in relatives {
@@ -526,26 +561,37 @@ fn record_project_batch(
     }
 
     let now = Timestamp::now();
-    let session = changes_repository
-        .record_session_with_tracking(project_id, None, None, None, None, now)
-        .map_err(|error| format!("cannot record the observed session: {error}"))?;
-    let operation = changes_repository
-        .record_operation_with_model(
+    let sequence = WATCH_SESSION_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let session = SessionRef::new(format!("watcher-{}-{sequence}", now.as_millis()))
+        .map_err(|error| format!("cannot build the watcher session reference: {error}"))?;
+    let instance = ToolInstanceKey::new(WATCHER_INSTANCE_KEY)
+        .map_err(|error| format!("cannot build the watcher instance key: {error}"))?;
+
+    // The watcher uses the same ingest path as any adapter. It records the tool
+    // it speaks for, an observed attribution and no agent: a filesystem event
+    // carries no identity, so the agent stays NULL instead of being guessed.
+    let outcome = storage
+        .integrations()
+        .ingest_change_set(agentundo_storage::IngestRequest {
+            project: project_id,
+            tool: watcher_descriptor(),
+            instance: Some(instance),
+            attribution: Attribution::new(WATCHER_SOURCE, AttributionConfidence::Observed)
+                .map_err(|error| format!("cannot describe the watcher attribution: {error}"))?,
+            agent: None,
             session,
-            WATCHER_SOURCE,
-            WATCHER_SOURCE,
-            None,
-            None,
-            None,
-            now,
-        )
-        .map_err(|error| format!("cannot record the observed operation: {error}"))?;
-    let change_set = ChangeSet::new(project_id, session, operation, now, changes)
-        .map_err(|error| format!("cannot build the observed change set: {error}"))?;
-    changes_repository
-        .record_change_set(&change_set)
+            parent_session: None,
+            task_ref: None,
+            at: now,
+            kind: OperationKind::Watcher,
+            instruction: None,
+            external_ref: None,
+            dedup_key: None,
+            model: ModelContext::unknown(),
+            files: changes,
+        })
         .map_err(|error| format!("cannot store the observed change set: {error}"))?;
-    Ok(true)
+    Ok(matches!(outcome, IngestOutcome::Recorded { .. }))
 }
 
 /// The `after` state of the newest recorded revision of a path.

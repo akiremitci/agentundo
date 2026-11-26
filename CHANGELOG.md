@@ -114,6 +114,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A durable `app_settings` table (migration 008) for the pause state, the watcher
   switch, the auto-start preference and the tray locale.
 
+#### Universal integration architecture
+
+- Tool keys, capability sets and integration mechanisms. An adapter must claim
+  only the facts it can report; an unsupported fact is absent instead of marked
+  "best effort". The claims are stored with their mechanism and replaced when the
+  adapter registers a new descriptor.
+- A tool-neutral event model for sessions, operations, file changes, model
+  changes, agent changes, run states and usage reports. Events carry paths and
+  metadata, never file bytes.
+- Agent, router, provider and model identity kept separate, with attribution
+  source and confidence so a recorded fact can be traced to the mechanism that
+  produced it.
+- Migration 009: project-scoped tool instances, agents, execution segments,
+  adapter session mappings, deduplication claims, and attribution columns on
+  operations. The migration is additive and preserves existing history.
+- Execution segments split on an agent change or a changed router, provider or
+  model; returning to an earlier model opens a new segment, and old operations
+  keep the model that was in use when they were recorded.
+- One shared ingest path with scoped deduplication. A repeated delivery returns
+  the original change set instead of recording the work twice.
+- The built-in watcher now records through that path as tool `watcher`, with an
+  observed attribution and no agent, so unknown identity stays unknown.
+- Design and adapter contract:
+  [docs/integration-architecture.md](docs/integration-architecture.md). Concrete
+  tool adapters are P3-11 and do not exist yet.
+
 ### Changed
 
 - Standards scanning evaluates only the rules the assigned profile declares and
