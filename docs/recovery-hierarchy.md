@@ -60,3 +60,52 @@ preview that went stale while it was shown.
 Other agents' files and manual edits are preserved by construction: they are
 not part of the resolved change sets, or they turn the target file into a
 conflict that is not overwritten.
+
+## Hunk level merge
+
+When the current content no longer matches the recorded start state, the plan
+offers a per-hunk view instead of immediately blocking the file. The merge is
+conservative:
+
+- A hunk is `Safe` only when its anchor is a unique exact match under a tiered
+  search (before + expected + after, then before + expected, expected + after,
+  expected). A repeated anchor is `Ambiguous`; a missing one is `Missing`.
+- Selected hunk ranges must not overlap, and two insertions may not target the
+  same line; such a selection is `Overlapping`.
+- Binary content (any NUL byte) is never merged.
+- A missing recorded snapshot disables merging.
+
+Only safe hunks are selectable. Unsafe hunks stay visible with their reason, and
+a file whose hunks are all unsafe keeps the established file level conflict, so
+the conflict options (`keep_current`, `restore_anyway`, `abort`) still work.
+
+The merged content produces the plan's `target_hash`, so the plan fingerprint
+covers the hunk selection. Apply recomputes the merge and refuses the plan when
+the result no longer matches that hash, which keeps the reviewed preview and the
+applied bytes identical.
+
+A line based merge proves that untouched regions are preserved byte for byte,
+but it does not guarantee general textual merge semantics; the recovery screen
+states this beside the hunk selection.
+
+### Partial operations
+
+A plan that applies only some hunks of a change set is journaled with
+`partial = 1` and its exact `(path, hunk index)` rows in
+`recovery_hunk_selections`. The hierarchy then keeps the leaf undoable and marks
+it `partiallyUndone`; it is never presented as fully undone. A later redo of the
+same scope loads those rows and replays exactly that selection. Guessing the
+selection from the current content would either widen the redo or silently skip
+a hunk, so the journal is the only source.
+
+The measurement of the 21 mandatory scenarios is in
+[P3-12 Scenario Coverage](p3-12-coverage.md).
+
+## Tree filters
+
+Filtering an identity uses the explicit `unknown` sentinel, and the backend
+translates it to `IS NULL` for tool, agent, provider, model and router. An
+unreported identity is a real group and never means "any": omitting the filter
+would widen a recovery scope to sibling groups of another identity. A model
+scope carries the same rule through `routerUnset`, which is mutually exclusive
+with a router name.
