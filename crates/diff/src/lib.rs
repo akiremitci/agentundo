@@ -302,6 +302,279 @@ pub fn apply_single_hunk_unsafe(
     Ok(join_lines(&lines))
 }
 
+/// Whether a hunk can be applied to drifted content without guessing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HunkApplicability {
+    /// The hunk has one exact, unambiguous anchor in the current content.
+    Safe,
+    /// The recorded lines are no longer present exactly.
+    Missing,
+    /// The recorded lines occur more than once, so choosing one would guess.
+    Ambiguous,
+    /// The hunk overlaps another safely located hunk; applying both is unsafe.
+    Overlapping,
+}
+
+/// Result of locating one hunk inside the current content.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HunkEvaluation {
+    /// Index of the evaluated hunk in the input slice.
+    pub index: usize,
+    /// Whether the hunk may be applied.
+    pub applicability: HunkApplicability,
+    /// Changed-line range in the current content, when the hunk is located.
+    pub location: Option<std::ops::Range<usize>>,
+}
+
+impl HunkEvaluation {
+    /// Returns whether the hunk is safe to apply.
+    pub fn is_safe(&self) -> bool {
+        self.applicability == HunkApplicability::Safe
+    }
+}
+
+/// Locates every hunk in `content` and reports whether it is safe to apply.
+///
+/// Each hunk is searched with [`apply_selected_hunks`]'s exact matching rules.
+/// After location, overlapping hunks are marked [`HunkApplicability::Overlapping`]
+/// because two splices into the same region cannot both be justified from the
+/// recorded data alone. The caller can therefore disable exactly the unsafe
+/// entries and show the reason, instead of treating the whole file as a conflict.
+pub fn evaluate_hunks(
+    content: &[u8],
+    hunks: &[Hunk],
+    direction: ApplyDirection,
+) -> Vec<HunkEvaluation> {
+    let lines: Vec<Vec<u8>> = split_lines(content)
+        .into_iter()
+        .map(<[u8]>::to_vec)
+        .collect();
+
+    let mut evaluations: Vec<HunkEvaluation> = hunks
+        .iter()
+        .enumerate()
+        .map(
+            |(index, hunk)| match locate_block(&lines, hunk, direction) {
+                Ok(block) => HunkEvaluation {
+                    index,
+                    applicability: HunkApplicability::Safe,
+                    location: Some(block.change_start..block.change_end),
+                },
+                Err(LocateFailure::Missing) => HunkEvaluation {
+                    index,
+                    applicability: HunkApplicability::Missing,
+                    location: None,
+                },
+                Err(LocateFailure::Ambiguous) => HunkEvaluation {
+                    index,
+                    applicability: HunkApplicability::Ambiguous,
+                    location: None,
+                },
+            },
+        )
+        .collect();
+
+    for left in 0..evaluations.len() {
+        for right in left + 1..evaluations.len() {
+            let (Some(left_range), Some(right_range)) = (
+                evaluations[left].location.clone(),
+                evaluations[right].location.clone(),
+            ) else {
+                continue;
+            };
+            if ranges_overlap(&left_range, &right_range) {
+                evaluations[left].applicability = HunkApplicability::Overlapping;
+                evaluations[right].applicability = HunkApplicability::Overlapping;
+            }
+        }
+    }
+
+    evaluations
+}
+
+fn ranges_overlap(left: &std::ops::Range<usize>, right: &std::ops::Range<usize>) -> bool {
+    if left.start == left.end && right.start == right.end {
+        // Two insertions at the same line have no defined order.
+        return left.start == right.start;
+    }
+    left.start < right.end && right.start < left.end
+}
+
+/// Applies the selected hunks to content that may have drifted, without
+/// touching any line the hunks do not cover.
+///
+/// Every selected hunk must be [`HunkApplicability::Safe`] according to
+/// [`evaluate_hunks`]; an unsafe selection returns an error before any line is
+/// changed, so a partial write is impossible. Unselected hunks stay exactly as
+/// they are on disk, which is what preserves another agent's or a user's edit
+/// in the same file.
+pub fn apply_selected_hunks(
+    content: &[u8],
+    hunks: &[Hunk],
+    direction: ApplyDirection,
+    selected: &[usize],
+) -> DiffResult<Vec<u8>> {
+    let evaluations = evaluate_hunks(content, hunks, direction);
+    let mut lines: Vec<Vec<u8>> = split_lines(content)
+        .into_iter()
+        .map(<[u8]>::to_vec)
+        .collect();
+
+    let mut located = Vec::with_capacity(selected.len());
+    for index in selected {
+        let evaluation = evaluations
+            .get(*index)
+            .ok_or_else(|| DiffError::InvalidHunk {
+                message: format!("hunk index {index} does not exist"),
+            })?;
+        if !evaluation.is_safe() {
+            return Err(DiffError::Conflict {
+                message: format!(
+                    "hunk {index} is not safe to apply ({:?}); the file is left unchanged",
+                    evaluation.applicability
+                ),
+            });
+        }
+        let location = evaluation
+            .location
+            .clone()
+            .expect("a safe hunk carries its location");
+        located.push((location, *index));
+    }
+
+    // Apply from the bottom up: an earlier splice can never shift a position
+    // that is still pending below it.
+    located.sort_by_key(|(location, _)| std::cmp::Reverse(location.start));
+    for (location, index) in located {
+        let (_, replacement) = sides(&hunks[index], direction);
+        lines.splice(location.start..location.end, replacement.iter().cloned());
+    }
+
+    Ok(join_lines(&lines))
+}
+
+/// Returns whether a hunk has exactly one exact anchor in `content`.
+///
+/// Used by the recovery engine to decide whether a hunk is safely selectable
+/// before it is offered to the user.
+pub fn hunk_is_uniquely_applicable(content: &[u8], hunk: &Hunk, direction: ApplyDirection) -> bool {
+    let lines: Vec<Vec<u8>> = split_lines(content)
+        .into_iter()
+        .map(<[u8]>::to_vec)
+        .collect();
+    locate_block(&lines, hunk, direction).is_ok()
+}
+
+/// The located changed-line range of one hunk in the current content.
+struct LocatedBlock {
+    change_start: usize,
+    change_end: usize,
+}
+
+/// Why a hunk could not be located.
+enum LocateFailure {
+    Missing,
+    Ambiguous,
+}
+
+fn sides(hunk: &Hunk, direction: ApplyDirection) -> (&[Vec<u8>], &[Vec<u8>]) {
+    match direction {
+        ApplyDirection::Redo => (&hunk.before_lines, &hunk.after_lines),
+        ApplyDirection::Undo => (&hunk.after_lines, &hunk.before_lines),
+    }
+}
+
+/// Finds the unique changed-line range of `hunk` in `lines`.
+fn locate_block(
+    lines: &[Vec<u8>],
+    hunk: &Hunk,
+    direction: ApplyDirection,
+) -> Result<LocatedBlock, LocateFailure> {
+    let (expected, _) = sides(hunk, direction);
+    let has_context = !hunk.context_before.is_empty() || !hunk.context_after.is_empty();
+
+    let mut tiers: Vec<(bool, bool)> = Vec::new();
+    if has_context {
+        tiers.push((true, true));
+        if !hunk.context_before.is_empty() {
+            tiers.push((true, false));
+        }
+        if !hunk.context_after.is_empty() {
+            tiers.push((false, true));
+        }
+    }
+    if !expected.is_empty() {
+        tiers.push((false, false));
+    }
+    if tiers.is_empty() {
+        // An empty hunk with no context cannot be anchored. Refusing is the only
+        // safe answer; the caller keeps the file as it is.
+        return Err(LocateFailure::Ambiguous);
+    }
+
+    let mut ambiguous = false;
+    for (use_before, use_after) in tiers {
+        let before = if use_before {
+            &hunk.context_before[..]
+        } else {
+            &[][..]
+        };
+        let after = if use_after {
+            &hunk.context_after[..]
+        } else {
+            &[][..]
+        };
+        let block_len = before.len() + expected.len() + after.len();
+        if block_len == 0 {
+            continue;
+        }
+
+        let mut found: Option<usize> = None;
+        let mut matches = 0usize;
+        if block_len <= lines.len() {
+            for start in 0..=lines.len() - block_len {
+                if lines[start..start + before.len()] != *before {
+                    continue;
+                }
+                let expected_start = start + before.len();
+                if lines[expected_start..expected_start + expected.len()] != *expected {
+                    continue;
+                }
+                if lines[expected_start + expected.len()..start + block_len] != *after {
+                    continue;
+                }
+                matches += 1;
+                if found.is_none() {
+                    found = Some(start + before.len());
+                }
+                if matches > 1 {
+                    break;
+                }
+            }
+        }
+
+        match matches {
+            0 => continue,
+            1 => {
+                let change_start = found.expect("a unique match records its start");
+                return Ok(LocatedBlock {
+                    change_start,
+                    change_end: change_start + expected.len(),
+                });
+            }
+            _ => {
+                ambiguous = true;
+                continue;
+            }
+        }
+    }
+
+    if ambiguous {
+        return Err(LocateFailure::Ambiguous);
+    }
+    Err(LocateFailure::Missing)
+}
+
 /// Splits content into lines that keep their `\n` terminator.
 ///
 /// The concatenation of the returned slices is always exactly `content`, so a
@@ -1079,5 +1352,134 @@ mod tests {
     fn assert_from_fallback(hunks: &[Hunk], old: &[u8]) {
         assert_eq!(hunks.len(), 1, "fallback reports one replacement block");
         assert_byte_ranges(old, hunks);
+    }
+
+    #[test]
+    fn selected_hunks_revert_one_agent_without_touching_another() {
+        let base = bytes(&[
+            "function head() {\n",
+            "  return 1;\n",
+            "}\n",
+            "\n",
+            "function tail() {\n",
+            "  return 2;\n",
+            "}\n",
+        ]);
+        // Agent A changed `head`.
+        let after_a = bytes(&[
+            "function head() {\n",
+            "  return 10;\n",
+            "}\n",
+            "\n",
+            "function tail() {\n",
+            "  return 2;\n",
+            "}\n",
+        ]);
+        // Agent B later changed `tail` in the same file.
+        let drifted = bytes(&[
+            "function head() {\n",
+            "  return 10;\n",
+            "}\n",
+            "\n",
+            "function tail() {\n",
+            "  return 20;\n",
+            "}\n",
+        ]);
+        let hunks = generate_hunks(&base, &after_a).expect("diff");
+        let evaluations = evaluate_hunks(&drifted, &hunks, ApplyDirection::Undo);
+        assert!(evaluations.iter().all(HunkEvaluation::is_safe));
+
+        let merged =
+            apply_selected_hunks(&drifted, &hunks, ApplyDirection::Undo, &[0]).expect("merged");
+        let expected = bytes(&[
+            "function head() {\n",
+            "  return 1;\n",
+            "}\n",
+            "\n",
+            "function tail() {\n",
+            "  return 20;\n",
+            "}\n",
+        ]);
+        assert_eq!(merged, expected, "agent B's change must stay untouched");
+
+        // Redo re-applies only agent A's hunk on top of the merged content.
+        let redone =
+            apply_selected_hunks(&merged, &hunks, ApplyDirection::Redo, &[0]).expect("redo");
+        assert_eq!(redone, drifted);
+    }
+
+    #[test]
+    fn ambiguous_hunks_are_reported_not_guessed() {
+        let mut hunk = Hunk::new(0..1, 0, 0, true);
+        hunk.before_lines = vec![b"x\n".to_vec()];
+        hunk.after_lines = vec![b"y\n".to_vec()];
+        let duplicated = bytes(&["x\n", "middle\n", "x\n"]);
+        let evaluations = evaluate_hunks(&duplicated, &[hunk.clone()], ApplyDirection::Redo);
+        assert_eq!(evaluations[0].applicability, HunkApplicability::Ambiguous);
+        assert!(!evaluations[0].is_safe());
+        assert!(apply_selected_hunks(&duplicated, &[hunk], ApplyDirection::Redo, &[0]).is_err());
+    }
+
+    #[test]
+    fn overlapping_hunks_are_not_offered_together() {
+        let base = bytes(&["one\n", "two\n", "three\n"]);
+        let after = bytes(&["ONE\n", "TWO\n", "three\n"]);
+        let hunks = generate_hunks(&base, &after).expect("diff");
+        // Force two hunks that both anchor on the same single line.
+        let mut first = hunks[0].clone();
+        first.before_lines = vec![b"one\n".to_vec()];
+        first.after_lines = vec![b"ONE\n".to_vec()];
+        first.context_before.clear();
+        first.context_after.clear();
+        first.before_context_lines = 0;
+        first.after_context_lines = 0;
+        let mut second = first.clone();
+        second.before_lines = vec![b"two\n".to_vec()];
+        second.after_lines = vec![b"TWO\n".to_vec()];
+
+        let evaluations = evaluate_hunks(
+            &bytes(&["one\n", "two\n"]),
+            &[first, second],
+            ApplyDirection::Redo,
+        );
+        // Two adjacent single-line replacements do not overlap.
+        assert!(evaluations.iter().all(HunkEvaluation::is_safe));
+
+        let mut duplicate = evaluations[0].clone();
+        let _ = &mut duplicate;
+        let a = {
+            let mut hunk = Hunk::new(0..1, 0, 0, true);
+            hunk.before_lines = vec![b"one\n".to_vec()];
+            hunk.after_lines = vec![b"ONE\n".to_vec()];
+            hunk
+        };
+        let mut b = a.clone();
+        b.before_lines = vec![b"ONE\n".to_vec()];
+        b.after_lines = vec![b"one\n".to_vec()];
+        // Both match different lines, so they stay safe; one insertion on the
+        // same anchor is what must be refused.
+        let insert_a = {
+            let mut hunk = Hunk::new(0..0, 0, 0, true);
+            hunk.after_lines = vec![b"new\n".to_vec()];
+            hunk
+        };
+        let insert_b = insert_a.clone();
+        let inserted = bytes(&["one\n", "new\n"]);
+        let overlap = evaluate_hunks(&inserted, &[insert_a, insert_b], ApplyDirection::Undo);
+        assert_eq!(overlap[0].applicability, HunkApplicability::Overlapping);
+        assert_eq!(overlap[1].applicability, HunkApplicability::Overlapping);
+    }
+
+    #[test]
+    fn missing_recorded_lines_are_not_forced() {
+        let base = bytes(&["keep\n", "agent line\n"]);
+        let after = bytes(&["keep\n", "agent line v2\n"]);
+        let hunks = generate_hunks(&base, &after).expect("diff");
+        let manually_rewritten = bytes(&["keep\n", "user rewrote this\n"]);
+        let evaluations = evaluate_hunks(&manually_rewritten, &hunks, ApplyDirection::Undo);
+        assert_eq!(evaluations[0].applicability, HunkApplicability::Missing);
+        assert!(
+            apply_selected_hunks(&manually_rewritten, &hunks, ApplyDirection::Undo, &[0]).is_err()
+        );
     }
 }

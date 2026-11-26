@@ -26,7 +26,9 @@ use agentundo_core::{
     ChangeSet, ChangeSetId, ContentHash, FileState, ProjectId, ProjectRepository, SessionId,
     SnapshotStore,
 };
-use agentundo_diff::generate_hunks;
+use agentundo_diff::{
+    apply_selected_hunks, evaluate_hunks, generate_hunks, ApplyDirection, Hunk, HunkApplicability,
+};
 use agentundo_storage::hierarchy::ScopeQuery;
 use agentundo_storage::{
     NewFileAction, NewRecoveryOperation, ProjectLock, RecoveryFileActionKind,
@@ -42,13 +44,26 @@ use crate::errors::{RecoveryError, RecoveryResult};
 use crate::fs_ops::{self, CurrentContent, InspectError};
 use crate::selection::Selection;
 use crate::undo_plan::{
-    ConflictInfo, ConflictOption, FileAction, FileActionType, PlanFingerprint, UndoPlan,
+    ConflictInfo, ConflictOption, FileAction, FileActionType, HunkChoice, HunkMerge,
+    PlanFingerprint, UndoPlan,
 };
 
 /// Maximum number of change sets a single selection may resolve to.
 const MAX_SCOPE_CHANGE_SETS: usize = 10_000;
 /// Maximum number of journal operations scanned when resolving redo history.
 const MAX_HISTORY_OPERATIONS: usize = 10_000;
+
+/// How a caller narrows a hunk level merge.
+///
+/// The selected hunks are part of the plan: the merged content hash is covered
+/// by [`PlanFingerprint`], so apply only accepts the exact selection that was
+/// previewed. An absent path selects every safely applicable hunk; an explicit
+/// empty list selects none and keeps the file untouched.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PlanOptions {
+    /// Selected hunk indices per project-relative portable path.
+    pub hunk_selection: BTreeMap<String, Vec<usize>>,
+}
 
 /// Behavioural configuration of the recovery engine.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -168,6 +183,18 @@ struct PlannedFile {
     restore_anyway: bool,
 }
 
+/// Result of a successful hunk level merge during planning.
+struct MergedFile {
+    /// Selection and per-hunk safety offered to the caller.
+    merge: HunkMerge,
+    /// Content after applying exactly the selected hunks.
+    merged: Vec<u8>,
+    /// Number of selected hunks.
+    selected: usize,
+    /// Number of hunks that can be applied safely.
+    safe: usize,
+}
+
 /// A file change already made by an in-flight apply, kept for rollback.
 ///
 /// Each variant records the content **and the permission bits** the change left
@@ -241,7 +268,21 @@ impl RecoveryEngine {
         selection: &Selection,
         project_root: &Path,
     ) -> RecoveryResult<UndoPlan> {
-        self.build_plan(selection, project_root, false)
+        self.plan_undo_with(selection, project_root, &PlanOptions::default())
+    }
+
+    /// Plans an undo with an explicit hunk level selection.
+    ///
+    /// When the recorded state no longer matches the file exactly, hunks that
+    /// still locate uniquely are merged and the rest of the file is preserved.
+    /// The requested selection is part of the resulting fingerprint.
+    pub fn plan_undo_with(
+        &self,
+        selection: &Selection,
+        project_root: &Path,
+        options: &PlanOptions,
+    ) -> RecoveryResult<UndoPlan> {
+        self.build_plan(selection, project_root, false, options)
     }
 
     /// Plans a redo operation without writing anything.
@@ -254,7 +295,17 @@ impl RecoveryEngine {
         selection: &Selection,
         project_root: &Path,
     ) -> RecoveryResult<UndoPlan> {
-        self.build_plan(selection, project_root, true)
+        self.plan_redo_with(selection, project_root, &PlanOptions::default())
+    }
+
+    /// Plans a redo with an explicit hunk level selection.
+    pub fn plan_redo_with(
+        &self,
+        selection: &Selection,
+        project_root: &Path,
+        options: &PlanOptions,
+    ) -> RecoveryResult<UndoPlan> {
+        self.build_plan(selection, project_root, true, options)
     }
 
     /// Applies an undo plan.
@@ -467,6 +518,7 @@ impl RecoveryEngine {
         selection: &Selection,
         project_root: &Path,
         is_redo: bool,
+        options: &PlanOptions,
     ) -> RecoveryResult<UndoPlan> {
         let anchor =
             AnchoredRoot::open(project_root, self.config.detect_symlinks).map_err(inspect_error)?;
@@ -474,6 +526,18 @@ impl RecoveryEngine {
         // A file scope is stored in normalized portable form so `./src/a.rs`
         // and `src/a.rs` produce the same plan, scope and fingerprint.
         let selection = canonical_selection(selection)?;
+        // A redo of a partial undo re-applies exactly the hunks the undo moved,
+        // not the whole change set. The recorded selection is the only source of
+        // that decision; deriving it from the current content would guess.
+        let redo_options;
+        let options = if is_redo && options.hunk_selection.is_empty() {
+            redo_options = PlanOptions {
+                hunk_selection: self.redo_hunk_selection(&selection, project_id)?,
+            };
+            &redo_options
+        } else {
+            options
+        };
         let mut change_sets = self.resolve_change_sets(&selection, project_id)?;
         if is_redo {
             change_sets = self.redoable_change_sets(&selection, &change_sets)?;
@@ -537,6 +601,7 @@ impl RecoveryEngine {
                                 .as_ref()
                                 .and_then(|state| state.recorded_mode()),
                             is_idempotent: false,
+                            merge: None,
                         },
                         ConflictInfo {
                             path: portable.clone(),
@@ -553,6 +618,8 @@ impl RecoveryEngine {
                 &spec,
                 current_bytes.as_deref(),
                 current_hash.clone(),
+                is_redo,
+                options,
             );
 
             if let Some(reason) = &file_action.conflict_reason {
@@ -685,16 +752,27 @@ impl RecoveryEngine {
                     ..ScopeQuery::default()
                 },
             )?,
+            Selection::RouterUnknown => self.scope_change_sets(
+                project_id,
+                ScopeQuery {
+                    router_unset: true,
+                    ..ScopeQuery::default()
+                },
+            )?,
             Selection::Model {
                 name,
                 agent_id,
                 tool,
+                router,
+                router_unset,
             } => self.scope_change_sets(
                 project_id,
                 ScopeQuery {
                     model: Some(name.trim().to_string()),
                     agent: agent_id.map(|id| to_sql_id(id, "agent")).transpose()?,
                     tool: tool.as_ref().map(|tool| tool.trim().to_string()),
+                    router: router.as_ref().map(|router| router.trim().to_string()),
+                    router_unset: *router_unset,
                     ..ScopeQuery::default()
                 },
             )?,
@@ -806,6 +884,46 @@ impl RecoveryEngine {
             .collect())
     }
 
+    /// Loads the hunk selection of the undo a redo would revert.
+    ///
+    /// Only the newest applied undo of the exact same scope is considered, and
+    /// only when it was partial. An absent selection means an ordinary full
+    /// redo.
+    fn redo_hunk_selection(
+        &self,
+        selection: &Selection,
+        project_id: ProjectId,
+    ) -> RecoveryResult<BTreeMap<String, Vec<usize>>> {
+        let scope_json = selection.to_scope_json();
+        let target_change_set_id = selection.change_set_id();
+        let operations = self
+            .journal
+            .list_recent_operations(project_id, MAX_HISTORY_OPERATIONS)?;
+        let Some(operation) = operations.into_iter().find(|operation| {
+            operation.kind == RecoveryOperationKind::Undo
+                && operation.status == RecoveryOperationStatus::Applied
+                && operation.partial
+                && match target_change_set_id {
+                    Some(id) => {
+                        operation.target_change_set_id.map(|stored| stored.get()) == Some(id as i64)
+                    }
+                    None => operation.scope_json == scope_json,
+                }
+        }) else {
+            return Ok(BTreeMap::new());
+        };
+
+        let mut grouped: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        for (path, index) in self.journal.hunk_selections(operation.id)? {
+            grouped.entry(path).or_default().push(index);
+        }
+        for indices in grouped.values_mut() {
+            indices.sort_unstable();
+            indices.dedup();
+        }
+        Ok(grouped)
+    }
+
     /// Classifies one file against its target and expected states.
     fn classify_planned_file(
         &self,
@@ -813,6 +931,8 @@ impl RecoveryEngine {
         spec: &TargetSpec,
         current_bytes: Option<&[u8]>,
         current_hash: Option<ContentHash>,
+        is_redo: bool,
+        options: &PlanOptions,
     ) -> FileAction {
         let expected_hash = spec.expected.as_ref().map(|state| state.hash.to_string());
         let target_hash = spec.target.as_ref().map(|state| state.hash.to_string());
@@ -831,6 +951,7 @@ impl RecoveryEngine {
             target_executable,
             target_mode,
             is_idempotent: false,
+            merge: None,
         };
 
         let Some(target_state) = &spec.target else {
@@ -893,16 +1014,87 @@ impl RecoveryEngine {
                     render_preview(None, Some(&target_bytes), self.config.preview_context_lines);
             }
             Some(current) => {
-                if spec
+                let mismatch = spec
                     .expected
                     .as_ref()
-                    .is_none_or(|expected| expected.hash != *current)
+                    .is_none_or(|expected| expected.hash != *current);
+                let requested = options.hunk_selection.get(portable);
+                let direction = if is_redo {
+                    ApplyDirection::Redo
+                } else {
+                    ApplyDirection::Undo
+                };
+
+                // The per-hunk view is always computed when both recorded
+                // snapshots are available, so the review panel can offer a
+                // subset even for a file that still matches exactly. A full
+                // selection reproduces the recorded target byte for byte.
                 {
+                    if let Some(current_bytes) = current_bytes {
+                        if let Some(merged) =
+                            self.merge_planned_file(spec, current_bytes, direction, requested)
+                        {
+                            action.merge = Some(merged.merge);
+                            if merged.safe == 0 {
+                                // Nothing can be separated safely: keep the
+                                // established file level conflict, keep the
+                                // recorded target so an explicit "restore
+                                // anyway" still works, and expose the per-hunk
+                                // reasons for the review panel.
+                                if mismatch {
+                                    action.has_conflict = true;
+                                    action.conflict_reason = Some(
+                                        "current content does not match the recorded state; the file was modified outside AgentUndo"
+                                            .to_string(),
+                                    );
+                                } else {
+                                    action.action = FileActionType::KeepCurrent;
+                                    action.has_conflict = true;
+                                    action.conflict_reason = Some(
+                                        "the selected hunks cannot be applied safely; the file is kept"
+                                            .to_string(),
+                                    );
+                                }
+                                return action;
+                            }
+                            action.target_hash =
+                                Some(ContentHash::from_bytes(&merged.merged).to_string());
+                            action.diff_preview = render_preview(
+                                Some(current_bytes),
+                                Some(&merged.merged),
+                                self.config.preview_context_lines,
+                            );
+                            if merged.selected == 0 {
+                                action.action = FileActionType::KeepCurrent;
+                                action.is_idempotent = true;
+                                action.diff_preview =
+                                    "(no hunk selected; the file is kept unchanged)".to_string();
+                            } else if merged.merged == current_bytes {
+                                action.is_idempotent = true;
+                                action.diff_preview =
+                                    "(every selected hunk is already applied)".to_string();
+                            }
+                            return action;
+                        }
+                    }
+                }
+
+                if mismatch {
                     action.has_conflict = true;
                     action.conflict_reason = Some(
                         "current content does not match the recorded state; the file was modified outside AgentUndo"
                             .to_string(),
                     );
+                } else if requested.is_some() {
+                    // The user asked for a narrowing that cannot be honoured.
+                    // Falling back to a full restore would silently undo more
+                    // than requested, so the file is kept instead.
+                    action.action = FileActionType::KeepCurrent;
+                    action.has_conflict = true;
+                    action.conflict_reason = Some(
+                        "the selected hunks cannot be applied safely; the file is kept".to_string(),
+                    );
+                    return action;
                 }
                 action.diff_preview = render_preview(
                     Some(current_bytes.unwrap_or_default()),
@@ -913,6 +1105,174 @@ impl RecoveryEngine {
         }
 
         action
+    }
+
+    /// Attempts a hunk level merge of a file whose current content drifted.
+    ///
+    /// Returns `None` when the merge is not available at all: one of the two
+    /// recorded snapshots is missing, either side is binary, the recorded states
+    /// are identical, or the diff cannot be computed. In that case the caller
+    /// keeps the existing file level conflict behaviour.
+    fn merge_planned_file(
+        &self,
+        spec: &TargetSpec,
+        current_bytes: &[u8],
+        direction: ApplyDirection,
+        requested: Option<&Vec<usize>>,
+    ) -> Option<MergedFile> {
+        let expected_state = spec.expected.as_ref()?;
+        let target_state = spec.target.as_ref()?;
+        if expected_state.size > self.config.max_file_size
+            || target_state.size > self.config.max_file_size
+        {
+            return None;
+        }
+        let expected_bytes = self.snapshots.read(&expected_state.hash).ok()?;
+        let target_bytes = self.snapshots.read(&target_state.hash).ok()?;
+        if is_binary_bytes(current_bytes)
+            || is_binary_bytes(&expected_bytes)
+            || is_binary_bytes(&target_bytes)
+        {
+            return None;
+        }
+
+        // The recorded diff always runs from the oldest recorded state to the
+        // newest. Undo replaces the newest side with the oldest one; redo the
+        // other way round.
+        let (old_bytes, new_bytes) = match direction {
+            ApplyDirection::Undo => (target_bytes.as_slice(), expected_bytes.as_slice()),
+            ApplyDirection::Redo => (expected_bytes.as_slice(), target_bytes.as_slice()),
+        };
+        let hunks = generate_hunks(old_bytes, new_bytes).ok()?;
+        if hunks.is_empty() {
+            return None;
+        }
+
+        let evaluations = evaluate_hunks(current_bytes, &hunks, direction);
+        let mut choices = Vec::with_capacity(hunks.len());
+        let mut selected = Vec::new();
+        for (index, (hunk, evaluation)) in hunks.iter().zip(&evaluations).enumerate() {
+            let reason = match evaluation.applicability {
+                HunkApplicability::Safe => None,
+                HunkApplicability::Missing => {
+                    Some("the recorded lines are no longer present exactly".to_string())
+                }
+                HunkApplicability::Ambiguous => Some(
+                    "the recorded lines occur more than once; choosing one would guess".to_string(),
+                ),
+                HunkApplicability::Overlapping => {
+                    Some("this hunk overlaps another selectable hunk of the same file".to_string())
+                }
+            };
+            let is_selected = match requested {
+                Some(list) => list.contains(&index) && reason.is_none(),
+                None => reason.is_none(),
+            };
+            if is_selected {
+                selected.push(index);
+            }
+            choices.push(HunkChoice {
+                index: u32::try_from(index).unwrap_or(u32::MAX),
+                header: format!(
+                    "@@ -{},{} +{},{} @@",
+                    hunk.change_range.start + 1,
+                    hunk.before_lines.len(),
+                    hunk.change_range.start + 1,
+                    hunk.after_lines.len()
+                ),
+                diff: render_hunk(hunk, self.config.preview_context_lines),
+                selected: is_selected,
+                safe: reason.is_none(),
+                reason,
+            });
+        }
+
+        let safe = evaluations
+            .iter()
+            .filter(|evaluation| evaluation.is_safe())
+            .count();
+        let merged = if selected.is_empty() {
+            // Nothing is selected: the plan must expose the choices and the
+            // reasons without touching the file, so no diff is applied.
+            current_bytes.to_vec()
+        } else {
+            apply_selected_hunks(current_bytes, &hunks, direction, &selected).ok()?
+        };
+        Some(MergedFile {
+            merge: HunkMerge {
+                expected_snapshot: expected_state.hash.to_string(),
+                target_snapshot: target_state.hash.to_string(),
+                hunks: choices,
+            },
+            merged,
+            selected: selected.len(),
+            safe,
+        })
+    }
+
+    /// Recomputes a planned hunk merge during apply.
+    ///
+    /// The result must be byte-identical to the reviewed plan (its hash equals
+    /// `expected_target`), otherwise apply refuses the file instead of writing
+    /// content that was never previewed.
+    fn merge_for_apply(
+        &self,
+        merge: &HunkMerge,
+        is_redo: bool,
+        current_bytes: &[u8],
+        expected_target: &Option<ContentHash>,
+    ) -> Result<Vec<u8>, String> {
+        let expected_snapshot = ContentHash::parse(&merge.expected_snapshot)
+            .map_err(|error| format!("recorded expected snapshot hash is invalid: {error}"))?;
+        let target_snapshot = ContentHash::parse(&merge.target_snapshot)
+            .map_err(|error| format!("recorded target snapshot hash is invalid: {error}"))?;
+        let expected_bytes = self
+            .snapshots
+            .read(&expected_snapshot)
+            .map_err(|error| format!("recorded expected snapshot is not available: {error}"))?;
+        let target_bytes = self
+            .snapshots
+            .read(&target_snapshot)
+            .map_err(|error| format!("recorded target snapshot is not available: {error}"))?;
+        if is_binary_bytes(current_bytes)
+            || is_binary_bytes(&expected_bytes)
+            || is_binary_bytes(&target_bytes)
+        {
+            return Err("hunk level merging is never applied to binary content".to_string());
+        }
+
+        let direction = if is_redo {
+            ApplyDirection::Redo
+        } else {
+            ApplyDirection::Undo
+        };
+        let (old_bytes, new_bytes) = match direction {
+            ApplyDirection::Undo => (target_bytes.as_slice(), expected_bytes.as_slice()),
+            ApplyDirection::Redo => (expected_bytes.as_slice(), target_bytes.as_slice()),
+        };
+        let hunks = generate_hunks(old_bytes, new_bytes)
+            .map_err(|error| format!("recorded diff cannot be recomputed: {error}"))?;
+        let selected: Vec<usize> = merge
+            .hunks
+            .iter()
+            .filter(|hunk| hunk.selected)
+            .map(|hunk| hunk.index as usize)
+            .filter(|index| *index < hunks.len())
+            .collect();
+        if selected.len() != merge.hunks.iter().filter(|hunk| hunk.selected).count() {
+            return Err("a selected hunk no longer exists in the recorded diff".to_string());
+        }
+
+        let merged = apply_selected_hunks(current_bytes, &hunks, direction, &selected)
+            .map_err(|error| format!("the selected hunks no longer apply safely: {error}"))?;
+        let merged_hash = ContentHash::from_bytes(&merged);
+        if expected_target.as_ref() != Some(&merged_hash) {
+            return Err(
+                "the merged content changed after the plan was computed; preview it again"
+                    .to_string(),
+            );
+        }
+        Ok(merged)
     }
 
     fn insert_conflict_action(
@@ -1015,7 +1375,43 @@ impl RecoveryEngine {
             let mut target_bytes = None;
             let mut fatal = file_action.action == FileActionType::KeepCurrent;
 
-            if let Some(hash) = &target {
+            if let Some(merge) = file_action
+                .merge
+                .as_ref()
+                .filter(|merge| merge.hunks.iter().any(|hunk| hunk.safe))
+            {
+                // Recompute the merge from the file's current content and
+                // require the exact reviewed result. The plan's target hash is
+                // the hash of the merged content, so a different current file or
+                // a different selection fails here instead of writing a guess.
+                match current.bytes() {
+                    None => {
+                        drift.push((
+                            path.clone(),
+                            "a hunk merge needs the current content but the file is missing"
+                                .to_string(),
+                        ));
+                        continue;
+                    }
+                    Some(current_bytes) => {
+                        match self.merge_for_apply(merge, plan.is_redo, current_bytes, &target) {
+                            Ok(merged) => {
+                                // The journal references snapshot hashes, and the
+                                // merged content is a new object. Recording it
+                                // keeps the audit trail intact and makes the
+                                // written content auditable later.
+                                self.snapshots.store_bytes(&merged)?;
+                                self.snapshots.store_bytes(current_bytes)?;
+                                target_bytes = Some(merged);
+                            }
+                            Err(reason) => {
+                                drift.push((path.clone(), reason));
+                                continue;
+                            }
+                        }
+                    }
+                }
+            } else if let Some(hash) = &target {
                 match self.snapshots.read(hash) {
                     Ok(bytes) => {
                         if u64::try_from(bytes.len()).unwrap_or(u64::MAX)
@@ -1286,6 +1682,12 @@ impl RecoveryEngine {
             },
             &journal_actions,
         )?;
+
+        let partial_selections = partial_hunk_selections(plan);
+        if !partial_selections.is_empty() {
+            self.journal
+                .mark_partial(operation_id, &partial_selections)?;
+        }
 
         self.journal
             .mark_status(operation_id, RecoveryOperationStatus::Applying, None)?;
@@ -1778,6 +2180,64 @@ fn summarize(plan: &UndoPlan) -> String {
 }
 
 /// Renders a unified-style preview from the exact diff of two byte strings.
+/// Collects the hunks a plan applies out of a larger recorded change.
+///
+/// An operation is partial when it applies only some of the recorded hunks for a
+/// file. The returned rows are the exact selection, which is what a later redo
+/// replays.
+fn partial_hunk_selections(plan: &UndoPlan) -> Vec<(String, usize)> {
+    let mut selections = Vec::new();
+    for action in plan.file_actions.values() {
+        let Some(merge) = &action.merge else {
+            continue;
+        };
+        let total = merge.hunks.len();
+        let selected: Vec<usize> = merge
+            .hunks
+            .iter()
+            .filter(|hunk| hunk.selected)
+            .map(|hunk| hunk.index as usize)
+            .collect();
+        if selected.is_empty() || selected.len() >= total {
+            continue;
+        }
+        for index in selected {
+            selections.push((action.path.clone(), index));
+        }
+    }
+    selections
+}
+
+/// Returns whether content looks binary and must never be line-merged.
+fn is_binary_bytes(content: &[u8]) -> bool {
+    content.contains(&0)
+}
+
+/// Renders one hunk as a unified diff block.
+fn render_hunk(hunk: &Hunk, context_lines: usize) -> String {
+    let mut rendered = String::new();
+    rendered.push_str(&format!(
+        "@@ -{},{} +{},{} @@\n",
+        hunk.change_range.start + 1,
+        hunk.before_lines.len(),
+        hunk.change_range.start + 1,
+        hunk.after_lines.len()
+    ));
+    for line in trailing(&hunk.context_before, context_lines) {
+        rendered.push_str(&format!(" {}\n", display_line(line)));
+    }
+    for line in &hunk.before_lines {
+        rendered.push_str(&format!("-{}\n", display_line(line)));
+    }
+    for line in &hunk.after_lines {
+        rendered.push_str(&format!("+{}\n", display_line(line)));
+    }
+    for line in leading(&hunk.context_after, context_lines) {
+        rendered.push_str(&format!(" {}\n", display_line(line)));
+    }
+    rendered
+}
+
 fn render_preview(current: Option<&[u8]>, target: Option<&[u8]>, context_lines: usize) -> String {
     match (current, target) {
         (Some(current), Some(target)) => {

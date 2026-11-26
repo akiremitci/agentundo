@@ -2110,6 +2110,7 @@ mod tests {
                 target_executable: false,
                 target_mode,
                 is_idempotent,
+                merge: None,
             },
         );
         plan

@@ -775,6 +775,7 @@ fn path_escape_is_rejected() {
             target_executable: false,
             target_mode: None,
             is_idempotent: false,
+            merge: None,
         },
     );
 
