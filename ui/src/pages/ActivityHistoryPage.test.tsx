@@ -229,6 +229,87 @@ describe('ActivityHistoryPage', () => {
         });
     });
 
+    it('shows the recorded provider, model and task reference on a row', async () => {
+        ipcMock.activityPage.mockResolvedValue(
+            page([entry({ provider: 'openai', model: 'gpt-5', taskRef: 'AG-1' })]),
+        );
+
+        renderPage();
+
+        const list = await screen.findByRole('list', { name: 'Recorded operations' });
+        const text = within(list).getAllByRole('listitem')[0]?.textContent ?? '';
+        expect(text).toContain('Provider: openai');
+        expect(text).toContain('Model: gpt-5');
+        expect(text).toContain('Task: AG-1');
+    });
+
+    it('keeps the tracking line quiet for an operation recorded without it', async () => {
+        renderPage();
+
+        const list = await screen.findByRole('list', { name: 'Recorded operations' });
+        const text = within(list).getAllByRole('listitem')[0]?.textContent ?? '';
+        expect(text).not.toContain('Provider:');
+        expect(text).not.toContain('Model:');
+        expect(text).not.toContain('Task:');
+    });
+
+    it('applies the provider, model and task filters after the debounce delay', async () => {
+        vi.useFakeTimers();
+        try {
+            const { getByLabelText } = renderPage();
+            await act(async () => {});
+            expect(ipcMock.activityPage).toHaveBeenCalledTimes(1);
+
+            for (const [label, value] of [
+                ['Provider', ' openai '],
+                ['Model', ' gpt-5 '],
+                ['Task reference', ' AG-1 '],
+            ] as const) {
+                fireEvent.change(getByLabelText(label), { target: { value } });
+            }
+            // Typing alone must not issue a query, however many fields change.
+            expect(ipcMock.activityPage).toHaveBeenCalledTimes(1);
+
+            await act(async () => {
+                await vi.advanceTimersByTimeAsync(ACTIVITY_FILE_DEBOUNCE_MS);
+            });
+
+            expect(ipcMock.activityPage).toHaveBeenCalledTimes(2);
+            expect(ipcMock.activityPage).toHaveBeenLastCalledWith(
+                expect.objectContaining({
+                    provider: 'openai',
+                    model: 'gpt-5',
+                    taskRef: 'AG-1',
+                    offset: 0,
+                }),
+            );
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it('clears the tracking filters with the reset button', async () => {
+        const user = userEvent.setup();
+        renderPage();
+        await screen.findByRole('list', { name: 'Recorded operations' });
+
+        await user.selectOptions(screen.getByLabelText('Project'), String(SECOND_PROJECT.id));
+        await user.click(screen.getByRole('button', { name: 'Reset filters' }));
+
+        await waitFor(() => {
+            expect(ipcMock.activityPage).toHaveBeenLastCalledWith(
+                expect.objectContaining({
+                    projectId: null,
+                    agent: null,
+                    provider: null,
+                    model: null,
+                    taskRef: null,
+                    filePath: null,
+                }),
+            );
+        });
+    });
+
     it('applies the trimmed file filter only after the debounce delay', async () => {
         // The delay is the point of this test, so it must be driven explicitly:
         // with real timers the assertion would pass even without a debounce.

@@ -9,7 +9,7 @@
 
 import { StrictMode } from 'react';
 
-import { act, render, screen, waitFor } from '@testing-library/react';
+import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -447,6 +447,44 @@ describe('RecoveryPage', () => {
         expect(ipcMock.recoveryStatus).toHaveBeenCalledWith(2);
         expect(ipcMock.recoveryPlan).not.toHaveBeenCalled();
         expect(ipcMock.recoveryApply).not.toHaveBeenCalled();
+    });
+
+    it('offers the session tree and task scopes and plans with them', async () => {
+        const user = userEvent.setup();
+        ipcMock.recoverySessions.mockResolvedValue([
+            { id: 7, agent: 'codex', changeSetCount: 2, latestChangeAt: '2026-01-02T00:00:00.000Z' },
+        ]);
+
+        renderPage();
+        const scopeSelect = await screen.findByLabelText('Scope');
+        const options = within(scopeSelect)
+            .getAllByRole('option')
+            .map((option) => option.textContent);
+        expect(options).toContain('Session tree');
+        expect(options).toContain('Task');
+
+        // Task scope: a free-text reference is sent as the backend's `task` tag.
+        await user.selectOptions(scopeSelect, 'task');
+        await user.type(screen.getByLabelText('Task reference'), ' AG-7 ');
+        await user.click(screen.getByRole('button', { name: 'Preview' }));
+        await waitFor(() => {
+            expect(ipcMock.recoveryPlan).toHaveBeenLastCalledWith(1, {
+                direction: 'undo',
+                scope: { kind: 'task', value: 'AG-7' },
+            });
+        });
+
+        // Session tree scope: the selected root session is sent as the
+        // snake_case `session_tree` tag, never as the camelCase UI spelling.
+        await user.selectOptions(scopeSelect, 'sessionTree');
+        await user.selectOptions(screen.getByLabelText('Root session'), '7');
+        await user.click(screen.getByRole('button', { name: 'Preview' }));
+        await waitFor(() => {
+            expect(ipcMock.recoveryPlan).toHaveBeenLastCalledWith(1, {
+                direction: 'undo',
+                scope: { kind: 'session_tree', value: 7 },
+            });
+        });
     });
 
     it('ignores malformed hand-over parameters instead of failing', async () => {

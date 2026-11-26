@@ -13,6 +13,7 @@ import type { ActivityEntryDto } from '../ipc/types';
 import {
     activityCounts,
     activitySideDisplay,
+    activityTracking,
     EMPTY_ACTIVITY_FILTERS,
     hasActiveFilters,
     loadedRange,
@@ -39,7 +40,14 @@ function entry(overrides: Partial<ActivityEntryDto> = {}): ActivityEntryDto {
 describe('toActivityRequest', () => {
     it('sends no filter for blanks and trims real values', () => {
         const request = toActivityRequest(
-            { projectId: 3, agent: '  codex  ', filePath: '   ' },
+            {
+                projectId: 3,
+                agent: '  codex  ',
+                provider: ' openai ',
+                model: ' gpt-5 ',
+                taskRef: '  ',
+                filePath: '   ',
+            },
             10,
             50,
         );
@@ -47,6 +55,9 @@ describe('toActivityRequest', () => {
         expect(request).toEqual({
             projectId: 3,
             agent: 'codex',
+            provider: 'openai',
+            model: 'gpt-5',
+            taskRef: null,
             filePath: null,
             offset: 10,
             limit: 50,
@@ -62,10 +73,40 @@ describe('toActivityRequest', () => {
 describe('hasActiveFilters', () => {
     it('is quiet for blanks but reports every real filter', () => {
         expect(hasActiveFilters(EMPTY_ACTIVITY_FILTERS)).toBe(false);
-        expect(hasActiveFilters({ projectId: null, agent: '  ', filePath: '' })).toBe(false);
+        expect(
+            hasActiveFilters({
+                ...EMPTY_ACTIVITY_FILTERS,
+                agent: '  ',
+                filePath: '',
+                provider: '   ',
+                model: '',
+                taskRef: ' ',
+            }),
+        ).toBe(false);
         expect(hasActiveFilters({ ...EMPTY_ACTIVITY_FILTERS, projectId: 2 })).toBe(true);
         expect(hasActiveFilters({ ...EMPTY_ACTIVITY_FILTERS, agent: 'codex' })).toBe(true);
+        expect(hasActiveFilters({ ...EMPTY_ACTIVITY_FILTERS, provider: 'openai' })).toBe(true);
+        expect(hasActiveFilters({ ...EMPTY_ACTIVITY_FILTERS, model: 'gpt-5' })).toBe(true);
+        expect(hasActiveFilters({ ...EMPTY_ACTIVITY_FILTERS, taskRef: 'AG-1' })).toBe(true);
         expect(hasActiveFilters({ ...EMPTY_ACTIVITY_FILTERS, filePath: 'src' })).toBe(true);
+    });
+});
+
+describe('activityTracking', () => {
+    it('reports only the values that were recorded', () => {
+        expect(activityTracking(entry())).toEqual([]);
+        expect(
+            activityTracking(entry({ provider: 'openai', model: null, taskRef: 'AG-1' })),
+        ).toEqual([
+            { key: 'provider', labelKey: 'activity.columns.provider', value: 'openai' },
+            { key: 'taskRef', labelKey: 'activity.columns.taskRef', value: 'AG-1' },
+        ]);
+    });
+
+    it('trims recorded values and drops blanks', () => {
+        expect(
+            activityTracking(entry({ provider: '  ', model: ' gpt-5 ', taskRef: undefined })),
+        ).toEqual([{ key: 'model', labelKey: 'activity.columns.model', value: 'gpt-5' }]);
     });
 });
 

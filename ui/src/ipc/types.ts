@@ -124,6 +124,21 @@ export interface ActivityRequestDto {
     /** Restricts the history to one agent; `null` keeps every agent. */
     agent: string | null;
     /**
+     * Restricts the history to one provider; `null` keeps every provider.
+     *
+     * Optional because the backend treats a missing value exactly like `null`.
+     */
+    provider?: string | null;
+    /** Restricts the history to one model; `null` keeps every model. */
+    model?: string | null;
+    /**
+     * Restricts the history to one task reference; `null` keeps every task.
+     *
+     * The backend scopes the comparison to the project, so two projects that
+     * reuse one reference never merge.
+     */
+    taskRef?: string | null;
+    /**
      * Case-sensitive substring of a project-relative file path; `null` keeps
      * every change set. The backend normalizes the value.
      */
@@ -150,6 +165,18 @@ export interface ActivityEntryDto {
     operationId: number;
     /** Agent recorded on the session, when the session has one. */
     agentName: string | null;
+    /**
+     * Provider recorded on the operation, when one was recorded.
+     *
+     * The value is forwarded exactly as stored. `null` means "not recorded",
+     * never "recorded as empty"; older backends that predate the tracking fields
+     * omit the key, which reads the same way.
+     */
+    provider?: string | null;
+    /** Model recorded on the operation, when one was recorded. */
+    model?: string | null;
+    /** Task reference recorded on the session, when one was recorded. */
+    taskRef?: string | null;
     /** Creation time of the change set as an RFC 3339 UTC string. */
     createdAt: string;
     /** Number of files the change set touched. */
@@ -211,16 +238,43 @@ export interface ActivityChangeSetDto {
 /** Direction of a recovery request. */
 export type RecoveryDirection = 'undo' | 'redo';
 
-/** Scope kinds accepted by the recovery commands. */
-export type RecoveryScopeKind = 'project' | 'agent' | 'session' | 'file' | 'operation';
+/**
+ * Scope kinds offered by the recovery screen.
+ *
+ * `sessionTree` is the camelCase spelling used by the screen and the route
+ * prefill; {@link toScopeRequest} maps it to the `session_tree` tag the backend
+ * deserializes, so the wire vocabulary stays snake_case.
+ */
+export type RecoveryScopeKind =
+    | 'project'
+    | 'agent'
+    | 'session'
+    | 'sessionTree'
+    | 'task'
+    | 'file'
+    | 'operation';
+
+/**
+ * `kind` tag of a scope request as the backend deserializes it.
+ *
+ * The values are the `snake_case` tags of the engine's `Selection` enum.
+ */
+export type RecoveryScopeRequestKind =
+    | 'project'
+    | 'agent'
+    | 'session'
+    | 'session_tree'
+    | 'task'
+    | 'file'
+    | 'operation';
 
 /** Scope value sent over the IPC boundary: a name, path or identifier. */
 export type RecoveryScopeValue = string | number;
 
 /** Scope sent with a plan or apply request. */
 export interface RecoveryScopeRequestDto {
-    /** Scope kind. */
-    kind: RecoveryScopeKind;
+    /** Scope kind, in the backend's snake_case vocabulary. */
+    kind: RecoveryScopeRequestKind;
     /** Scope value; omitted for project scope. */
     value?: RecoveryScopeValue;
 }

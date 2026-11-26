@@ -46,6 +46,12 @@ export interface ActivityFilters {
     readonly projectId: number | null;
     /** Restricts the history to one agent, or every agent. */
     readonly agent: string | null;
+    /** Restricts the history to one provider, or every provider. */
+    readonly provider: string | null;
+    /** Restricts the history to one model, or every model. */
+    readonly model: string | null;
+    /** Restricts the history to one task reference, or every task. */
+    readonly taskRef: string | null;
     /** Project-relative file fragment, or every change set. */
     readonly filePath: string | null;
 }
@@ -54,8 +60,53 @@ export interface ActivityFilters {
 export const EMPTY_ACTIVITY_FILTERS: ActivityFilters = {
     projectId: null,
     agent: null,
+    provider: null,
+    model: null,
+    taskRef: null,
     filePath: null,
 };
+
+/** Raw text of the filters the screen debounces before applying them. */
+export interface ActivityTextFilters {
+    /** Raw file-path fragment. */
+    readonly filePath: string;
+    /** Raw provider name. */
+    readonly provider: string;
+    /** Raw model name. */
+    readonly model: string;
+    /** Raw task reference. */
+    readonly taskRef: string;
+}
+
+/** Text filters with every field empty. */
+export const EMPTY_ACTIVITY_TEXT_FILTERS: ActivityTextFilters = {
+    filePath: '',
+    provider: '',
+    model: '',
+    taskRef: '',
+};
+
+/** Text filters as they narrow the history. */
+export type ActivityTextFilterPatch = Pick<
+    ActivityFilters,
+    'filePath' | 'provider' | 'model' | 'taskRef'
+>;
+
+/**
+ * Turns the raw text inputs into trimmed filters, dropping blanks.
+ *
+ * Typing fires one change per keystroke; the screen debounces the whole text
+ * group and applies it through this helper, so a query never carries a stray
+ * space and a cleared field means "no filter" instead of matching nothing.
+ */
+export function toTextFilterPatch(text: ActivityTextFilters): ActivityTextFilterPatch {
+    return {
+        filePath: optionalText(text.filePath),
+        provider: optionalText(text.provider),
+        model: optionalText(text.model),
+        taskRef: optionalText(text.taskRef),
+    };
+}
 
 /**
  * Returns the request for one page of the history.
@@ -73,6 +124,9 @@ export function toActivityRequest(
     return {
         projectId: filters.projectId,
         agent: optionalText(filters.agent),
+        provider: optionalText(filters.provider),
+        model: optionalText(filters.model),
+        taskRef: optionalText(filters.taskRef),
         filePath: optionalText(filters.filePath),
         offset: Math.max(0, Math.trunc(offset)),
         limit,
@@ -93,8 +147,49 @@ export function hasActiveFilters(filters: ActivityFilters): boolean {
     return (
         filters.projectId !== null ||
         optionalText(filters.agent) !== null ||
+        optionalText(filters.provider) !== null ||
+        optionalText(filters.model) !== null ||
+        optionalText(filters.taskRef) !== null ||
         optionalText(filters.filePath) !== null
     );
+}
+
+/** One recorded tracking value shown next to an entry. */
+export interface ActivityTrackingPart {
+    /** Field the value was recorded on. */
+    readonly key: 'provider' | 'model' | 'taskRef';
+    /** Translation key of the field label. */
+    readonly labelKey: TranslationKey;
+    /** Recorded value, trimmed for display. */
+    readonly value: string;
+}
+
+/**
+ * Returns the recorded provider, model and task reference of one entry.
+ *
+ * Absent and blank values are omitted: the history never invents a label for a
+ * value that was not recorded, and the row stays short when an operation was
+ * recorded without tracking.
+ */
+export function activityTracking(entry: ActivityEntryDto): ActivityTrackingPart[] {
+    const parts: ActivityTrackingPart[] = [];
+    const provider = entry.provider?.trim();
+    if (provider) {
+        parts.push({
+            key: 'provider',
+            labelKey: 'activity.columns.provider',
+            value: provider,
+        });
+    }
+    const model = entry.model?.trim();
+    if (model) {
+        parts.push({ key: 'model', labelKey: 'activity.columns.model', value: model });
+    }
+    const taskRef = entry.taskRef?.trim();
+    if (taskRef) {
+        parts.push({ key: 'taskRef', labelKey: 'activity.columns.taskRef', value: taskRef });
+    }
+    return parts;
 }
 
 /** One part of a file-count summary. */

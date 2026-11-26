@@ -19,6 +19,7 @@ import type {
     RecoveryPlanRequestDto,
     RecoveryScopeKind,
     RecoveryScopeRequestDto,
+    RecoveryScopeRequestKind,
     RecoverySessionDto,
     RecoveryStatusDto,
 } from '../ipc/types';
@@ -58,9 +59,35 @@ export const RECOVERY_SCOPE_KINDS: readonly RecoveryScopeKind[] = [
     'project',
     'agent',
     'session',
+    'sessionTree',
+    'task',
     'file',
     'operation',
 ];
+
+/**
+ * Scope kinds whose value is a positive identifier.
+ *
+ * The backend rejects anything else, so the screen never enables Preview for a
+ * value that cannot be an identifier.
+ */
+const NUMERIC_SCOPE_KINDS: readonly RecoveryScopeKind[] = ['session', 'sessionTree', 'operation'];
+
+/**
+ * Maps the screen vocabulary onto the backend's `snake_case` scope tags.
+ *
+ * Keeping the mapping in one place means the camelCase UI spelling can never
+ * leak into a request the backend would refuse as an unknown scope.
+ */
+const SCOPE_REQUEST_KIND: Readonly<Record<RecoveryScopeKind, RecoveryScopeRequestKind>> = {
+    project: 'project',
+    agent: 'agent',
+    session: 'session',
+    sessionTree: 'session_tree',
+    task: 'task',
+    file: 'file',
+    operation: 'operation',
+};
 
 /** Initial project and scope read from the route, used to prefill the screen. */
 export interface RecoveryPrefill {
@@ -151,7 +178,7 @@ export function isScopeReady(scope: RecoveryScopeSelection): boolean {
         return false;
     }
 
-    if (scope.kind === 'session' || scope.kind === 'operation') {
+    if (NUMERIC_SCOPE_KINDS.includes(scope.kind)) {
         return /^[1-9]\d*$/.test(value);
     }
 
@@ -162,19 +189,22 @@ export function isScopeReady(scope: RecoveryScopeSelection): boolean {
  * Maps the screen scope onto the IPC request.
  *
  * Numeric scopes are sent as numbers so the backend never has to guess whether
- * a string was meant to be an identifier; textual scopes are trimmed.
+ * a string was meant to be an identifier; textual scopes are trimmed. The kind
+ * is always sent in the backend's snake_case vocabulary, so a `sessionTree`
+ * selection arrives as `session_tree`.
  */
 export function toScopeRequest(scope: RecoveryScopeSelection): RecoveryScopeRequestDto {
+    const kind = SCOPE_REQUEST_KIND[scope.kind];
     if (scope.kind === 'project') {
-        return { kind: 'project' };
+        return { kind };
     }
 
     const value = scope.value.trim();
-    if (scope.kind === 'session' || scope.kind === 'operation') {
-        return { kind: scope.kind, value: Number(value) };
+    if (NUMERIC_SCOPE_KINDS.includes(scope.kind)) {
+        return { kind, value: Number(value) };
     }
 
-    return { kind: scope.kind, value };
+    return { kind, value };
 }
 
 /** Builds the payload of `recovery_plan`. */

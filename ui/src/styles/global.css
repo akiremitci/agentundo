@@ -1222,6 +1222,21 @@ select {
     word-break: break-word;
 }
 
+/* Recorded provider, model and task: a secondary line that stays quiet when the
+   operation was recorded without tracking. */
+.activity-list__tracking {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--au-space-3);
+    color: var(--au-text-muted);
+    font-size: var(--au-text-xs);
+    word-break: break-word;
+}
+
+.activity-list__tracking-part {
+    overflow-wrap: anywhere;
+}
+
 .activity-list__counts {
     display: flex;
     flex-wrap: wrap;
