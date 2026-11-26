@@ -27,6 +27,9 @@ use agentundo_recovery::{
     ApplyOptions, ApplyOutcome, ApplyResult, ConflictInfo, ConflictOption, RecoveryEngine,
     Selection, UndoPlan,
 };
+use agentundo_storage::hierarchy::{
+    HierarchyFilter, HierarchyLevel, HierarchyNode, HierarchyParent,
+};
 use agentundo_storage::project_lock::{
     inspect as inspect_project_lock, LockHolderInfo, LockLiveness,
 };
@@ -58,7 +61,7 @@ pub enum RecoveryDirection {
 }
 
 /// Scope requested by the frontend.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RecoveryScopeRequestDto {
     /// `project`, `agent`, `session`, `session_tree`, `task`, `file` or
@@ -72,6 +75,18 @@ pub struct RecoveryScopeRequestDto {
     /// file path.
     #[serde(default)]
     pub value: Option<RecoveryScopeValueDto>,
+    /// Optional narrowing of a model scope to one agent.
+    #[serde(default)]
+    pub agent_id: Option<u64>,
+    /// Optional narrowing of a model scope to one tool key.
+    #[serde(default)]
+    pub tool: Option<String>,
+    /// Change set a `file_change` scope narrows to.
+    #[serde(default)]
+    pub change_set_id: Option<u64>,
+    /// Entries of a `multiple` scope.
+    #[serde(default)]
+    pub selections: Vec<RecoveryScopeRequestDto>,
 }
 
 /// Scope value that may arrive as a JSON string or a JSON number.
@@ -405,6 +420,130 @@ pub struct RecoverySessionDto {
     pub latest_change_at: String,
 }
 
+/// Parent node whose children the tracking tree loads.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecoveryTreeRequestDto {
+    /// Parent level: omitted for the tool level, then `tool`, `agent`, `model`,
+    /// `segment`. Change set leaves have no children.
+    #[serde(default)]
+    pub level: Option<String>,
+    /// Effective tool key of the parent.
+    #[serde(default)]
+    pub tool: Option<String>,
+    /// Effective tool instance key of the parent.
+    #[serde(default)]
+    pub instance: Option<String>,
+    /// Effective agent id of the parent.
+    #[serde(default)]
+    pub agent_id: Option<i64>,
+    /// Effective provider of the parent.
+    #[serde(default)]
+    pub provider: Option<String>,
+    /// Effective model of the parent.
+    #[serde(default)]
+    pub model: Option<String>,
+    /// Effective router of the parent.
+    #[serde(default)]
+    pub router: Option<String>,
+    /// Execution segment id of the parent.
+    #[serde(default)]
+    pub segment_id: Option<i64>,
+    /// Case-insensitive search over file paths and identity labels.
+    #[serde(default)]
+    pub search: Option<String>,
+    /// Inclusive lower bound of the change set time, in milliseconds.
+    #[serde(default)]
+    pub from_ms: Option<i64>,
+    /// Inclusive upper bound of the change set time, in milliseconds.
+    #[serde(default)]
+    pub to_ms: Option<i64>,
+    /// Page start.
+    #[serde(default)]
+    pub offset: usize,
+    /// Page size; `0` uses the default.
+    #[serde(default)]
+    pub limit: usize,
+}
+
+/// One aggregated node of the tracking tree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecoveryTreeNodeDto {
+    /// Stable key inside the project.
+    pub key: String,
+    /// `tool`, `agent`, `model`, `segment` or `change_set`.
+    pub level: String,
+    /// Display label.
+    pub label: String,
+    /// Effective tool key.
+    pub tool: Option<String>,
+    /// Effective tool display name.
+    pub tool_display: Option<String>,
+    /// Effective tool instance key.
+    pub instance: Option<String>,
+    /// Effective agent id.
+    pub agent_id: Option<i64>,
+    /// Effective agent name.
+    pub agent_name: Option<String>,
+    /// Effective agent kind.
+    pub agent_kind: Option<String>,
+    /// Parent agent id.
+    pub parent_agent_id: Option<i64>,
+    /// Effective provider.
+    pub provider: Option<String>,
+    /// Effective model.
+    pub model: Option<String>,
+    /// Effective router.
+    pub router: Option<String>,
+    /// Execution segment id.
+    pub segment_id: Option<i64>,
+    /// Segment ordinal inside its session.
+    pub ordinal: Option<u32>,
+    /// Session id of a leaf.
+    pub session_id: Option<i64>,
+    /// Task reference of a leaf's session.
+    pub task_ref: Option<String>,
+    /// Change set id of a leaf.
+    pub change_set_id: Option<i64>,
+    /// Distinct sessions behind the node.
+    pub session_count: u64,
+    /// Distinct segments behind the node.
+    pub segment_count: u64,
+    /// Distinct operations behind the node.
+    pub operation_count: u64,
+    /// Change sets behind the node.
+    pub change_set_count: u64,
+    /// File changes behind the node.
+    pub file_count: u64,
+    /// Recorded insertions.
+    pub insertions: u64,
+    /// Recorded deletions.
+    pub deletions: u64,
+    /// Whether every file change carries line counts.
+    pub line_stats_complete: bool,
+    /// Earliest activity, in milliseconds.
+    pub first_at: Option<i64>,
+    /// Newest activity, in milliseconds.
+    pub last_at: Option<i64>,
+    /// Whether an undo can target this change set.
+    pub undoable: bool,
+    /// Whether a redo can target this change set.
+    pub redoable: bool,
+    /// Whether the identity was never reported by the tool.
+    pub unknown_attribution: bool,
+}
+
+/// One page of tracking tree children.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecoveryTreePageDto {
+    /// Nodes of the requested level, newest activity first.
+    pub nodes: Vec<RecoveryTreeNodeDto>,
+    /// Total nodes of this level matching the query.
+    pub total: u64,
+}
+
 /// Outcome of an apply attempt.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -454,6 +593,21 @@ pub async fn list_sessions(
 ) -> Result<Vec<RecoverySessionDto>, String> {
     let storage = state.storage()?.clone();
     blocking(move || sessions_for(&storage, project_id)).await
+}
+
+/// Loads one level of the hierarchical tracking tree.
+///
+/// A level is loaded only when it is expanded, and change set leaves are
+/// paginated, so a large history is never read as one tree. Every value is a
+/// stored identity; unknown identities stay in their own group.
+#[tauri::command]
+pub async fn recovery_tree(
+    state: tauri::State<'_, AppState>,
+    project_id: i64,
+    request: RecoveryTreeRequestDto,
+) -> Result<RecoveryTreePageDto, String> {
+    let storage = state.storage()?.clone();
+    blocking(move || tree_for(&storage, project_id, &request)).await
 }
 
 /// Plans an undo or redo operation without writing anything.
@@ -522,6 +676,96 @@ where
     tauri::async_runtime::spawn_blocking(task)
         .await
         .map_err(|error| format!("recovery task could not be completed: {error}"))?
+}
+
+fn tree_for(
+    storage: &Storage,
+    project_id: i64,
+    request: &RecoveryTreeRequestDto,
+) -> Result<RecoveryTreePageDto, String> {
+    let project = load_project(storage, project_id)?;
+    let level = match request.level.as_deref() {
+        None => None,
+        Some("tool") => Some(HierarchyLevel::Tools),
+        Some("agent") => Some(HierarchyLevel::Agents),
+        Some("model") => Some(HierarchyLevel::Models),
+        Some("segment") => Some(HierarchyLevel::Segments),
+        Some("change_set") => Some(HierarchyLevel::ChangeSets),
+        Some(other) => {
+            return Err(format!(
+                "unknown tree level {other:?}; expected tool, agent, model, segment or change_set"
+            ))
+        }
+    };
+    let parent = HierarchyParent {
+        level,
+        tool: request.tool.clone(),
+        instance: request.instance.clone(),
+        agent_id: request.agent_id,
+        provider: request.provider.clone(),
+        model: request.model.clone(),
+        router: request.router.clone(),
+        segment_id: request.segment_id,
+    };
+    let filter = HierarchyFilter {
+        provider: None,
+        model: None,
+        router: None,
+        search: request
+            .search
+            .clone()
+            .filter(|text| !text.trim().is_empty()),
+        from_ms: request.from_ms,
+        to_ms: request.to_ms,
+    };
+    let limit = match request.limit {
+        0 => 50,
+        limit => limit.min(200),
+    };
+    let page = storage
+        .hierarchy()
+        .children(project.id, &parent, &filter, request.offset, limit)
+        .map_err(|error| format!("cannot load the tracking tree: {error}"))?;
+    Ok(RecoveryTreePageDto {
+        total: page.total,
+        nodes: page.nodes.iter().map(tree_node_dto).collect(),
+    })
+}
+
+fn tree_node_dto(node: &HierarchyNode) -> RecoveryTreeNodeDto {
+    RecoveryTreeNodeDto {
+        key: node.key.clone(),
+        level: node.level.as_str().to_string(),
+        label: node.label.clone(),
+        tool: node.tool.clone(),
+        tool_display: node.tool_display.clone(),
+        instance: node.instance.clone(),
+        agent_id: node.agent_id,
+        agent_name: node.agent_name.clone(),
+        agent_kind: node.agent_kind.clone(),
+        parent_agent_id: node.parent_agent_id,
+        provider: node.provider.clone(),
+        model: node.model.clone(),
+        router: node.router.clone(),
+        segment_id: node.segment_id,
+        ordinal: node.ordinal,
+        session_id: node.session_id,
+        task_ref: node.task_ref.clone(),
+        change_set_id: node.change_set_id,
+        session_count: node.session_count,
+        segment_count: node.segment_count,
+        operation_count: node.operation_count,
+        change_set_count: node.change_set_count,
+        file_count: node.file_count,
+        insertions: node.insertions,
+        deletions: node.deletions,
+        line_stats_complete: node.line_stats_complete,
+        first_at: node.first_at,
+        last_at: node.last_at,
+        undoable: node.undoable,
+        redoable: node.redoable,
+        unknown_attribution: node.unknown_attribution,
+    }
 }
 
 fn status_for(storage: &Storage, project_id: i64) -> Result<RecoveryStatusDto, String> {
@@ -860,9 +1104,79 @@ fn requested_scope(scope: &RecoveryScopeRequestDto) -> Result<RequestedScope, St
             let id = required_identifier(scope, "operation")?;
             Ok(RequestedScope::Selection(Selection::Operation { id }))
         }
+        "change_set" => {
+            let id = required_identifier(scope, "change set")?;
+            Ok(RequestedScope::Selection(Selection::ChangeSet { id }))
+        }
+        "tool" => {
+            let key = required_text(scope, "tool")?;
+            Ok(RequestedScope::Selection(Selection::Tool { key }))
+        }
+        "tool_instance" => {
+            let id = required_identifier(scope, "tool instance")?;
+            Ok(RequestedScope::Selection(Selection::ToolInstance { id }))
+        }
+        "agent_id" => {
+            let id = required_identifier(scope, "agent")?;
+            Ok(RequestedScope::Selection(Selection::AgentId { id }))
+        }
+        "agent_subtree" => {
+            let id = required_identifier(scope, "agent")?;
+            Ok(RequestedScope::Selection(Selection::AgentSubtree { id }))
+        }
+        "provider" => {
+            let name = required_text(scope, "provider")?;
+            Ok(RequestedScope::Selection(Selection::Provider { name }))
+        }
+        "router" => {
+            let name = required_text(scope, "router")?;
+            Ok(RequestedScope::Selection(Selection::Router { name }))
+        }
+        "model" => {
+            let name = required_text(scope, "model")?;
+            Ok(RequestedScope::Selection(Selection::Model {
+                name,
+                agent_id: scope.agent_id,
+                tool: scope.tool.clone(),
+            }))
+        }
+        "execution_segment" => {
+            let id = required_identifier(scope, "execution segment")?;
+            Ok(RequestedScope::Selection(Selection::ExecutionSegment {
+                id,
+            }))
+        }
+        "multiple" => {
+            if scope.selections.is_empty() {
+                return Err("recovery scope multiple requires at least one selection".to_string());
+            }
+            let mut selections = Vec::with_capacity(scope.selections.len());
+            for entry in &scope.selections {
+                match requested_scope(entry)? {
+                    RequestedScope::Selection(selection) => selections.push(selection),
+                    RequestedScope::Project => {
+                        return Err("a multiple scope cannot contain the project scope".to_string())
+                    }
+                }
+            }
+            Ok(RequestedScope::Selection(Selection::Multiple {
+                selections,
+            }))
+        }
+        "file_change" => {
+            let change_set_id = scope
+                .change_set_id
+                .ok_or_else(|| "recovery scope file_change requires a changeSetId".to_string())?;
+            let path = required_text(scope, "file change")?;
+            Ok(RequestedScope::Selection(Selection::FileChange {
+                change_set_id,
+                path,
+            }))
+        }
         other => Err(format!(
-            "unknown recovery scope {other:?}; expected project, agent, session, session_tree, \
-             task, file or operation"
+            "unknown recovery scope {other:?}; expected project, agent, agent_id, agent_subtree, \
+             session, session_tree, task, file, file_change, operation, tool, tool_instance, \
+             provider, router, model or execution_segment"
         )),
     }
 }
@@ -1066,6 +1380,12 @@ fn selection_dto(selection: &Selection) -> RecoveryScopeDto {
         Selection::Task { task_ref } => RecoveryScopeDto {
             kind: "task".to_string(),
             value: Some(task_ref.clone()),
+        },
+        // The newer identity scopes are reported by their stable kind; the
+        // exact selection is preserved in the journal's `scope_json`.
+        other => RecoveryScopeDto {
+            kind: other.kind().to_string(),
+            value: None,
         },
     }
 }
@@ -1302,6 +1622,7 @@ mod tests {
         let session_tree = requested_scope(&RecoveryScopeRequestDto {
             kind: "session_tree".to_string(),
             value: Some(RecoveryScopeValueDto::Number(12)),
+            ..RecoveryScopeRequestDto::default()
         })
         .expect("session tree scope");
         assert_eq!(
@@ -1314,6 +1635,7 @@ mod tests {
         let task = requested_scope(&RecoveryScopeRequestDto {
             kind: "task".to_string(),
             value: Some(RecoveryScopeValueDto::Text("  AG-7  ".to_string())),
+            ..RecoveryScopeRequestDto::default()
         })
         .expect("task scope");
         assert_eq!(
@@ -1349,6 +1671,7 @@ mod tests {
         let missing_root = requested_scope(&RecoveryScopeRequestDto {
             kind: "session_tree".to_string(),
             value: None,
+            ..RecoveryScopeRequestDto::default()
         })
         .expect_err("a session tree needs a root session");
         assert!(
@@ -1359,6 +1682,7 @@ mod tests {
         let blank_task = requested_scope(&RecoveryScopeRequestDto {
             kind: "task".to_string(),
             value: Some(RecoveryScopeValueDto::Text("   ".to_string())),
+            ..RecoveryScopeRequestDto::default()
         })
         .expect_err("a task scope needs a reference");
         assert!(blank_task.contains("must not be empty"), "{blank_task}");
@@ -1723,6 +2047,7 @@ mod tests {
         let agent = requested_scope(&RecoveryScopeRequestDto {
             kind: "agent".to_string(),
             value: Some(RecoveryScopeValueDto::Text("codex".to_string())),
+            ..RecoveryScopeRequestDto::default()
         })
         .expect("agent scope");
         assert_eq!(
@@ -1735,6 +2060,7 @@ mod tests {
         let session = requested_scope(&RecoveryScopeRequestDto {
             kind: "session".to_string(),
             value: Some(RecoveryScopeValueDto::Number(9)),
+            ..RecoveryScopeRequestDto::default()
         })
         .expect("session scope");
         assert_eq!(
@@ -1745,6 +2071,7 @@ mod tests {
         let text_session = requested_scope(&RecoveryScopeRequestDto {
             kind: "session".to_string(),
             value: Some(RecoveryScopeValueDto::Text(" 11 ".to_string())),
+            ..RecoveryScopeRequestDto::default()
         })
         .expect("numeric text scope");
         assert_eq!(
@@ -1755,6 +2082,7 @@ mod tests {
         let file = requested_scope(&RecoveryScopeRequestDto {
             kind: "file".to_string(),
             value: Some(RecoveryScopeValueDto::Text(" src/lib.rs ".to_string())),
+            ..RecoveryScopeRequestDto::default()
         })
         .expect("file scope");
         assert_eq!(
@@ -1768,6 +2096,7 @@ mod tests {
             requested_scope(&RecoveryScopeRequestDto {
                 kind: "project".to_string(),
                 value: None,
+                ..RecoveryScopeRequestDto::default()
             })
             .expect("project scope"),
             RequestedScope::Project
@@ -1780,22 +2109,27 @@ mod tests {
             RecoveryScopeRequestDto {
                 kind: "unknown".to_string(),
                 value: None,
+                ..RecoveryScopeRequestDto::default()
             },
             RecoveryScopeRequestDto {
                 kind: "agent".to_string(),
                 value: None,
+                ..RecoveryScopeRequestDto::default()
             },
             RecoveryScopeRequestDto {
                 kind: "agent".to_string(),
                 value: Some(RecoveryScopeValueDto::Text("   ".to_string())),
+                ..RecoveryScopeRequestDto::default()
             },
             RecoveryScopeRequestDto {
                 kind: "session".to_string(),
                 value: Some(RecoveryScopeValueDto::Text("not-a-number".to_string())),
+                ..RecoveryScopeRequestDto::default()
             },
             RecoveryScopeRequestDto {
                 kind: "operation".to_string(),
                 value: Some(RecoveryScopeValueDto::Number(0)),
+                ..RecoveryScopeRequestDto::default()
             },
         ] {
             assert!(
@@ -2060,6 +2394,7 @@ mod tests {
             scope: RecoveryScopeRequestDto {
                 kind: "project".to_string(),
                 value: None,
+                ..RecoveryScopeRequestDto::default()
             },
         }
     }
@@ -2076,6 +2411,7 @@ mod tests {
             scope: RecoveryScopeRequestDto {
                 kind: "project".to_string(),
                 value: None,
+                ..RecoveryScopeRequestDto::default()
             },
             allow_restore_anyway: false,
             fingerprint: fingerprint.map(str::to_string),

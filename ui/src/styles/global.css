@@ -1924,3 +1924,84 @@ select {
         animation: none !important;
     }
 }
+
+/* Hierarchical tracking tree (P3-12). */
+.recovery-tree {
+    display: flex;
+    flex-direction: column;
+    gap: 0.5rem;
+    margin-top: 1rem;
+    padding-top: 1rem;
+    border-top: 1px solid var(--color-border, #2a2f3a);
+}
+
+.recovery-tree__toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+    align-items: center;
+}
+
+.recovery-tree__toolbar input[type='search'] {
+    flex: 1 1 16rem;
+    min-width: 10rem;
+}
+
+.recovery-tree__list {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+}
+
+.recovery-tree__row {
+    display: flex;
+    align-items: center;
+    gap: 0.4rem;
+    padding-block: 0.15rem;
+}
+
+.recovery-tree__row:hover {
+    background: var(--color-surface-hover, rgba(127, 127, 127, 0.08));
+}
+
+.recovery-tree__toggle {
+    width: 1.4rem;
+    border: none;
+    background: transparent;
+    color: inherit;
+    cursor: pointer;
+}
+
+.recovery-tree__label {
+    flex: 1 1 auto;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.recovery-tree__badges {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+    font-size: 0.78rem;
+    opacity: 0.85;
+}
+
+.recovery-tree__state {
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    font-size: 0.7rem;
+}
+
+.recovery-tree__range {
+    max-width: 14rem;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.recovery-tree__count {
+    margin: 0;
+    font-size: 0.8rem;
+    opacity: 0.8;
+}

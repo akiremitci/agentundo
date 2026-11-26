@@ -491,3 +491,19 @@ checked directly. The rows below are the residual findings.
 | P311-2 | MINOR | OPEN | Antigravity ships only installation detection. No documented machine-readable session or event source was verified. Exit: document a supported source and implement it when Google publishes one. |
 | P311-3 | MINOR | OPEN | Claude Code claims are limited by the available sample: the observed sessions contained `<synthetic>` models and `billing_error` records and no real edit tool calls. Provider detection is deliberately not claimed. Exit: verify Edit/Write/tool_use and usage fields against a normal session. |
 | P311-4 | NIT | OPEN | Cursor agent transcripts have no timestamps or token counts, so the adapter uses the file modification time and claims neither usage nor run state. Exit: verify any newer transcript format that carries these fields. |
+
+## P3-12 close-out findings (recorded 2026-11-26)
+
+| ID | Severity | Status | Finding |
+| --- | --- | --- | --- |
+| P312-1 | MAJOR (process gap) | OPEN | No independent reviewer is available in this environment, so P3-12 is unaudited by a read-only reviewer and is **not** reported as independently reviewed. Exit: independent reviewer pass over the P3-12 range. |
+| P312-2 | MINOR | OPEN | Hunk-level safety is conservative: a file whose current content differs from the recorded revision in any way is a conflict and is kept. A "same file, different lines" merge is not offered automatically. Exit: implement and verify a hunk-level merge that proves every untouched region is preserved before offering it. |
+| P312-3 | NIT | OPEN | The tree narrows a router scope only when a router was reported. A node recorded without a router descends with the router filter omitted, so it may include rows from other routers of the same model. The change set ids stay correct for the model; the narrowing is what is loose. Exit: pass an explicit "not reported" sentinel and filter `router IS NULL`. |
+| P312-4 | NIT | OPEN | The recovery tree is exercised by storage and recovery integration tests but not by a live Tauri window interaction; the macOS runtime check covers planning/applying through the engine. Exit: click-through verification of expand, search and multi-select in the packaged app. |
+
+### Carried forward to P3-16 (not closed by P3-12)
+
+The P3-11 items P311-1 through P311-4 remain open and unchanged. The 5-second
+watcher polling interval, the missing OpenCode live end-to-end run, the
+unverified router attribution and the missing independent audit of P3-8 through
+P3-12 all move to P3-16. They are not marked as completed by P3-12.

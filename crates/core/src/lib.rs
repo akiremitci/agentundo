@@ -43,7 +43,9 @@ pub use activity::{
     ActivityStats,
 };
 
-pub use change::{ChangeKind, ChangeSet, DraftChangeSet, FileChange, FileState, PathState};
+pub use change::{
+    ChangeKind, ChangeSet, DraftChangeSet, FileChange, FileState, LineStats, PathState,
+};
 pub use clock::Timestamp;
 pub use error::{CoreError, CoreResult};
 pub use hash::ContentHash;

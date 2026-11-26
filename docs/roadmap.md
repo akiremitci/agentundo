@@ -70,11 +70,13 @@ Nothing is in progress. The next phase starts from the first remaining item.
    and Cursor. Each adapter may be enabled and disabled independently, and its
    supported capabilities, mechanisms and limits must be documented from
    verified evidence.
-2. **P3-12 — Hierarchical tracking and selective undo/redo.** Tree views and
+2. **P3-12 — Hierarchical tracking and selective undo/redo (implemented).** Tree views and
    undo/redo at every level: project, tool, instance, agent, parent agent,
    router, provider, model, execution segment, session, task, operation, change
    set, file and safely separable selections. Multi-branch selection and conflict
-   preview are part of this phase.
+   preview are part of this phase. Implemented scopes, lazy hierarchy, line
+   statistics and multi-selection are documented in `docs/recovery-hierarchy.md`;
+   hunk-level merging and independent review remain open.
 3. **P3-13 — Live Monitoring / AI Command Center.** Real-time counters, active
    agent cards, activity graphs, tool/agent/model distribution, live event
    stream, full-screen mode and theme support. The screen animates only while

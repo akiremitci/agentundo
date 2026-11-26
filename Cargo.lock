@@ -123,6 +123,7 @@ name = "agentundo-storage"
 version = "0.1.0-alpha"
 dependencies = [
  "agentundo-core",
+ "agentundo-diff",
  "rusqlite",
  "serde_json",
  "tempfile",

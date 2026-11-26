@@ -29,6 +29,7 @@ pub mod data_dir;
 pub mod database;
 pub mod error;
 pub mod event_sink;
+pub mod hierarchy;
 pub mod integration_repository;
 pub mod migrations;
 pub mod observe;

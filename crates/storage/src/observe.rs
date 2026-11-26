@@ -138,6 +138,35 @@ pub fn read_observed(root: &Path, relative: &Path) -> StorageResult<Observation>
     }))
 }
 
+/// Computes exact inserted and deleted line counts for a recorded change.
+///
+/// `None` covers a missing side that was not recorded and a binary file. A
+/// binary file's byte-level "lines" would be meaningless, so no count is
+/// claimed for it.
+fn line_stats(before: Option<&[u8]>, after: Option<&[u8]>) -> Option<agentundo_core::LineStats> {
+    if before.is_none() && after.is_none() {
+        return None;
+    }
+    if before.is_some_and(is_binary) || after.is_some_and(is_binary) {
+        return None;
+    }
+    let before = before.unwrap_or_default();
+    let after = after.unwrap_or_default();
+    let hunks = agentundo_diff::generate_hunks(before, after).ok()?;
+    let insertions: usize = hunks.iter().map(|hunk| hunk.after_lines.len()).sum();
+    let deletions: usize = hunks.iter().map(|hunk| hunk.before_lines.len()).sum();
+    Some(agentundo_core::LineStats::new(
+        u32::try_from(insertions).unwrap_or(u32::MAX),
+        u32::try_from(deletions).unwrap_or(u32::MAX),
+    ))
+}
+
+/// Returns whether content carries a NUL byte in its leading bytes.
+fn is_binary(bytes: &[u8]) -> bool {
+    const PROBE: usize = 8000;
+    bytes.iter().take(PROBE).any(|byte| *byte == 0)
+}
+
 /// Builds the recorded change set of a batch of observed paths.
 ///
 /// Paths whose tracked state did not change are dropped, so a repeated
@@ -154,8 +183,8 @@ pub fn observe_changes(
 
     for relative in relatives {
         let previous = previous_state(storage, project, relative)?;
-        let after = match read_observed(root, relative)? {
-            Observation::Missing => None,
+        let (after, after_bytes) = match read_observed(root, relative)? {
+            Observation::Missing => (None, None),
             Observation::Skipped => continue,
             Observation::File(file) => {
                 let stored = snapshots.store_bytes(&file.bytes)?;
@@ -163,7 +192,7 @@ pub fn observe_changes(
                 if let Some(mode) = file.mode {
                     state = state.with_mode(mode);
                 }
-                Some(state)
+                (Some(state), Some(file.bytes))
             }
         };
 
@@ -171,7 +200,17 @@ pub fn observe_changes(
             continue;
         }
         if let Some(change) = FileChange::from_states(relative, previous, after)? {
-            changes.push(change);
+            // Counts come from the exact recorded bytes. A missing snapshot on
+            // either side (a legacy record) or a binary file leaves them
+            // unknown; they are never estimated from the file size.
+            let before_bytes = change
+                .before()
+                .and_then(|state| snapshots.read(&state.hash).ok());
+            let stats = line_stats(before_bytes.as_deref(), after_bytes.as_deref());
+            changes.push(match stats {
+                Some(stats) => change.with_line_stats(stats),
+                None => change,
+            });
         }
     }
 

@@ -15,6 +15,7 @@ description = "SQLite persistence and content-addressed snapshot storage for Age
 
 [dependencies]
 agentundo-core.workspace = true
+agentundo-diff.workspace = true
 rusqlite.workspace = true
 serde_json.workspace = true
 

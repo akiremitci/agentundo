@@ -27,6 +27,7 @@ use agentundo_core::{
     SnapshotStore,
 };
 use agentundo_diff::generate_hunks;
+use agentundo_storage::hierarchy::ScopeQuery;
 use agentundo_storage::{
     NewFileAction, NewRecoveryOperation, ProjectLock, RecoveryFileActionKind,
     RecoveryFileActionStatus, RecoveryOperationKind, RecoveryOperationRecord,
@@ -496,7 +497,11 @@ impl RecoveryEngine {
             return Ok(plan);
         }
 
-        let only_path = selection.file_path().map(PathBuf::from);
+        let only_path = match &selection {
+            Selection::File { path } => Some(PathBuf::from(path)),
+            Selection::FileChange { path, .. } => Some(PathBuf::from(path)),
+            _ => None,
+        };
 
         let specs = collect_targets(&change_sets, only_path.as_deref(), is_redo);
 
@@ -632,9 +637,133 @@ impl RecoveryEngine {
                 self.changes
                     .change_sets_for_task(project_id, task_ref, MAX_SCOPE_CHANGE_SETS)?
             }
+            Selection::Project => self.changes.change_sets_for_scope(
+                project_id,
+                &ScopeQuery::default(),
+                MAX_SCOPE_CHANGE_SETS,
+            )?,
+            Selection::Tool { key } => self.scope_change_sets(
+                project_id,
+                ScopeQuery {
+                    tool: Some(key.clone()),
+                    ..ScopeQuery::default()
+                },
+            )?,
+            Selection::ToolInstance { id } => self.scope_change_sets(
+                project_id,
+                ScopeQuery {
+                    instance: Some(to_sql_id(*id, "tool instance")?),
+                    ..ScopeQuery::default()
+                },
+            )?,
+            Selection::AgentId { id } => self.scope_change_sets(
+                project_id,
+                ScopeQuery {
+                    agent: Some(to_sql_id(*id, "agent")?),
+                    ..ScopeQuery::default()
+                },
+            )?,
+            Selection::AgentSubtree { id } => self.scope_change_sets(
+                project_id,
+                ScopeQuery {
+                    agent: Some(to_sql_id(*id, "agent")?),
+                    agent_subtree: true,
+                    ..ScopeQuery::default()
+                },
+            )?,
+            Selection::Provider { name } => self.scope_change_sets(
+                project_id,
+                ScopeQuery {
+                    provider: Some(name.trim().to_string()),
+                    ..ScopeQuery::default()
+                },
+            )?,
+            Selection::Router { name } => self.scope_change_sets(
+                project_id,
+                ScopeQuery {
+                    router: Some(name.trim().to_string()),
+                    ..ScopeQuery::default()
+                },
+            )?,
+            Selection::Model {
+                name,
+                agent_id,
+                tool,
+            } => self.scope_change_sets(
+                project_id,
+                ScopeQuery {
+                    model: Some(name.trim().to_string()),
+                    agent: agent_id.map(|id| to_sql_id(id, "agent")).transpose()?,
+                    tool: tool.as_ref().map(|tool| tool.trim().to_string()),
+                    ..ScopeQuery::default()
+                },
+            )?,
+            Selection::ExecutionSegment { id } => self.scope_change_sets(
+                project_id,
+                ScopeQuery {
+                    segment: Some(to_sql_id(*id, "execution segment")?),
+                    ..ScopeQuery::default()
+                },
+            )?,
+            Selection::FileChange {
+                change_set_id,
+                path,
+            } => {
+                let normalized = normalize_relative(Path::new(path))
+                    .map_err(|_| RecoveryError::PathEscape { path: path.clone() })?;
+                self.scope_change_sets(
+                    project_id,
+                    ScopeQuery {
+                        change_set: Some(to_sql_id(*change_set_id, "change set")?),
+                        path: Some(to_portable_string(&normalized)),
+                        ..ScopeQuery::default()
+                    },
+                )?
+            }
+            Selection::Multiple { selections } => {
+                // Every entry is resolved with the same project boundary. A
+                // change set reached twice is applied once; the union keeps the
+                // newest-first order a single scope returns.
+                let mut unique: BTreeMap<u64, ChangeSet> = BTreeMap::new();
+                for entry in selections {
+                    for change_set in self.resolve_change_sets(entry, project_id)? {
+                        if let Some(id) = change_set.id() {
+                            unique.entry(id_u64(id.get())).or_insert(change_set);
+                        }
+                    }
+                }
+                let mut merged: Vec<ChangeSet> = unique.into_values().collect();
+                merged.sort_by(|left, right| {
+                    right.created_at().cmp(&left.created_at()).then_with(|| {
+                        right
+                            .id()
+                            .map(|id| id.get())
+                            .cmp(&left.id().map(|id| id.get()))
+                    })
+                });
+                if merged.len() > MAX_SCOPE_CHANGE_SETS {
+                    return Err(RecoveryError::Failed {
+                        message: format!(
+                            "the selection resolves to more than {MAX_SCOPE_CHANGE_SETS} change sets"
+                        ),
+                    });
+                }
+                merged
+            }
         };
 
         Ok(sets)
+    }
+
+    /// Resolves one identity scope with the shared safety bound.
+    fn scope_change_sets(
+        &self,
+        project_id: ProjectId,
+        scope: ScopeQuery,
+    ) -> RecoveryResult<Vec<ChangeSet>> {
+        self.changes
+            .change_sets_for_scope(project_id, &scope, MAX_SCOPE_CHANGE_SETS)
+            .map_err(RecoveryError::from)
     }
 
     /// Keeps only change sets that an applied undo operation reverted.

@@ -47,7 +47,7 @@ const CHANGE_SET_COLUMNS: &str =
 
 const FILE_CHANGE_COLUMNS: &str = "SELECT path, change_kind, before_hash, after_hash, \
      before_size, after_size, before_executable, after_executable, \
-     before_mode, after_mode FROM file_changes";
+     before_mode, after_mode, insertions, deletions FROM file_changes";
 
 /// Tables one activity entry is built from.
 ///
@@ -480,6 +480,116 @@ impl SqliteChangeRepository {
              ORDER BY cs.created_at DESC, cs.id DESC LIMIT ?3",
             &[&project_id.get(), &agent_name, &sql_limit(limit)],
         )
+    }
+
+    /// Loads the newest change sets matching a hierarchical scope.
+    ///
+    /// The scope is resolved against the *effective* attribution: an
+    /// annotation links a watcher-recorded revision to a tool run without
+    /// creating a second change set, so the revision is selected once. Every
+    /// identifier is a stored id or an exact stored key, never a display name
+    /// matched by similarity. All conditions apply inside `project_id`, so a
+    /// selection can never cross a project boundary.
+    pub fn change_sets_for_scope(
+        &self,
+        project_id: ProjectId,
+        scope: &crate::hierarchy::ScopeQuery,
+        limit: usize,
+    ) -> StorageResult<Vec<ChangeSet>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        scope.validate()?;
+        if scope.agent_subtree && scope.agent.is_none() {
+            return Err(StorageError::InvalidInput {
+                message: "an agent subtree scope requires an agent id".to_string(),
+            });
+        }
+
+        let mut sql = format!(
+            "WITH RECURSIVE {}",
+            crate::hierarchy::attributed_cte().trim_start_matches("WITH ")
+        );
+        let mut values: Vec<Value> = vec![Value::Integer(project_id.get())];
+        if scope.agent_subtree {
+            // The recursive walk stays inside the agents table; the final
+            // `attributed.agent_id IN (...)` limits it to the project's change
+            // sets, so an agent id from another project selects nothing.
+            sql.push_str(
+                ", agent_scope(id) AS (
+                     SELECT ?
+                     UNION
+                     SELECT child.id FROM agents child
+                     JOIN agent_scope parent ON child.parent_agent_id = parent.id
+                 )",
+            );
+            values.push(Value::Integer(scope.agent.unwrap_or_default()));
+        }
+        sql.push_str(
+            " SELECT attributed.change_set_id, attributed.project_id,
+                     attributed.session_id, attributed.operation_id,
+                     attributed.created_at
+              FROM attributed",
+        );
+
+        let mut clauses: Vec<String> = Vec::new();
+        let mut push_text = |clauses: &mut Vec<String>, column: &str, value: &Option<String>| {
+            if let Some(value) = value {
+                clauses.push(format!("attributed.{column} = ?"));
+                values.push(Value::Text(value.clone()));
+            }
+        };
+        push_text(&mut clauses, "tool_key", &scope.tool);
+        push_text(&mut clauses, "provider", &scope.provider);
+        push_text(&mut clauses, "router", &scope.router);
+        push_text(&mut clauses, "model", &scope.model);
+        push_text(&mut clauses, "task_ref", &scope.task_ref);
+        for (column, value) in [
+            ("tool_instance_id", scope.instance),
+            ("segment_id", scope.segment),
+            ("session_id", scope.session),
+            ("change_set_id", scope.change_set),
+        ] {
+            if let Some(value) = value {
+                clauses.push(format!("attributed.{column} = ?"));
+                values.push(Value::Integer(value));
+            }
+        }
+        if let Some(agent) = scope.agent {
+            if scope.agent_subtree {
+                clauses.push("attributed.agent_id IN (SELECT id FROM agent_scope)".to_string());
+            } else {
+                clauses.push("attributed.agent_id = ?".to_string());
+                values.push(Value::Integer(agent));
+            }
+        }
+        if let Some(path) = &scope.path {
+            clauses.push(
+                "EXISTS (SELECT 1 FROM file_changes fx
+                          WHERE fx.change_set_id = attributed.change_set_id AND fx.path = ?)"
+                    .to_string(),
+            );
+            values.push(Value::Text(path.clone()));
+        }
+        if !clauses.is_empty() {
+            sql.push_str(" WHERE ");
+            sql.push_str(&clauses.join(" AND "));
+        }
+        sql.push_str(" ORDER BY attributed.created_at DESC, attributed.change_set_id DESC LIMIT ?");
+        values.push(Value::Integer(i64::try_from(limit).unwrap_or(i64::MAX)));
+
+        self.database.with_connection(|connection| {
+            let rows = {
+                let mut statement = connection.prepare(&sql)?;
+                let rows = statement
+                    .query_map(params_from_iter(values.iter()), ChangeSetRow::read)?
+                    .collect::<Result<Vec<_>, _>>()?;
+                rows
+            };
+            rows.into_iter()
+                .map(|row| change_set_from_row(connection, row))
+                .collect()
+        })
     }
 
     /// Loads the newest change sets of a session and every session below it,
@@ -1086,6 +1196,8 @@ struct FileChangeRow {
     after_executable: i64,
     before_mode: Option<i64>,
     after_mode: Option<i64>,
+    insertions: Option<i64>,
+    deletions: Option<i64>,
 }
 
 impl FileChangeRow {
@@ -1101,6 +1213,8 @@ impl FileChangeRow {
             after_executable: row.get(7)?,
             before_mode: row.get(8)?,
             after_mode: row.get(9)?,
+            insertions: row.get(10)?,
+            deletions: row.get(11)?,
         })
     }
 }
@@ -1420,6 +1534,8 @@ struct NewFileChange {
     after_executable: i64,
     before_mode: Option<i64>,
     after_mode: Option<i64>,
+    insertions: Option<i64>,
+    deletions: Option<i64>,
 }
 
 /// Converts one core file change into its row representation.
@@ -1441,6 +1557,8 @@ fn file_change_values(change: &FileChange) -> StorageResult<NewFileChange> {
         after_executable: after.as_ref().map_or(0, |state| state.executable),
         before_mode: before.as_ref().and_then(|state| state.mode),
         after_mode: after.as_ref().and_then(|state| state.mode),
+        insertions: change.line_stats().map(|stats| i64::from(stats.insertions)),
+        deletions: change.line_stats().map(|stats| i64::from(stats.deletions)),
     })
 }
 
@@ -1489,8 +1607,8 @@ fn insert_file_change(
             "INSERT INTO file_changes
                 (change_set_id, path, change_kind, before_hash, after_hash,
                  before_size, after_size, before_executable, after_executable,
-                 before_mode, after_mode)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                 before_mode, after_mode, insertions, deletions)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             params![
                 change_set_row_id,
                 values.path,
@@ -1503,6 +1621,8 @@ fn insert_file_change(
                 values.after_executable,
                 values.before_mode,
                 values.after_mode,
+                values.insertions,
+                values.deletions,
             ],
         )
         .map_err(|error| {
@@ -1768,7 +1888,30 @@ fn file_change_from_row(row: FileChangeRow) -> StorageResult<FileChange> {
         });
     }
 
-    Ok(change)
+    let line_stats = match (row.insertions, row.deletions) {
+        (Some(insertions), Some(deletions)) => {
+            let insertions = u32::try_from(insertions).map_err(|_| StorageError::Corrupted {
+                message: format!("stored insertions of {} are out of range", row.path),
+            })?;
+            let deletions = u32::try_from(deletions).map_err(|_| StorageError::Corrupted {
+                message: format!("stored deletions of {} are out of range", row.path),
+            })?;
+            Some(agentundo_core::LineStats::new(insertions, deletions))
+        }
+        // A record written without content analysis has no counts. A half
+        // written pair is a damaged row and is reported instead of guessed.
+        (None, None) => None,
+        _ => {
+            return Err(StorageError::Corrupted {
+                message: format!("stored line statistics of {} are incomplete", row.path),
+            });
+        }
+    };
+
+    Ok(match line_stats {
+        Some(stats) => change.with_line_stats(stats),
+        None => change,
+    })
 }
 
 /// Rebuilds one side of a file change from its stored columns.
