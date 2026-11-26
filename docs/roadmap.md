@@ -42,6 +42,13 @@ is still ahead, plus a short summary of what is already closed.
   scopes alongside the existing agent, session, file, operation and change-set
   scopes; one change set per operation enforced by the schema, with a
   data-preserving fallback for databases that already carry duplicates.
+- **P3-9 — Background monitoring and system tray.** The window only hides when
+  closed; the process keeps running in the macOS menu bar and the Windows/Linux
+  system tray. Pause and resume of monitoring, an opt-in experimental file
+  watcher whose change sets carry no guessed agent, auto-start at login managed
+  from Settings with the operating system as the source of truth, a single
+  instance guard, and a safe exit that stops the watcher and lets in-flight
+  recovery work finish.
 
 See [CHANGELOG.md](../CHANGELOG.md) for the detail of each item.
 
@@ -51,16 +58,13 @@ Nothing is in progress. The next phase starts from the first remaining item.
 
 ## Remaining (user-approved order)
 
-1. Background operation when the window is closed: macOS menu bar and
-   Windows/Linux system tray, pause and resume of tracking, optional start at
-   login, and a safe full exit.
-2. AI Review.
-3. Code Improvement.
-4. End-to-end tests against real OpenCode multi-agent scenarios. This includes a
+1. AI Review.
+2. Code Improvement.
+3. End-to-end tests against real OpenCode multi-agent scenarios. This includes a
    real OpenCode event integration: today tracking is recorded manually through
    `agentundo changes record`, and no automatic OpenCode event ingestion exists
    yet.
-5. Platform packaging and release validation: Windows and Linux installer
+4. Platform packaging and release validation: Windows and Linux installer
    verification, plus code signing and notarization as a product decision.
 
 ## Notes

@@ -91,6 +91,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   already carries duplicates keeps its rows and falls back to a plain index
   instead of losing history.
 
+#### Background monitoring and system tray
+
+- Closing the window hides it instead of exiting. The process keeps running in
+  the macOS menu bar and the Windows/Linux system tray, where the monitoring
+  state, pause, resume, Settings and Quit are one click away.
+- Global pause and resume of monitoring. Pausing never touches recorded history
+  and never interrupts a recording that is already running; after resuming, the
+  next comparison still captures the real difference since the last recorded
+  revision.
+- Optional, default-off file watcher. When enabled, observed changes are stored
+  as change sets whose agent is deliberately unknown, because a filesystem event
+  carries no agent identity. Symbolic links are never followed, and build output
+  and internal state directories are ignored.
+- Auto-start at login, managed from Settings, with the operating system as the
+  source of truth; a login start stays in the tray and opens no window.
+- Single-instance guard: a second launch focuses the running window instead of
+  starting a second watcher and writer against the same database.
+- Safe exit: the watcher thread is stopped and joined before the process ends,
+  and the recovery engine's own writes are excluded from the watcher so an
+  undo/redo is never recorded as an external change.
+- A durable `app_settings` table (migration 008) for the pause state, the watcher
+  switch, the auto-start preference and the tray locale.
+
 ### Changed
 
 - Standards scanning evaluates only the rules the assigned profile declares and

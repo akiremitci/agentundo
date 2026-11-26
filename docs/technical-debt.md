@@ -80,6 +80,10 @@ commit `d7b3447`. The items below are what remains open after that close-out.
 | P33-12 | NIT | OPEN | `recoveryEpoch` doc says "completed", should say "successful" | desktop-engineer |
 | P33-13 | NIT | OPEN | Dead nullable return of `loadProjects` | desktop-engineer |
 | P33-14 | NIT | CLOSED (2026-11-19) | P3-3 section's review-ref provenance corrected | ai-engineer/docs |
+| P39-1 | MAJOR (process gap) | OPEN | Windows/Linux tray, autostart and safe exit are compile-verified, runtime-unverified | desktop-engineer |
+| P39-2 | MINOR | OPEN | Auto-start enable/disable not exercised at runtime on macOS | desktop-engineer |
+| P39-3 | NIT | OPEN | Tray menu and window-lifecycle handlers have no automated test | desktop-engineer |
+| P39-4 | NIT | ACCEPTED | Changes made while paused are not reconstructed retroactively | rust-engineer / desktop-engineer |
 | P34-1 | MINOR | OPEN | `handleCrashRecover` lacks a monotonic request token | desktop-engineer |
 | P34-2 | MINOR | OPEN | "Newest request only" `finally` guards unpinned by tests | desktop-engineer |
 | P34-3 | NIT | OPEN | Stale `handOverDropped` note after auto-selection | desktop-engineer |
@@ -443,3 +447,20 @@ mutating command is reachable from the screen.
 | P35-2 | SELF-2 | NIT | OPEN | `ui/src/pages/SettingsPage.tsx` (~:318-326): in a plain browser the preview payload has `exists: false`, so the panel renders the real "the directory does not exist; AgentUndo creates it the first time it stores data" hint under the preview note. The note keeps it honest, but the hint describes a real directory that the preview never resolves. Exit: a preview-specific state or badge instead of the missing-directory hint. |
 | P35-3 | SELF-3 | NIT | OPEN | `ui/src/pages/SettingsPage.test.tsx`: the data-directory error branch is mutation-verified, but the application-information error branch and its clear-on-error path have no test, so disabling that branch would keep the suite green. Exit: an `appVersion` rejection test that fails when the version error branch is removed. |
 | P35-4 | SELF-4 | NIT | OPEN | `ui/src/pages/SettingsPage.tsx` (~:115-123): `handleRefresh` owns the `refreshing` flag without a monotonic token. The Refresh button is disabled while the flag is set, so the UI cannot start two refreshes; the guard would only matter for a programmatic caller. Defence-in-depth, same class as P34-2. Exit: a request token, or a test that pins the disabled state while refreshing. |
+
+## P3-9 close-out findings (recorded 2026-11-26)
+
+The P3-9 background-monitoring slice was closed after a structured self-review: no
+independent reviewer agent was available in that session, so no independent review
+is claimed. The self-review checked the changed paths, the merged gates, and the
+macOS runtime scenarios (hidden-window recording, pause/resume, single instance,
+AppleEvent quit). The rows below are its residual findings; none affects data
+safety, and the recovery write path is unchanged apart from the suppression
+window around an apply.
+
+| Id | Severity | Status | Item |
+| --- | --- | --- | --- |
+| P39-1 | MAJOR (process gap) | OPEN | The system tray, the tray menu, auto-start and the safe-exit path are written against the shared Tauri APIs but were only runtime-verified on macOS. Windows and Linux therefore remain **compile-verified, runtime-unverified**, the same rule that applies to `WIN-2`. Exit: runtime evidence (tray icon, menu actions, login item, quit) on both platforms. |
+| P39-2 | MINOR | OPEN | Auto-start reads the real operating-system state at startup (the stored value was confirmed to follow it), but enabling and disabling the login item was never exercised in a release build, because doing so would leave a login item behind on the development machine. Exit: a manual enable/disable check on a clean machine, including removing the item by hand while AgentUndo runs. |
+| P39-3 | NIT | OPEN | `desktop.rs`, `tray.rs` and the window-event handlers are exercised only by unit tests of the pure state machines (`DesktopState`, the monitor) and by manual scenario runs. `CloseRequested`, `ExitRequested`, tray clicks and the notifier bridge have no automated test, because they need a real Tauri event loop. Exit: an integration harness, or a documented manual checklist repeated per release. |
+| P39-4 | NIT | ACCEPTED | Changes made while monitoring is paused are not reconstructed retroactively. The watcher only records what it observes, so a file changed during the pause is recorded at its next observation after resuming, compared against its last recorded revision. This is deliberate: replaying a paused interval would either need a full tree scan (recording every pre-existing file as created) or claim changes nobody observed. The behaviour is stated in the Settings screen in both languages. |
