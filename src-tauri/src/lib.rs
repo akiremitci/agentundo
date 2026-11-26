@@ -7,15 +7,21 @@
 
 //! Desktop shell of AgentUndo.
 //!
-//! This crate owns the window, the IPC surface and the glue that calls the
-//! public APIs of `agentundo-core`, `agentundo-storage` and `agentundo-recovery`.
-//! It contains no business rules and no SQL: persistence stays in the storage
-//! crate and recovery planning stays in the recovery crate.
+//! This crate owns the window, the tray icon, the IPC surface and the glue that
+//! calls the public APIs of `agentundo-core`, `agentundo-storage` and
+//! `agentundo-recovery`. It contains no business rules and no SQL: persistence
+//! stays in the storage crate and recovery planning stays in the recovery crate.
+//!
+//! The window is a view, not the application. Closing it hides it; the tray and
+//! the background monitor keep working until the user explicitly quits.
 
 mod activity;
 mod commands;
+mod desktop;
+mod monitor;
 mod recovery;
 mod state;
+mod tray;
 
 pub use activity::{
     activity_agents, activity_detail, activity_page, ActivityChangeSetDto, ActivityEntryDto,
@@ -30,6 +36,11 @@ pub use commands::{
     StandardsFindingDto, StandardsProfileDto, StandardsRuleDto, StandardsScanReportDto,
     StorageInfoDto, UpdateProfileRequestDto,
 };
+pub use desktop::{
+    desktop_set_locale, monitor_set_paused, monitor_set_watcher, monitor_status,
+    startup_set_autostart, startup_status, DesktopState, StartupStatusDto,
+};
+pub use monitor::{Monitor, MonitorStatus};
 pub use recovery::{
     list_sessions, recovery_apply, recovery_crash_recover, recovery_history, recovery_plan,
     recovery_status, RecoveryApplyOutcomeDto, RecoveryApplyRequestDto, RecoveryDirection,
@@ -39,11 +50,46 @@ pub use recovery::{
 };
 pub use state::AppState;
 
+use tauri::Manager;
+
 /// Starts the desktop application.
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+
+    // The single-instance guard must be the first plugin: a second launch must
+    // focus the running window instead of starting a second watcher and a
+    // second writer against the same database.
+    #[cfg(desktop)]
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+        desktop::show_main_window(app);
+    }));
+
+    let builder = builder.plugin(tauri_plugin_autostart::init(
+        tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+        Some(vec!["--background"]),
+    ));
+
+    builder
         .manage(AppState::new())
+        .manage(Monitor::new())
+        .manage(DesktopState::new())
+        .setup(|app| {
+            tray::setup(app.handle())?;
+            desktop::initialise(app.handle());
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            // Closing the window hides it; only the explicit quit path may
+            // really close it. This keeps the tray and the monitor alive.
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                let app = window.app_handle();
+                if !app.state::<DesktopState>().is_quitting() {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             commands::app_version,
             commands::storage_info,
@@ -65,8 +111,33 @@ pub fn run() {
             recovery::list_sessions,
             recovery::recovery_plan,
             recovery::recovery_apply,
-            recovery::recovery_crash_recover
+            recovery::recovery_crash_recover,
+            desktop::monitor_status,
+            desktop::monitor_set_paused,
+            desktop::monitor_set_watcher,
+            desktop::startup_status,
+            desktop::startup_set_autostart,
+            desktop::desktop_set_locale
         ])
-        .run(tauri::generate_context!())
-        .expect("failed to start the AgentUndo desktop shell");
+        .build(tauri::generate_context!())
+        .expect("failed to build the AgentUndo desktop shell")
+        .run(|app, event| match event {
+            // Every exit path ends here: Cmd+Q, the OS quit, the tray menu and
+            // `app.exit`. The watcher is stopped and joined first, so a batch
+            // that is being recorded is finished instead of cut in half. An
+            // apply that is still running defers the exit instead.
+            tauri::RunEvent::ExitRequested { api, .. } => {
+                let state = app.state::<DesktopState>();
+                if state.defer_exit_if_recovery_running() {
+                    api.prevent_exit();
+                    return;
+                }
+                state.begin_quit();
+                app.state::<Monitor>().shutdown();
+            }
+            tauri::RunEvent::Exit => app.state::<Monitor>().shutdown(),
+            #[cfg(target_os = "macos")]
+            tauri::RunEvent::Reopen { .. } => desktop::show_main_window(app),
+            _ => {}
+        });
 }

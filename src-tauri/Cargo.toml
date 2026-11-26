@@ -29,8 +29,12 @@ agentundo-ai.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tauri.workspace = true
+tauri-plugin-autostart.workspace = true
+tauri-plugin-single-instance.workspace = true
+notify.workspace = true
 
 [dev-dependencies]
+tempfile.workspace = true
 
 [features]
 # Enabled by the Tauri CLI for release builds so the frontend is embedded

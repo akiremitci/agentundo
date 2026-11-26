@@ -19,6 +19,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::time::Duration;
 
 use agentundo_core::path::{normalize_relative, to_portable_string};
 use agentundo_core::{Project, ProjectId, ProjectRepository, SessionId, Timestamp};
@@ -34,7 +35,9 @@ use agentundo_storage::{
     RecoveryOperationKind, RecoveryOperationRecord, RecoveryOperationStatus, Storage,
 };
 use serde::{Deserialize, Serialize};
+use tauri::Manager;
 
+use crate::monitor::Monitor;
 use crate::state::AppState;
 
 /// Maximum number of change sets inspected when listing sessions.
@@ -468,11 +471,37 @@ pub async fn recovery_plan(
 #[tauri::command]
 pub async fn recovery_apply(
     state: tauri::State<'_, AppState>,
+    monitor: tauri::State<'_, Monitor>,
+    app: tauri::AppHandle,
     project_id: i64,
     request: RecoveryApplyRequestDto,
 ) -> Result<RecoveryApplyOutcomeDto, String> {
     let storage = state.storage()?.clone();
-    blocking(move || apply_for(&storage, project_id, &request)).await
+    let monitor = monitor.inner().clone();
+    // The watcher must not mistake the application's own writes for external
+    // changes. Suppress it while the apply runs and for a short tail after it,
+    // because filesystem events can arrive slightly late.
+    monitor.suppress_for(Duration::from_secs(5));
+    // A quit requested while this runs is deferred until the apply finished,
+    // so an undo/redo is never cut in half. The guard releases the claim even
+    // if this future is dropped, so a pending quit can never be lost.
+    app.state::<crate::desktop::DesktopState>().begin_recovery();
+    let guard = ApplyGuard(app.clone());
+    let outcome = blocking(move || apply_for(&storage, project_id, &request)).await;
+    monitor.suppress_for(Duration::from_secs(3));
+    drop(guard);
+    outcome
+}
+
+/// Releases the running-apply claim and finishes a deferred exit.
+struct ApplyGuard(tauri::AppHandle);
+
+impl Drop for ApplyGuard {
+    fn drop(&mut self) {
+        let app = &self.0;
+        app.state::<crate::desktop::DesktopState>()
+            .finish_recovery(app);
+    }
 }
 
 /// Reconciles journal operations left in the `applying` state.
