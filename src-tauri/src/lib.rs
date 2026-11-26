@@ -48,10 +48,11 @@ pub use integration_runtime::{
 pub use monitor::{Monitor, MonitorStatus};
 pub use recovery::{
     list_sessions, recovery_apply, recovery_crash_recover, recovery_history, recovery_plan,
-    recovery_status, RecoveryApplyOutcomeDto, RecoveryApplyRequestDto, RecoveryDirection,
-    RecoveryFileActionDto, RecoveryOperationDto, RecoveryPlanConflictDto, RecoveryPlanDto,
-    RecoveryPlanRequestDto, RecoveryPlannedFileDto, RecoveryScopeDto, RecoveryScopeRequestDto,
-    RecoveryScopeValueDto, RecoverySessionDto, RecoveryStatusDto,
+    recovery_status, recovery_tree, RecoveryApplyOutcomeDto, RecoveryApplyRequestDto,
+    RecoveryDirection, RecoveryFileActionDto, RecoveryOperationDto, RecoveryPlanConflictDto,
+    RecoveryPlanDto, RecoveryPlanRequestDto, RecoveryPlannedFileDto, RecoveryScopeDto,
+    RecoveryScopeRequestDto, RecoveryScopeValueDto, RecoverySessionDto, RecoveryStatusDto,
+    RecoveryTreeNodeDto, RecoveryTreePageDto, RecoveryTreeRequestDto,
 };
 pub use state::AppState;
 
@@ -119,6 +120,7 @@ pub fn run() {
             recovery::recovery_plan,
             recovery::recovery_apply,
             recovery::recovery_crash_recover,
+            recovery::recovery_tree,
             desktop::monitor_status,
             desktop::monitor_set_paused,
             desktop::monitor_set_watcher,
