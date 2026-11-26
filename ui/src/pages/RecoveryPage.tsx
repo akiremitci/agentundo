@@ -10,6 +10,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 
+import { RecoveryTree } from '../components/RecoveryTree';
 import { useI18n, type TranslationKey } from '../i18n';
 import { DEFAULT_RECOVERY_HISTORY_LIMIT, ipc, isTauriRuntime } from '../ipc/client';
 import type {
@@ -25,6 +26,7 @@ import type {
     RecoveryPlanConflictDto,
     RecoveryPlanDto,
     RecoveryScopeKind,
+    RecoveryScopeRequestDto,
     RecoverySessionDto,
     RecoveryStatusDto,
 } from '../ipc/types';
@@ -167,6 +169,10 @@ export function RecoveryPage() {
 
     const [scopeKind, setScopeKind] = useState<RecoveryScopeKind>(prefill.scope.kind);
     const [scopeValue, setScopeValue] = useState(prefill.scope.value);
+    // A tree selection carries stored identities the text scope cannot express.
+    // When set it replaces the text scope for the next plan and apply; the
+    // fingerprint still binds the apply to the plan the user reviewed.
+    const [treeScope, setTreeScope] = useState<RecoveryScopeRequestDto | null>(null);
     const [direction, setDirection] = useState<RecoveryDirection>('undo');
 
     const [plan, setPlan] = useState<RecoveryPlanDto | null>(null);
@@ -359,6 +365,7 @@ export function RecoveryPage() {
         projectIdRef.current = resolved;
         setProjectId(resolved);
         setScopeValue('');
+        setTreeScope(null);
         resetPlan();
         // The hand-over note describes a degraded state that the user has now
         // left: a project is chosen and the cleared scope is ready to plan.
@@ -370,6 +377,7 @@ export function RecoveryPage() {
     const handleScopeKindChange = (value: RecoveryScopeKind) => {
         setScopeKind(value);
         setScopeValue('');
+        setTreeScope(null);
         resetPlan();
         if (isScopeReady({ kind: value, value: '' })) {
             setHandOverDropped(false);
@@ -378,6 +386,7 @@ export function RecoveryPage() {
 
     const handleScopeValueChange = (value: string) => {
         setScopeValue(value);
+        setTreeScope(null);
         resetPlan();
         if (isScopeReady({ kind: scopeKind, value })) {
             setHandOverDropped(false);
@@ -389,8 +398,13 @@ export function RecoveryPage() {
         resetPlan();
     };
 
+    const handleTreeSelection = useCallback((next: RecoveryScopeRequestDto | null) => {
+        setTreeScope(next);
+        resetPlan();
+    }, [resetPlan]);
+
     const handlePreview = async () => {
-        if (projectId === null || !isScopeReady(scope)) {
+        if (projectId === null || (treeScope === null && !isScopeReady(scope))) {
             return;
         }
         const id = projectId;
@@ -402,7 +416,12 @@ export function RecoveryPage() {
         setStalePlan(false);
         setOutcome(null);
         try {
-            const nextPlan = await ipc.recoveryPlan(id, buildPlanRequest(direction, scope));
+            const nextPlan = await ipc.recoveryPlan(
+                id,
+                treeScope === null
+                    ? buildPlanRequest(direction, scope)
+                    : { direction, scope: treeScope },
+            );
             // The plan belongs to the scope, direction and project it was
             // requested for. If any of them changed while it was in flight, the
             // response describes a context the user already left.
@@ -452,7 +471,14 @@ export function RecoveryPage() {
         try {
             // The request is bound to the previewed plan: the backend refuses it
             // when the plan changed after review instead of trusting stale data.
-            const requestDto = buildApplyRequest(direction, scope, plan, resolutions, true);
+            const requestDto = buildApplyRequest(
+                direction,
+                scope,
+                plan,
+                resolutions,
+                true,
+                treeScope ?? undefined,
+            );
             const result = await ipc.recoveryApply(id, requestDto);
             // The write is bound to the project it was started for. When the
             // selection moved on meanwhile, the outcome is not attached to the
@@ -534,7 +560,7 @@ export function RecoveryPage() {
         projectId === null ||
         planning ||
         applying ||
-        !isScopeReady(scope) ||
+        (treeScope === null && !isScopeReady(scope)) ||
         projectLoading ||
         projectsLoading;
     /**
@@ -821,6 +847,12 @@ export function RecoveryPage() {
                                 </div>
                             </fieldset>
                         </div>
+
+                        <RecoveryTree
+                            projectId={projectId}
+                            disabled={planning || applying}
+                            onSelectionChange={handleTreeSelection}
+                        />
 
                         {scopeKind === 'agent' &&
                             agents.length === 0 &&

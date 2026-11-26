@@ -1,0 +1,143 @@
+/**
+ * Copyright (c) 2026 Ahmet Kiremitci.
+ * Licensed under the Apache License, Version 2.0.
+ *
+ * File: recoveryTreeModel.test.ts
+ * Author: Ahmet Kiremitci
+ * Description: Tests for the tracking tree scope mapping helpers
+ */
+
+import { describe, expect, it } from 'vitest';
+
+import type { RecoveryTreeNodeDto } from '../ipc/types';
+import {
+    formatTreeLineCount,
+    formatTreeRange,
+    multipleScope,
+    selectableNodeCount,
+    treeScopeForNode,
+} from './recoveryTreeModel';
+
+function node(overrides: Partial<RecoveryTreeNodeDto>): RecoveryTreeNodeDto {
+    return {
+        key: 'k',
+        level: 'tool',
+        label: 'Label',
+        tool: 'opencode',
+        toolDisplay: 'OpenCode',
+        instance: null,
+        agentId: null,
+        agentName: null,
+        agentKind: null,
+        parentAgentId: null,
+        provider: null,
+        model: null,
+        router: null,
+        segmentId: null,
+        ordinal: null,
+        sessionId: null,
+        taskRef: null,
+        changeSetId: null,
+        sessionCount: 0,
+        segmentCount: 0,
+        operationCount: 0,
+        changeSetCount: 0,
+        fileCount: 0,
+        insertions: 0,
+        deletions: 0,
+        lineStatsComplete: true,
+        firstAt: null,
+        lastAt: null,
+        undoable: true,
+        redoable: false,
+        unknownAttribution: false,
+        ...overrides,
+    };
+}
+
+describe('treeScopeForNode', () => {
+    it('uses stored ids and keys, never the display label', () => {
+        expect(treeScopeForNode(node({ level: 'tool', tool: 'codex', label: 'Fake' }))).toEqual({
+            kind: 'tool',
+            value: 'codex',
+        });
+        expect(treeScopeForNode(node({ level: 'agent', agentId: 7 }))).toEqual({
+            kind: 'agent_id',
+            value: 7,
+        });
+        expect(treeScopeForNode(node({ level: 'segment', segmentId: 4 }))).toEqual({
+            kind: 'execution_segment',
+            value: 4,
+        });
+        expect(treeScopeForNode(node({ level: 'change_set', changeSetId: 9 }))).toEqual({
+            kind: 'change_set',
+            value: 9,
+        });
+    });
+
+    it('narrows a model scope to its agent and tool', () => {
+        expect(
+            treeScopeForNode(
+                node({ level: 'model', model: 'deepseek', agentId: 2, tool: 'opencode' }),
+            ),
+        ).toEqual({ kind: 'model', value: 'deepseek', agentId: 2, tool: 'opencode' });
+    });
+
+    it('refuses to invent an identity for an unknown node', () => {
+        expect(treeScopeForNode(node({ level: 'tool', tool: null }))).toBeNull();
+        expect(treeScopeForNode(node({ level: 'agent', agentId: null }))).toBeNull();
+        expect(treeScopeForNode(node({ level: 'model', model: null }))).toBeNull();
+    });
+});
+
+describe('multipleScope', () => {
+    it('sends one node as its own scope', () => {
+        expect(multipleScope([node({ level: 'change_set', changeSetId: 3 })])).toEqual({
+            kind: 'change_set',
+            value: 3,
+        });
+    });
+
+    it('dedupes repeated identities and returns a multiple scope', () => {
+        const first = node({ level: 'tool', tool: 'opencode' });
+        expect(multipleScope([first, first, node({ level: 'tool', tool: 'codex' })])).toEqual({
+            kind: 'multiple',
+            selections: [
+                { kind: 'tool', value: 'opencode' },
+                { kind: 'tool', value: 'codex' },
+            ],
+        });
+    });
+
+    it('never widens an empty selection to the project', () => {
+        expect(multipleScope([])).toBeNull();
+        expect(multipleScope([node({ level: 'agent', agentId: null })])).toBeNull();
+    });
+});
+
+describe('tree formatting', () => {
+    it('marks an incomplete line total instead of presenting it as exact', () => {
+        expect(
+            formatTreeLineCount(node({ insertions: 3, deletions: 1, lineStatsComplete: true })),
+        ).toBe('+3 −1');
+        expect(
+            formatTreeLineCount(node({ insertions: 3, deletions: 1, lineStatsComplete: false })),
+        ).toBe('≥+3 −1');
+    });
+
+    it('formats a known range and omits an unknown one', () => {
+        expect(formatTreeRange(node({ firstAt: null }), 'en-US')).toBeNull();
+        expect(
+            formatTreeRange(node({ firstAt: 1_700_000_000_000, lastAt: 1_700_000_000_000 }), 'en-US'),
+        ).not.toBeNull();
+    });
+
+    it('counts only selectable nodes', () => {
+        expect(
+            selectableNodeCount([
+                node({ level: 'tool', tool: 'opencode' }),
+                node({ level: 'tool', tool: null }),
+            ]),
+        ).toBe(1);
+    });
+});

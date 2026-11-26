@@ -28,6 +28,7 @@ export const IPC_COMMANDS = {
     recoveryPlan: 'recovery_plan',
     recoveryApply: 'recovery_apply',
     recoveryCrashRecover: 'recovery_crash_recover',
+    recoveryTree: 'recovery_tree',
     // Standards profiles (P3-7E)
     listProfiles: 'list_profiles',
     createProfile: 'create_profile',
@@ -276,7 +277,18 @@ export type RecoveryScopeRequestKind =
     | 'session_tree'
     | 'task'
     | 'file'
-    | 'operation';
+    | 'operation'
+    | 'change_set'
+    | 'tool'
+    | 'tool_instance'
+    | 'agent_id'
+    | 'agent_subtree'
+    | 'provider'
+    | 'router'
+    | 'model'
+    | 'execution_segment'
+    | 'file_change'
+    | 'multiple';
 
 /** Scope value sent over the IPC boundary: a name, path or identifier. */
 export type RecoveryScopeValue = string | number;
@@ -287,6 +299,14 @@ export interface RecoveryScopeRequestDto {
     kind: RecoveryScopeRequestKind;
     /** Scope value; omitted for project scope. */
     value?: RecoveryScopeValue;
+    /** Agent a model scope is narrowed to. */
+    agentId?: number;
+    /** Tool a model scope is narrowed to. */
+    tool?: string;
+    /** Change set a `file_change` scope narrows to. */
+    changeSetId?: number;
+    /** Entries of a `multiple` scope. */
+    selections?: readonly RecoveryScopeRequestDto[];
 }
 
 /** Scope echoed back by the backend. */
@@ -373,6 +393,113 @@ export interface RecoveryPlanDto {
     actionableCount: number;
     /** Number of files already in their target state. */
     idempotentCount: number;
+}
+
+/** Level of the hierarchical tracking tree. */
+export type RecoveryTreeLevel = 'tool' | 'agent' | 'model' | 'segment' | 'change_set';
+
+/** Parent node whose children the tracking tree loads. */
+export interface RecoveryTreeRequestDto {
+    /** Parent level; omitted for the tool level. */
+    level?: RecoveryTreeLevel;
+    /** Effective tool key of the parent. */
+    tool?: string;
+    /** Effective tool instance key of the parent. */
+    instance?: string;
+    /** Effective agent id of the parent. */
+    agentId?: number;
+    /** Effective provider of the parent. */
+    provider?: string;
+    /** Effective model of the parent. */
+    model?: string;
+    /** Effective router of the parent. */
+    router?: string;
+    /** Execution segment id of the parent. */
+    segmentId?: number;
+    /** Case-insensitive search over file paths and identity labels. */
+    search?: string;
+    /** Inclusive lower bound of the change set time, in milliseconds. */
+    fromMs?: number;
+    /** Inclusive upper bound of the change set time, in milliseconds. */
+    toMs?: number;
+    /** Page start. */
+    offset?: number;
+    /** Page size. */
+    limit?: number;
+}
+
+/** One aggregated node of the tracking tree. */
+export interface RecoveryTreeNodeDto {
+    /** Stable key inside the project. */
+    key: string;
+    /** Node level. */
+    level: RecoveryTreeLevel;
+    /** Display label. */
+    label: string;
+    /** Effective tool key. */
+    tool: string | null;
+    /** Effective tool display name. */
+    toolDisplay: string | null;
+    /** Effective tool instance key. */
+    instance: string | null;
+    /** Effective agent id. */
+    agentId: number | null;
+    /** Effective agent name. */
+    agentName: string | null;
+    /** Effective agent kind. */
+    agentKind: string | null;
+    /** Parent agent id. */
+    parentAgentId: number | null;
+    /** Effective provider. */
+    provider: string | null;
+    /** Effective model. */
+    model: string | null;
+    /** Effective router. */
+    router: string | null;
+    /** Execution segment id. */
+    segmentId: number | null;
+    /** Segment ordinal inside its session. */
+    ordinal: number | null;
+    /** Session id of a leaf. */
+    sessionId: number | null;
+    /** Task reference of a leaf's session. */
+    taskRef: string | null;
+    /** Change set id of a leaf. */
+    changeSetId: number | null;
+    /** Distinct sessions behind the node. */
+    sessionCount: number;
+    /** Distinct segments behind the node. */
+    segmentCount: number;
+    /** Distinct operations behind the node. */
+    operationCount: number;
+    /** Change sets behind the node. */
+    changeSetCount: number;
+    /** File changes behind the node. */
+    fileCount: number;
+    /** Recorded insertions. */
+    insertions: number;
+    /** Recorded deletions. */
+    deletions: number;
+    /** Whether every file change carries line counts. */
+    lineStatsComplete: boolean;
+    /** Earliest activity, in milliseconds. */
+    firstAt: number | null;
+    /** Newest activity, in milliseconds. */
+    lastAt: number | null;
+    /** Whether an undo can target this change set. */
+    undoable: boolean;
+    /** Whether a redo can target this change set. */
+    redoable: boolean;
+    /** Whether the identity was never reported by the tool. */
+    unknownAttribution: boolean;
+}
+
+/** One page of tracking tree children. */
+export interface RecoveryTreePageDto {
+    /** Nodes of the requested level, newest activity first. */
+    nodes: RecoveryTreeNodeDto[];
+    /** Total nodes of this level matching the query. */
+    total: number;
 }
 
 /** Journaled file action kind. */

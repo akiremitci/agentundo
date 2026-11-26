@@ -33,6 +33,8 @@ import {
     type RecoveryScopeRequestDto,
     type RecoverySessionDto,
     type RecoveryStatusDto,
+    type RecoveryTreePageDto,
+    type RecoveryTreeRequestDto,
     type SetProjectProfileRequestDto,
     type SetProjectProfileResponseDto,
     type StandardsProfileDto,
@@ -382,6 +384,18 @@ export const ipc = {
             IPC_COMMANDS.listSessions,
             () => [],
             { projectId },
+        );
+    },
+
+    /** Loads one level of the hierarchical tracking tree. */
+    recoveryTree(
+        projectId: number,
+        request: RecoveryTreeRequestDto,
+    ): Promise<RecoveryTreePageDto> {
+        return invokeCommand(
+            IPC_COMMANDS.recoveryTree,
+            () => ({ nodes: [], total: 0 }),
+            { projectId, request },
         );
     },
 

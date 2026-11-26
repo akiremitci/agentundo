@@ -267,6 +267,7 @@ export function buildApplyRequest(
     plan: Pick<RecoveryPlanDto, 'fingerprint'> | null,
     resolutions: ConflictResolutions,
     confirm: boolean,
+    scopeRequest?: RecoveryScopeRequestDto,
 ): RecoveryApplyRequestDto {
     const problem = applyRequestProblem(plan, resolutions);
     if (problem !== null || plan === null) {
@@ -275,7 +276,7 @@ export function buildApplyRequest(
 
     return {
         direction,
-        scope: toScopeRequest(scope),
+        scope: scopeRequest ?? toScopeRequest(scope),
         allowRestoreAnyway: hasRestoreAnyway(resolutions),
         fingerprint: plan.fingerprint,
         resolutions: toConflictResolutions(resolutions),
