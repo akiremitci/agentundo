@@ -192,6 +192,58 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and model capabilities: [docs/ai-provider-capabilities.md](docs/ai-provider-capabilities.md).
   Scenario coverage: [docs/p3-14-coverage.md](docs/p3-14-coverage.md).
 
+#### Code Improvement
+
+- A dedicated Code Improvement section that turns recorded changes and, when
+  selected, stored AI Review findings into reviewed proposals. A proposal is not
+  a change: it is applied only after an exact diff preview and explicit
+  confirmation.
+- Two modes: review finding improvement (one or many findings of the same
+  project) and direct code improvement without findings. The backend, not the
+  screen, rejects a mode/finding mismatch and a cross-project finding.
+- The same scope vocabulary as AI Review (project down to selected hunks,
+  multiple selections included), deduplicated by change set and path, bounded by
+  a file cap, with files read through the anchored project-boundary check.
+- Fourteen improvement categories (bug fix, security, performance, refactoring,
+  code quality, maintainability, architecture, error handling, resource
+  management, concurrency, database safety, standards compliance, test
+  improvement, custom instruction) and an optional custom instruction.
+- A no-API-call preview naming the scope, files, findings, categories, profile,
+  provider/model, estimated input tokens, a cost only when a price is known,
+  secret warnings and omitted context. Start requires the preview fingerprint and
+  a confirmation; an unverified model additionally requires charge acceptance.
+- Async generation with progress events, cancellation, timeout, bounded retry on
+  transient provider errors, provider error isolation and partial results. A
+  restart marks in-flight sessions and applications as interrupted.
+- A fixed system message with file content and findings inside stripped untrusted
+  blocks, secret redaction of file content and findings before sending, and JSON
+  answers that are parsed but never executed. Fabricated paths, stale base hashes
+  and non-anchorable hunks are rejected.
+- Structured proposals with related findings, category, title, explanation,
+  expected improvement, risk, path, base and proposed hashes, diff, exact hunks,
+  validation status, provider/model and timestamps. Accepting or rejecting is an
+  append-only decision and never edits a file; a finding is never marked resolved.
+- Safe application through the existing recovery engine: compare-and-swap,
+  journal, rollback and safety snapshot, watcher suppression, and a newly
+  recorded change set attributed to tool `AgentUndo` with operation source
+  `code_improvement`. Stale or conflicting selections write nothing.
+- Improvement undo and redo through the same recovery selection and fingerprint
+  rules as any other change set, including per-file conflicts.
+- Persistent history in additive migration 015 (sessions, proposals, decision
+  events, applications, applied files and finding links); existing rows are
+  never rewritten.
+- Live Monitoring events for generation start/completion/cancellation/failure,
+  proposal generation/approval/rejection, application, conflict, undo and redo.
+  A proposal event is not presented as a file change.
+- Navigation into Code Improvement from AI Review (with the finding
+  preselected), Recovery, Activity History, Live Monitoring and Standards
+  Compliance. Navigation only prefills a request; it never starts work.
+- Architecture in [docs/code-improvement.md](docs/code-improvement.md), the
+  apply/Recovery relationship in
+  [docs/improvement-apply-recovery.md](docs/improvement-apply-recovery.md), and
+  the 35 required scenarios in
+  [docs/p3-15-coverage.md](docs/p3-15-coverage.md).
+
 #### Live Monitoring / AI Command Center
 
 - A dedicated Live Monitoring section (EN "Live Monitoring", TR "Canlı İzleme",
