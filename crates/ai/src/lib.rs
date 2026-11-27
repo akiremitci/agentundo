@@ -21,6 +21,7 @@
 
 pub mod consent;
 pub mod execution;
+pub mod improvement;
 pub mod provider;
 pub mod quota;
 pub mod review;

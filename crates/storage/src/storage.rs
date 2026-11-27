@@ -12,6 +12,7 @@ use crate::data_dir::DataPaths;
 use crate::database::Database;
 use crate::error::StorageResult;
 use crate::hierarchy::SqliteHierarchyRepository;
+use crate::improvement::SqliteImprovementRepository;
 use crate::integration_repository::SqliteIntegrationRepository;
 use crate::live::SqliteLiveRepository;
 use crate::project_repository::SqliteProjectRepository;
@@ -93,6 +94,11 @@ impl Storage {
     /// Returns the standards profiles repository.
     pub fn standards_profiles(&self) -> SqliteStandardsProfileRepository {
         SqliteStandardsProfileRepository::new(self.database.clone())
+    }
+
+    /// Returns the code improvement session, proposal and application repository.
+    pub fn improvements(&self) -> SqliteImprovementRepository {
+        SqliteImprovementRepository::new(self.database.clone())
     }
 
     /// Returns the AI provider configuration and review history repository.

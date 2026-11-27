@@ -12,3 +12,4 @@ edition = "2021"
 
 [dependencies]
 agentundo-core = { path = "../core", version = "0.1.0-alpha" }
+serde = { workspace = true, features = ["derive"] }
