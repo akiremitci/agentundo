@@ -708,4 +708,79 @@ mod tests {
         .await;
         assert_eq!(stages, vec!["batch", "finished"]);
     }
+
+    /// Estimated tokens of the single file used by the batching tests.
+    fn probe_one_file_tokens() -> usize {
+        crate::review::context::file_tokens(&files()[0])
+    }
+
+    /// Two files that cannot share one token-bounded batch.
+    fn two_files() -> Vec<ReviewFileInput> {
+        let mut files = files();
+        let mut second = build_file(
+            2,
+            "src/b.rs",
+            ReviewChangeKind::Modified,
+            ReviewAttribution::default(),
+            0,
+            Some(b"fn b() {\n    old();\n}\n"),
+            Some(b"fn b() {\n    new();\n}\n"),
+            3,
+        )
+        .expect("file");
+        second.change_set_id = 2;
+        files.push(second);
+        files
+    }
+
+    #[tokio::test]
+    async fn a_failed_second_batch_keeps_the_first_batch_findings() {
+        // The first batch answers, the second fails fatally on every attempt.
+        // The run must be `partial`: the reviewed first batch is not thrown
+        // away, and the failure is reported instead of being hidden.
+        let provider = MockProvider::answering(vec![
+            Ok(answer("From the first batch")),
+            Err(ProviderError::Other("connection reset".to_string())),
+        ]);
+        let mut config = config(0);
+        // A budget that fits one small file but not two forces one batch per
+        // file without trimming either file's only hunk.
+        config.limits.max_tokens_per_batch = probe_one_file_tokens() + 1;
+        let outcome = run_review(
+            provider.clone(),
+            "mock-model",
+            two_files(),
+            &["bugs".to_string()],
+            None,
+            None,
+            "demo",
+            &config,
+            CancellationToken::new(),
+            |_| {},
+        )
+        .await;
+
+        assert_eq!(outcome.batches_attempted, 2, "both batches were attempted");
+        assert_eq!(
+            outcome.batches_completed, 1,
+            "only the first batch answered"
+        );
+        assert!(outcome.partial, "a partly answered review is partial");
+        assert_eq!(outcome.status, ReviewRunStatus::Completed);
+        assert_eq!(
+            outcome.findings.len(),
+            1,
+            "the first batch's finding is retained"
+        );
+        assert_eq!(outcome.findings[0].title, "From the first batch");
+        assert!(
+            outcome
+                .errors
+                .iter()
+                .any(|error| error.contains("mock failure")),
+            "the failed batch is reported: {:?}",
+            outcome.errors
+        );
+        assert_eq!(provider.calls(), 2);
+    }
 }
