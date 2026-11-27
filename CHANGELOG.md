@@ -140,6 +140,58 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   [docs/integration-architecture.md](docs/integration-architecture.md). Concrete
   tool adapters are P3-11 and do not exist yet.
 
+#### AI Review
+
+- A dedicated AI Review section that reviews the changes AgentUndo already
+  recorded with a provider and model the user selects. Recovery keeps working
+  without any model; AI usage stays optional and consent-gated.
+- Scope selection across project, tool, tool instance, agent, agent subtree,
+  provider, router, model, execution segment, session, session tree, task,
+  operation, change set, file, selected hunks and multiple selections. Overlapping
+  selections are merged so the same file is never reviewed twice.
+- Thirteen review categories (general, security, bug detection, performance,
+  architecture, code quality, maintainability, error handling, resource
+  management, concurrency, database and transaction safety, standards compliance,
+  test coverage) and an optional Standards profile.
+- A preview that makes no API call: files, categories, profile, provider,
+  model, estimated input tokens, a cost only when a price is known, detected
+  secret kinds, omitted context and the exact data that would leave the machine.
+- Start requires the preview confirmation; an external endpoint always requires
+  an external-call confirmation, and a model not declared free additionally
+  requires an explicit charge acceptance. The rule is enforced in the backend.
+- A context builder that sends only the selected hunks with surrounding lines,
+  path, language and source metadata, bounded by file/batch/token limits and
+  reporting every omission instead of silently dropping it.
+- Best-effort secret detection: values are redacted before the prompt and before
+  storage and are never returned or logged; no completeness is claimed.
+- A fixed system message with file content inside a stripped
+  `<untrusted_diff>` block, so content cannot close the block or act as an
+  instruction. Model answers are parsed as JSON and never executed.
+- Structured findings with severity, category, path, line range, change set,
+  hunk, evidence, explanation, suggested fix, confidence, review model and time.
+  File and line references are validated and flagged as unverified when they do
+  not match the sent selection; malformed answers become warnings.
+- Async execution with progress events, cancellation, per-call timeout, bounded
+  retry for transient errors, and no model fallback on an auth or availability
+  error. A failed batch keeps earlier findings and marks the run partial.
+- Additive migration 014 adds providers, declared models, reviews, reviewed
+  files, findings and an append-only finding status audit. API keys live in the
+  operating-system keychain, never in SQLite; deleting a provider keeps history
+  readable.
+- Finding statuses (open, acknowledged, resolved, dismissed, false positive) are
+  the user's decision; `resolved` does not claim the code was fixed.
+- Staleness is derived at read time, so a restart cannot leave it wrong, and an
+  interrupted review is marked after a restart.
+- Provider management screen with local Ollama, OpenAI-compatible and OpenRouter
+  kinds, model list editing and refresh, keychain-backed key writing and a
+  confirmation before deletion.
+- Hand-over links from Activity History, Live Monitoring and Recovery into a
+  pre-filled review scope, and from a finding into the Recovery preview of its
+  change set. Nothing is applied automatically.
+- Design and safety contract: [docs/ai-review.md](docs/ai-review.md). Provider
+  and model capabilities: [docs/ai-provider-capabilities.md](docs/ai-provider-capabilities.md).
+  Scenario coverage: [docs/p3-14-coverage.md](docs/p3-14-coverage.md).
+
 #### Live Monitoring / AI Command Center
 
 - A dedicated Live Monitoring section (EN "Live Monitoring", TR "Canlı İzleme",
