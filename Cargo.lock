@@ -50,12 +50,14 @@ version = "0.1.0-alpha"
 dependencies = [
  "agentundo-ai",
  "agentundo-core",
+ "agentundo-diff",
  "agentundo-integrations",
  "agentundo-recovery",
  "agentundo-storage",
  "notify",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tauri",
  "tauri-build",
  "tauri-plugin-autostart",
@@ -91,6 +93,7 @@ name = "agentundo-diff"
 version = "0.1.0"
 dependencies = [
  "agentundo-core",
+ "serde",
 ]
 
 [[package]]

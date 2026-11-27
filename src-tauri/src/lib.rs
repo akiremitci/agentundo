@@ -18,6 +18,7 @@
 mod activity;
 mod commands;
 mod desktop;
+mod improvement;
 mod integration_runtime;
 mod live;
 mod monitor;
@@ -42,6 +43,19 @@ pub use commands::{
 pub use desktop::{
     desktop_set_locale, monitor_set_paused, monitor_set_watcher, monitor_status,
     startup_set_autostart, startup_status, DesktopState, StartupStatusDto,
+};
+pub use improvement::{
+    improvement_apply, improvement_apply_preview, improvement_cancel, improvement_change_apply,
+    improvement_change_plan, improvement_detail, improvement_history, improvement_preview,
+    improvement_proposal_status, improvement_start, ImprovementApplicationDto,
+    ImprovementApplyOutcomeDto, ImprovementApplyPreviewDto, ImprovementApplyPreviewFileDto,
+    ImprovementApplyRequestDto, ImprovementApplySelectionDto, ImprovementChangeApplyRequestDto,
+    ImprovementChangeFileDto, ImprovementChangeOutcomeDto, ImprovementChangePlanDto,
+    ImprovementChangePlanRequestDto, ImprovementDetailDto, ImprovementEstimateDto,
+    ImprovementEventDto, ImprovementFindingDto, ImprovementOmittedDto, ImprovementPreviewDto,
+    ImprovementPreviewFileDto, ImprovementProposalDto, ImprovementRequestDto, ImprovementSecretDto,
+    ImprovementService, ImprovementSessionDto, ImprovementStartRequestDto, ImprovementStartedDto,
+    ProposalStatusRequestDto,
 };
 pub use integration_runtime::{
     integration_set_enabled, integration_status, IntegrationAdapterDto,
@@ -102,11 +116,13 @@ pub fn run() {
         .manage(IntegrationService::new())
         .manage(LiveService::new())
         .manage(ReviewService::new())
+        .manage(ImprovementService::new())
         .setup(|app| {
             tray::setup(app.handle())?;
             desktop::initialise(app.handle());
             integration_runtime::initialise(app.handle());
             review::initialise(app.handle());
+            improvement::initialise(app.handle());
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -166,7 +182,17 @@ pub fn run() {
             review::ai_provider_save,
             review::ai_provider_delete,
             review::ai_provider_models_save,
-            review::ai_provider_refresh_models
+            review::ai_provider_refresh_models,
+            improvement::improvement_preview,
+            improvement::improvement_start,
+            improvement::improvement_cancel,
+            improvement::improvement_history,
+            improvement::improvement_detail,
+            improvement::improvement_proposal_status,
+            improvement::improvement_apply_preview,
+            improvement::improvement_apply,
+            improvement::improvement_change_plan,
+            improvement::improvement_change_apply
         ])
         .build(tauri::generate_context!())
         .expect("failed to build the AgentUndo desktop shell")

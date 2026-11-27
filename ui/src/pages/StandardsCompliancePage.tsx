@@ -8,6 +8,7 @@
  */
 
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { Link } from 'react-router-dom';
 
 import { useI18n } from '../i18n';
 import { ipc, isTauriRuntime } from '../ipc/client';
@@ -185,6 +186,21 @@ export function StandardsCompliancePage() {
                 </div>
             </div>
             <p className="section__description">{t('sections.standards.description')}</p>
+            <Link
+                className="review-button review-button--ghost"
+                to="/improvement"
+                state={
+                    selectedProjectId !== null
+                        ? {
+                              projectId: selectedProjectId,
+                              mode: 'direct',
+                              scope: { kind: 'project', value: '' },
+                          }
+                        : undefined
+                }
+            >
+                {t('improvement.openLink')}
+            </Link>
 
             {!isTauriRuntime() && (
                 <p className="recovery-note" role="note">

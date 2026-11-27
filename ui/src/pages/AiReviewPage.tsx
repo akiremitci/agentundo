@@ -1292,6 +1292,19 @@ export function AiReviewPage() {
                                         {t('review.recoveryLink')}
                                     </Link>
                                 )}
+                                <Link
+                                    className="review-button"
+                                    to="/improvement"
+                                    state={{
+                                        projectId: detail.review.projectId,
+                                        mode: 'finding',
+                                        findingIds: [selectedFinding.id],
+                                        reviewId: detail.review.id,
+                                        scope: { kind: 'project', value: '' },
+                                    }}
+                                >
+                                    {t('improvement.improveFinding')}
+                                </Link>
                             </section>
                             <DiffPanel
                                 diff={diff}

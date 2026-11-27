@@ -597,6 +597,9 @@ export function LiveMonitoringPage() {
                         {t('live.title')}
                     </h1>
                     <p className="section__description">{t('live.description')}</p>
+                    <Link className="review-button review-button--ghost" to="/improvement">
+                        {t('improvement.openLink')}
+                    </Link>
                 </div>
                 <div className="live-hero__actions">
                     <span className={streamPaused ? 'live-pill live-pill--paused' : 'live-pill'}>

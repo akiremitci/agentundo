@@ -89,6 +89,14 @@ describe('application shell', () => {
                 expect(
                     await screen.findByText('Register a project before reviewing agent changes.'),
                 ).toBeInTheDocument();
+            } else if (label === 'Code Improvement') {
+                // The improvement screen is real; without a project it explains
+                // the required first step instead of inventing a preview.
+                expect(
+                    await screen.findByText(
+                        'Register a project before improving agent changes.',
+                    ),
+                ).toBeInTheDocument();
             } else if (label === 'AI Providers') {
                 // The provider screen is real; the browser preview has no
                 // configured provider, so it shows the empty state.

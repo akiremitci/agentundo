@@ -533,3 +533,19 @@ P3-12 all move to P3-16. They are not marked as completed by P3-12.
 The P3-12 item P312-1 and P3-12 item P312-4, and the P3-13 items P313-1 through
 P313-4, remain open and unchanged. P311-1 through P311-4 and the P3-10 items
 also stay where they were. P3-14 does not mark any of them completed.
+
+## P3-15 close-out findings (recorded 2026-11-27)
+
+| ID | Severity | Status | Finding |
+| --- | --- | --- | --- |
+| P315-1 | MAJOR (process gap) | OPEN | No independent reviewer/subagent is available in this environment, so P3-15 is unaudited by a read-only reviewer and is **not** reported as independently reviewed. Exit: independent reviewer pass over the P3-15 range. |
+| P315-2 | MINOR | OPEN | Improvement generation is covered only by mock provider and fixture tests. No real hosted model or local Ollama run was performed; this shares the still-open P314-2. Exit: one permitted free-hosted run and one local Ollama run, reported separately from fixture suites. |
+| P315-3 | MINOR | OPEN | The packaged improvement screen could not be exercised at the window level (`screencapture`/`System Events` are denied), so no screenshot or click-through exists. Exit: packaged-window click-through with screen-recording and accessibility permission. |
+| P315-4 | MINOR | OPEN | Apply, undo and redo are verified against a real temporary macOS filesystem through the recovery engine, but not by a click-through in the packaged app. The engine path and byte preservation are proven; the packaged runtime path is not. Exit: packaged macOS apply/undo/redo run with recorded evidence. |
+| P315-5 | NIT | OPEN | New files, deletions and renames are not offered because the current safe apply path only replaces exact existing text. Exit: add explicit, separately confirmed support through the recovery engine. |
+| P315-6 | NIT | OPEN | Cost stays `null` for improvements because no reliable price source exists (`P314-5`); the preview says so instead of showing zero. Exit: same as P314-5. |
+
+### Carried forward to P3-16 (not closed by P3-15)
+
+P311-1 through P311-4, P312-1, P312-4, P313-1 through P313-4 and P314-1 through
+P314-6 remain open and unchanged. P3-15 does not mark any earlier item completed.

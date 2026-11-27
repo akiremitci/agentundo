@@ -31,6 +31,7 @@ pub mod database;
 pub mod error;
 pub mod event_sink;
 pub mod hierarchy;
+pub mod improvement;
 pub mod integration_repository;
 pub mod live;
 pub mod migrations;
@@ -51,6 +52,12 @@ pub use ai_review::{
 pub use app_settings::SqliteSettingsRepository;
 pub use change_repository::{
     OperationAttribution, OperationModelRecord, SessionTrackingRecord, SqliteChangeRepository,
+};
+pub use improvement::{
+    ApplicationFileRecord, ApplicationRecord, ImprovementSessionRecord, NewApplication,
+    NewApplicationFile, NewImprovementSession, NewProposal, ProposalRecord,
+    ProposalStatusEventRecord, SqliteImprovementRepository, APPLICATION_STATUSES,
+    IMPROVEMENT_CATEGORIES, IMPROVEMENT_STATUSES, PROPOSAL_STATUSES, RISK_LEVELS,
 };
 pub use integration_repository::{
     AdapterStatusRecord, AgentRecord, ChangeSetAttribution, IngestRequest, InstanceRecord,

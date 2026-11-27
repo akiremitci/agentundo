@@ -302,6 +302,125 @@ pub fn apply_single_hunk_unsafe(
     Ok(join_lines(&lines))
 }
 
+/// A text hunk produced by a language model or a text editor.
+///
+/// Lines are stored without their terminator. Applying a text hunk is exact:
+/// the removed lines and the surrounding context must occur once, and only
+/// then is the removed block replaced. This keeps a model proposal from
+/// landing at a guessed location.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TextHunk {
+    /// Exact current lines the hunk replaces.
+    pub removed: Vec<String>,
+    /// Lines that replace them.
+    pub added: Vec<String>,
+    /// Unchanged lines before the replaced block.
+    pub context_before: Vec<String>,
+    /// Unchanged lines after the replaced block.
+    pub context_after: Vec<String>,
+}
+
+/// Applies text hunks to UTF-8 content with exact, unique anchoring.
+///
+/// Every hunk must have exactly one location; an ambiguous or missing anchor,
+/// an empty hunk or two overlapping hunks reject the whole patch before any
+/// content is produced. A file without a trailing newline keeps that property,
+/// and a file that ends with a newline stays that way.
+pub fn apply_text_hunks(content: &str, hunks: &[TextHunk]) -> DiffResult<String> {
+    if hunks.is_empty() {
+        return Err(DiffError::InvalidHunk {
+            message: "a text patch must contain at least one hunk".to_string(),
+        });
+    }
+    let ends_with_newline = content.ends_with('\n');
+    let mut lines: Vec<String> = content.split('\n').map(ToString::to_string).collect();
+    if ends_with_newline {
+        // `split` yields a trailing empty entry for the final terminator.
+        lines.pop();
+    }
+
+    let mut located: Vec<(usize, usize, &TextHunk)> = Vec::with_capacity(hunks.len());
+    for hunk in hunks {
+        if hunk.removed.is_empty()
+            && hunk.added.is_empty()
+            && hunk.context_before.is_empty()
+            && hunk.context_after.is_empty()
+        {
+            return Err(DiffError::InvalidHunk {
+                message: "an empty hunk cannot be anchored".to_string(),
+            });
+        }
+        if hunk.removed.is_empty()
+            && hunk.context_before.is_empty()
+            && hunk.context_after.is_empty()
+        {
+            return Err(DiffError::InvalidHunk {
+                message: "a pure insertion needs at least one context line".to_string(),
+            });
+        }
+        let block_len = hunk.context_before.len() + hunk.removed.len() + hunk.context_after.len();
+        let mut found: Option<usize> = None;
+        let mut matches = 0usize;
+        if block_len <= lines.len() {
+            for start in 0..=lines.len() - block_len {
+                let block = &lines[start..start + block_len];
+                let expected_removed = &block
+                    [hunk.context_before.len()..hunk.context_before.len() + hunk.removed.len()];
+                if block[..hunk.context_before.len()] != hunk.context_before[..]
+                    || expected_removed != &hunk.removed[..]
+                    || block[hunk.context_before.len() + hunk.removed.len()..]
+                        != hunk.context_after[..]
+                {
+                    continue;
+                }
+                matches += 1;
+                if found.is_none() {
+                    found = Some(start + hunk.context_before.len());
+                }
+            }
+        }
+        match (matches, found) {
+            (0, _) => {
+                return Err(DiffError::ContextMismatch {
+                    message: "the removed lines are not present exactly once".to_string(),
+                })
+            }
+            (1, Some(position)) => {
+                located.push((position, position + hunk.removed.len(), hunk));
+            }
+            _ => {
+                return Err(DiffError::Conflict {
+                    message: "the hunk has more than one possible location".to_string(),
+                })
+            }
+        }
+    }
+
+    located.sort_by_key(|(start, end, _)| (*start, *end));
+    for pair in located.windows(2) {
+        let (_, left_end, _) = pair[0];
+        let (right_start, _, _) = pair[1];
+        if left_end > right_start || left_end == right_start && pair[0].0 == pair[1].0 {
+            return Err(DiffError::Conflict {
+                message: "two hunks overlap".to_string(),
+            });
+        }
+    }
+
+    for (start, end, hunk) in located.into_iter().rev() {
+        lines.splice(start..end, hunk.added.iter().cloned());
+    }
+
+    let mut result = lines.join("\n");
+    if ends_with_newline {
+        result.push('\n');
+    } else if result.ends_with('\n') {
+        result.pop();
+    }
+    Ok(result)
+}
+
 /// Whether a hunk can be applied to drifted content without guessing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HunkApplicability {

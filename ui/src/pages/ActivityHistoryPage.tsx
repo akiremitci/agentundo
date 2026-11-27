@@ -381,6 +381,21 @@ export function ActivityHistoryPage() {
                 {t('sections.activity.title')}
             </h1>
             <p className="section__description">{t('sections.activity.description')}</p>
+            <Link
+                className="review-button review-button--ghost"
+                to="/improvement"
+                state={
+                    filters.projectId !== 0
+                        ? {
+                              projectId: filters.projectId,
+                              mode: 'direct',
+                              scope: { kind: 'project', value: '' },
+                          }
+                        : undefined
+                }
+            >
+                {t('improvement.openLink')}
+            </Link>
 
             {!isTauriRuntime() && (
                 <p className="recovery-note" role="note">

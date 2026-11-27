@@ -98,7 +98,16 @@ Nothing is in progress. The next phase starts from the first remaining item.
    scenarios are mapped to tests in `docs/p3-14-coverage.md`. Real provider runs
    (P314-2), the packaged click-through (P314-3) and the independent review
    (P314-1) remain open.
-5. **P3-15 — Code Improvement.**
+5. **P3-15 — Code Improvement (implemented).** Turns recorded changes and
+   optional AI Review findings into reviewed proposals: two modes, fourteen
+   categories, the full scope vocabulary, a no-API-call preview with consent,
+   async generation, strict proposal validation, safe application through the
+   recovery engine, a separately recorded AgentUndo change set, improvement
+   undo/redo, persistent history (migration 015), and Live Monitoring events.
+   Architecture is in `docs/code-improvement.md`, the apply/Recovery contract in
+   `docs/improvement-apply-recovery.md`, and the 35 scenarios in
+   `docs/p3-15-coverage.md`. Real provider runs (P314-2), packaged click-through
+   (P315-3) and independent review (P315-1) remain open.
 6. **P3-16 — Multi-tool real-world E2E and security validation.** The same
    project edited by several tools, parallel agents, a model switch inside one
    agent, a model reached through a router, and conflicting selective undo/redo,
@@ -129,6 +138,9 @@ as documented limitations by the user.
   service (`P314-2`); mocked adapter tests are not real-provider evidence.
 - Independent reviewer pass over P3-14 (`P314-1`) and a packaged-window
   click-through of the review and provider screens (`P314-3`).
+- Independent reviewer pass over P3-15 (`P315-1`), a packaged-window
+  click-through of the improvement screen (`P315-3`) and real-provider evidence
+  for improvement generation, which shares the still-open `P314-2`.
 
 ## Notes
 

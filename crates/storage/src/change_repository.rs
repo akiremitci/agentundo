@@ -140,7 +140,7 @@ const MAX_FILE_MODE: u32 = 0o7777;
 /// these values being stable, and the two columns are intentionally identical:
 /// an operation's kind and its source both describe who acted (an agent, the
 /// user or the CLI).
-const OPERATION_VOCABULARY: &[&str] = &["agent", "user", "cli", "watcher"];
+const OPERATION_VOCABULARY: &[&str] = &["agent", "user", "cli", "watcher", "code_improvement"];
 
 /// SQLite-backed repository for sessions, operations and change sets.
 ///
