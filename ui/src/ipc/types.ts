@@ -46,6 +46,9 @@ export const IPC_COMMANDS = {
     // Tool integrations (P3-11)
     integrationStatus: 'integration_status',
     integrationSetEnabled: 'integration_set_enabled',
+    // Live monitoring (P3-13)
+    liveSnapshot: 'live_snapshot',
+    liveEvents: 'live_events',
 } as const;
 
 /** Union of every exposed IPC command name. */
@@ -988,4 +991,238 @@ export interface StartupStatusDto {
     autostartSupported: boolean;
     /** Diagnostic message when the OS check itself failed. */
     message: string | null;
+}
+
+/** Time window offered by the Live Monitoring screen. */
+export type LiveWindowKey = '5m' | '15m' | '30m' | '1h' | 'today' | 'session';
+
+/** Identity narrowing shared by the snapshot and the event stream. */
+export interface LiveFilterDto {
+    /** Effective tool key; `unknown` selects unreported tools. */
+    tool?: string;
+    /** Effective tool instance key; an empty string selects "no instance". */
+    instance?: string;
+    /** Effective agent id; a negative id selects unreported agents. */
+    agentId?: number;
+    /** Effective agent name; `unknown` selects unreported agents. */
+    agent?: string;
+    /** Effective provider; `unknown` selects unreported providers. */
+    provider?: string;
+    /** Effective model; `unknown` selects unreported models. */
+    model?: string;
+    /** Effective router; `unknown` selects unreported routers. */
+    router?: string;
+    /** Session id. */
+    session?: number;
+    /** Task reference. */
+    task?: string;
+}
+
+/** Request of one live snapshot. */
+export interface LiveSnapshotRequestDto {
+    projectId: number | null;
+    fromMs: number;
+    toMs: number;
+    bucketMs: number;
+    activeWindowMs?: number;
+    filter: LiveFilterDto;
+}
+
+/** Token usage counters. `supported` is false when no segment reported usage. */
+export interface LiveTokenUsageDto {
+    input: number;
+    output: number;
+    reportingSegments: number;
+    supported: boolean;
+}
+
+/** Counters of one live window. */
+export interface LiveCountsDto {
+    monitoredProjects: number;
+    detectedTools: number;
+    connectedTools: number;
+    activeTools: number;
+    activeAgents: number;
+    activeSubagents: number;
+    activeModels: number;
+    activeSessions: number;
+    activeTasks: number;
+    changedFiles: number;
+    recordedOperations: number;
+    changeSets: number;
+    linesAdded: number;
+    linesRemoved: number;
+    incompleteLineStats: number;
+    modelSwitches: number;
+    recoveryConflicts: number;
+    recoveryApplied: number;
+    tokenUsage: LiveTokenUsageDto;
+}
+
+/** One agent card. */
+export interface LiveAgentDto {
+    projectId: number;
+    tool: string | null;
+    toolDisplay: string | null;
+    instance: string | null;
+    agentId: number | null;
+    agentName: string | null;
+    agentKind: string | null;
+    parentAgentId: number | null;
+    sessionId: number;
+    parentSessionId: number | null;
+    taskRef: string | null;
+    segmentId: number;
+    ordinal: number;
+    router: string | null;
+    provider: string | null;
+    model: string | null;
+    requestedModel: string | null;
+    runState: string | null;
+    state: string;
+    startedAt: number;
+    endedAt: number | null;
+    lastObservedAt: number | null;
+    sessionStartedAt: number;
+    durationMs: number;
+    changeSets: number;
+    changedFiles: number;
+    insertions: number;
+    deletions: number;
+    tokensInput: number;
+    tokensOutput: number;
+    active: boolean;
+}
+
+/** One bucket of the activity series. */
+export interface LiveBucketDto {
+    startMs: number;
+    changeSets: number;
+    changedFiles: number;
+    insertions: number;
+    deletions: number;
+    operations: number;
+    tokensInput: number;
+    tokensOutput: number;
+}
+
+/** One distribution row. */
+export interface LiveDistributionDto {
+    key: string;
+    label: string;
+    changeSets: number;
+    operations: number;
+    changedFiles: number;
+    insertions: number;
+    deletions: number;
+    tokensInput: number;
+    tokensOutput: number;
+}
+
+/** One model switch of an agent. */
+export interface LiveModelSwitchDto {
+    projectId: number;
+    tool: string | null;
+    agentId: number | null;
+    agentName: string | null;
+    sessionId: number;
+    segmentId: number;
+    fromProvider: string | null;
+    fromModel: string | null;
+    toProvider: string | null;
+    toModel: string | null;
+    atMs: number;
+}
+
+/** One capability row of an adapter health entry. */
+export interface LiveCapabilityDto {
+    capability: string;
+    status: IntegrationCapabilityStatus;
+    mechanism: string | null;
+}
+
+/** One adapter health row. */
+export interface LiveAdapterHealthDto {
+    tool: string;
+    displayName: string;
+    installed: boolean;
+    enabled: boolean;
+    status: 'connected' | 'disconnected' | 'error' | 'detected';
+    support: 'full' | 'partial' | 'detection_only';
+    lastEventAt: number | null;
+    lastError: string | null;
+    note: string | null;
+    capabilities: readonly LiveCapabilityDto[];
+}
+
+/** Watcher and adapter health. */
+export interface LiveHealthDto {
+    watcherState: string;
+    watcherEnabled: boolean;
+    watcherRunning: boolean;
+    watchedProjects: number;
+    lastRecordedAt: string | null;
+    lastError: string | null;
+    monitoredProjects: number;
+    adapters: readonly LiveAdapterHealthDto[];
+    lastSuccessfulPoll: number | null;
+    lastEventAt: number | null;
+    pollingIntervalMs: number;
+    paused: boolean;
+    pendingEvents: number | null;
+    limitations: readonly string[];
+}
+
+/** Complete live snapshot. */
+export interface LiveSnapshotDto {
+    generatedAt: number;
+    fromMs: number;
+    toMs: number;
+    bucketMs: number;
+    counts: LiveCountsDto;
+    agents: readonly LiveAgentDto[];
+    series: readonly LiveBucketDto[];
+    tools: readonly LiveDistributionDto[];
+    agentDistribution: readonly LiveDistributionDto[];
+    modelDistribution: readonly LiveDistributionDto[];
+    modelSwitches: readonly LiveModelSwitchDto[];
+    health: LiveHealthDto;
+}
+
+/** One event of the live stream. */
+export interface LiveEventDto {
+    id: number;
+    key: string;
+    kind: string;
+    projectId: number;
+    tool: string | null;
+    agent: string | null;
+    provider: string | null;
+    model: string | null;
+    router: string | null;
+    sessionId: number | null;
+    changeSetId: number | null;
+    agentId: number | null;
+    segmentId: number | null;
+    at: number;
+    observedAt: number;
+    severity: 'info' | 'warning' | 'error';
+    message: string | null;
+    source: 'recorded' | 'live';
+}
+
+/** Request of the live event stream. */
+export interface LiveEventsRequestDto {
+    projectId: number | null;
+    fromMs: number | null;
+    toMs: number | null;
+    filter: LiveFilterDto;
+    eventTypes: readonly string[];
+    limit: number;
+}
+
+/** Result of the live event stream. */
+export interface LiveEventsPageDto {
+    generatedAt: number;
+    events: readonly LiveEventDto[];
 }

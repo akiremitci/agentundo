@@ -20,6 +20,10 @@ import {
     type DuplicateProfileRequestDto,
     type IpcCommand,
     type IntegrationAdapterDto,
+    type LiveEventsPageDto,
+    type LiveEventsRequestDto,
+    type LiveSnapshotDto,
+    type LiveSnapshotRequestDto,
     type ListProfilesResponseDto,
     type MonitorStatusDto,
     type ProjectRemovalSummary,
@@ -181,6 +185,57 @@ export const BROWSER_PREVIEW_APPLY_OUTCOME: RecoveryApplyOutcomeDto = {
 
 /** Adapter list served outside the desktop shell: no adapters are attached. */
 export const BROWSER_PREVIEW_INTEGRATIONS: readonly IntegrationAdapterDto[] = [];
+
+/** Live snapshot served outside the desktop shell: no recorded telemetry. */
+export const BROWSER_PREVIEW_LIVE: LiveSnapshotDto = {
+    generatedAt: 0,
+    fromMs: 0,
+    toMs: 0,
+    bucketMs: 60_000,
+    counts: {
+        monitoredProjects: 0,
+        detectedTools: 0,
+        connectedTools: 0,
+        activeTools: 0,
+        activeAgents: 0,
+        activeSubagents: 0,
+        activeModels: 0,
+        activeSessions: 0,
+        activeTasks: 0,
+        changedFiles: 0,
+        recordedOperations: 0,
+        changeSets: 0,
+        linesAdded: 0,
+        linesRemoved: 0,
+        incompleteLineStats: 0,
+        modelSwitches: 0,
+        recoveryConflicts: 0,
+        recoveryApplied: 0,
+        tokenUsage: { input: 0, output: 0, reportingSegments: 0, supported: false },
+    },
+    agents: [],
+    series: [],
+    tools: [],
+    agentDistribution: [],
+    modelDistribution: [],
+    modelSwitches: [],
+    health: {
+        watcherState: 'active',
+        watcherEnabled: false,
+        watcherRunning: false,
+        watchedProjects: 0,
+        lastRecordedAt: null,
+        lastError: null,
+        monitoredProjects: 0,
+        adapters: [],
+        lastSuccessfulPoll: null,
+        lastEventAt: null,
+        pollingIntervalMs: 5_000,
+        paused: false,
+        pendingEvents: null,
+        limitations: [],
+    },
+};
 
 /** Monitor status served outside the desktop shell: nothing is monitored. */
 export const BROWSER_PREVIEW_MONITOR: MonitorStatusDto = {
@@ -552,6 +607,24 @@ export const ipc = {
             IPC_COMMANDS.integrationSetEnabled,
             () => refuseDesktopWrite(IPC_COMMANDS.integrationSetEnabled),
             { tool, enabled },
+        );
+    },
+
+    /** Reads one bounded live monitoring snapshot. */
+    liveSnapshot(request: LiveSnapshotRequestDto): Promise<LiveSnapshotDto> {
+        return invokeCommand(
+            IPC_COMMANDS.liveSnapshot,
+            () => BROWSER_PREVIEW_LIVE,
+            { request },
+        );
+    },
+
+    /** Reads the recent live event stream. */
+    liveEvents(request: LiveEventsRequestDto): Promise<LiveEventsPageDto> {
+        return invokeCommand(
+            IPC_COMMANDS.liveEvents,
+            () => ({ generatedAt: 0, events: [] }),
+            { request },
         );
     },
 

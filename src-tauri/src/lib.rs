@@ -19,6 +19,7 @@ mod activity;
 mod commands;
 mod desktop;
 mod integration_runtime;
+mod live;
 mod monitor;
 mod recovery;
 mod state;
@@ -44,6 +45,12 @@ pub use desktop::{
 pub use integration_runtime::{
     integration_set_enabled, integration_status, IntegrationAdapterDto,
     IntegrationCapabilityRowDto, IntegrationLiveEvent, IntegrationService,
+};
+pub use live::{
+    live_events, live_snapshot, LiveAdapterHealthDto, LiveAgentDto, LiveBucketDto,
+    LiveCapabilityDto, LiveCountsDto, LiveDistributionDto, LiveEventDto, LiveEventsPageDto,
+    LiveEventsRequestDto, LiveFilterDto, LiveHealthDto, LiveModelSwitchDto, LiveService,
+    LiveSnapshotDto, LiveSnapshotRequestDto, LiveTokenUsageDto,
 };
 pub use monitor::{Monitor, MonitorStatus};
 pub use recovery::{
@@ -81,6 +88,7 @@ pub fn run() {
         .manage(Monitor::new())
         .manage(DesktopState::new())
         .manage(IntegrationService::new())
+        .manage(LiveService::new())
         .setup(|app| {
             tray::setup(app.handle())?;
             desktop::initialise(app.handle());
@@ -128,7 +136,9 @@ pub fn run() {
             desktop::startup_set_autostart,
             desktop::desktop_set_locale,
             integration_runtime::integration_status,
-            integration_runtime::integration_set_enabled
+            integration_runtime::integration_set_enabled,
+            live::live_snapshot,
+            live::live_events
         ])
         .build(tauri::generate_context!())
         .expect("failed to build the AgentUndo desktop shell")

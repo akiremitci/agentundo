@@ -507,3 +507,12 @@ The P3-11 items P311-1 through P311-4 remain open and unchanged. The 5-second
 watcher polling interval, the missing OpenCode live end-to-end run, the
 unverified router attribution and the missing independent audit of P3-8 through
 P3-12 all move to P3-16. They are not marked as completed by P3-12.
+
+## P3-13 close-out findings (recorded 2026-11-27)
+
+| ID | Severity | Status | Finding |
+| --- | --- | --- | --- |
+| P313-1 | MAJOR (process gap) | OPEN | No independent reviewer is available in this environment, so P3-13 is unaudited by a read-only reviewer and is **not** reported as independently reviewed. Exit: independent reviewer pass over the P3-13 range. |
+| P313-2 | MINOR | OPEN | The packaged app was launched and its window verified through `CGWindowListCopyWindowInfo`, but `screencapture` is denied screen-recording permission and the window content is not exposed to `System Events`. No screenshot or click-through exists for the Live Monitoring screen. Exit: run the packaged-window click-through with screen-recording and accessibility permission. |
+| P313-3 | MINOR | OPEN | No CPU/RAM measurement was recorded for the open and hidden window. AgentUndo does not sample its own process in this build, and external tool usage cannot be attributed, so the screen shows no estimate. Exit: add process-level sampling or measure with an external profiler and report both states. |
+| P313-4 | NIT | OPEN | The "current session" window falls back to the last hour when no session start is known. This is visible in the scope note only indirectly. Exit: state the fallback in the empty state or the window selector. |

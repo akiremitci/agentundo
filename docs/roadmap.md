@@ -79,10 +79,14 @@ Nothing is in progress. The next phase starts from the first remaining item.
    documented in `docs/recovery-hierarchy.md`; the 21 mandatory scenarios are
    mapped to tests in `docs/p3-12-coverage.md`. Independent review (P312-1) and a
    live packaged-window click-through (P312-4) remain open.
-3. **P3-13 — Live Monitoring / AI Command Center.** Real-time counters, active
-   agent cards, activity graphs, tool/agent/model distribution, live event
-   stream, full-screen mode and theme support. The screen animates only while
-   visible; backend monitoring continues when the window is hidden.
+3. **P3-13 — Live Monitoring / AI Command Center (implemented).** Real-time
+   counters, active agent cards, activity graphs, tool/agent/model distribution,
+   live event stream, full-screen mode and theme support. The screen animates
+   only while visible; backend monitoring continues when the window is hidden.
+   The data contract, honest capability rules and recovery hand-over are
+   documented in `docs/live-monitoring.md`; the 22 scenarios are mapped to tests
+   in `docs/p3-13-coverage.md`. The packaged click-through and the independent
+   review remain open.
 4. **P3-14 — AI Review.**
 5. **P3-15 — Code Improvement.**
 6. **P3-16 — Multi-tool real-world E2E and security validation.** The same

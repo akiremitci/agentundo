@@ -16,6 +16,7 @@ import { App } from './App';
 /** Section labels in sidebar order. */
 const SECTION_LABELS = [
     'Dashboard',
+    'Live Monitoring',
     'Projects',
     'Activity History',
     'Recovery',
@@ -27,13 +28,13 @@ const SECTION_LABELS = [
 ];
 
 describe('application shell', () => {
-    it('renders the nine section links and the dashboard overview', async () => {
+    it('renders the ten section links and the dashboard overview', async () => {
         render(<App />);
 
         const nav = screen.getByRole('navigation', { name: 'Main navigation' });
         const links = within(nav).getAllByRole('link');
 
-        expect(links).toHaveLength(9);
+        expect(links).toHaveLength(10);
         expect(links.map((link) => link.textContent)).toEqual(
             SECTION_LABELS.map((label, index) => `${String(index + 1).padStart(2, '0')}${label}`),
         );
@@ -51,7 +52,14 @@ describe('application shell', () => {
 
         for (const label of SECTION_LABELS) {
             await user.click(screen.getByRole('link', { name: label }));
-            expect(screen.getByRole('heading', { level: 1, name: label })).toBeInTheDocument();
+            const heading = label === 'Live Monitoring' ? 'AI Command Center' : label;
+            expect(screen.getByRole('heading', { level: 1, name: heading })).toBeInTheDocument();
+            if (label === 'Live Monitoring') {
+                expect(
+                    await screen.findByText('Nothing is being monitored yet'),
+                ).toBeInTheDocument();
+                continue;
+            }
             if (label === 'Dashboard' || label === 'Recovery' || label === 'Projects') {
                 // All three read the registry, which is empty in the browser
                 // preview, so each shows its empty state.

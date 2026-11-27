@@ -12,6 +12,7 @@ import type { TranslationKey } from './i18n';
 /** Stable identifiers of the nine areas of the application. */
 export type SectionId =
     | 'dashboard'
+    | 'live'
     | 'projects'
     | 'activity'
     | 'recovery'
@@ -38,6 +39,7 @@ export interface SectionMeta {
 /** Display order of the sidebar, which mirrors the product navigation order. */
 export const SECTION_ORDER: readonly SectionId[] = [
     'dashboard',
+    'live',
     'projects',
     'activity',
     'recovery',
@@ -59,6 +61,13 @@ export const SECTIONS: Readonly<Record<SectionId, SectionMeta>> = {
         labelKey: 'nav.dashboard',
         titleKey: 'sections.dashboard.title',
         descriptionKey: 'sections.dashboard.description',
+    },
+    live: {
+        id: 'live',
+        path: '/live',
+        labelKey: 'nav.live',
+        titleKey: 'sections.live.title',
+        descriptionKey: 'sections.live.description',
     },
     projects: {
         id: 'projects',
