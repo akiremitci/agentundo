@@ -614,7 +614,13 @@ fn adapter_health(
 
 fn agent_state(active: bool, run_state: Option<&str>, ended: bool) -> String {
     if ended {
-        return "completed".to_string();
+        // A segment that ended with a reported failure is an error, not a
+        // completion; only an explicit error report may say so.
+        return if run_state == Some("error") {
+            "error".to_string()
+        } else {
+            "completed".to_string()
+        };
     }
     if active {
         return run_state.unwrap_or("working").to_string();
@@ -986,6 +992,7 @@ fn live_limitations() -> Vec<String> {
             .to_string(),
         "The requested model is not reported separately from the recorded model.".to_string(),
         "Agent run states appear only when an adapter reported them; otherwise the card shows the last observed activity.".to_string(),
+        "Active counters describe the most recent 200 overlapping execution segments per project.".to_string(),
     ]
 }
 
@@ -1195,5 +1202,6 @@ mod tests {
         assert_eq!(agent_state(false, Some("testing"), false), "last_observed");
         assert_eq!(agent_state(true, Some("testing"), false), "testing");
         assert_eq!(agent_state(true, Some("working"), true), "completed");
+        assert_eq!(agent_state(false, Some("error"), true), "error");
     }
 }
