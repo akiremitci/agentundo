@@ -444,6 +444,10 @@ pub enum ProviderRegistryError {
 /// Ollama HTTP API provider implementation.
 pub mod ollama;
 
+/// OpenAI-compatible and OpenRouter chat completion provider.
+pub mod openai;
+pub use openai::{OpenAiCompatibleProvider, OpenAiKind, DEFAULT_REQUEST_TIMEOUT};
+
 #[cfg(test)]
 mod tests {
     use super::*;
