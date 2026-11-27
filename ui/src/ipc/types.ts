@@ -64,6 +64,17 @@ export const IPC_COMMANDS = {
     providerDelete: 'ai_provider_delete',
     providerModelsSave: 'ai_provider_models_save',
     providerRefreshModels: 'ai_provider_refresh_models',
+    // Code improvement (P3-15)
+    improvementPreview: 'improvement_preview',
+    improvementStart: 'improvement_start',
+    improvementCancel: 'improvement_cancel',
+    improvementHistory: 'improvement_history',
+    improvementDetail: 'improvement_detail',
+    improvementProposalStatus: 'improvement_proposal_status',
+    improvementApplyPreview: 'improvement_apply_preview',
+    improvementApply: 'improvement_apply',
+    improvementChangePlan: 'improvement_change_plan',
+    improvementChangeApply: 'improvement_change_apply',
 } as const;
 
 /** Union of every exposed IPC command name. */

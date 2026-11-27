@@ -61,6 +61,23 @@ import {
     type StorageInfoDto,
     type UpdateProfileRequestDto,
 } from './types';
+import type {
+    ImprovementApplyOutcomeDto,
+    ImprovementApplyPreviewDto,
+    ImprovementApplyRequestDto,
+    ImprovementChangeApplyRequestDto,
+    ImprovementChangeOutcomeDto,
+    ImprovementChangePlanDto,
+    ImprovementChangePlanRequestDto,
+    ImprovementDetailDto,
+    ImprovementPreviewDto,
+    ImprovementProposalDto,
+    ImprovementRequestDto,
+    ImprovementSessionDto,
+    ImprovementStartRequestDto,
+    ImprovementStartedDto,
+    ProposalStatusRequestDto,
+} from './improvement';
 
 /** Thrown when an IPC command fails inside the desktop shell. */
 export class IpcError extends Error {
@@ -794,6 +811,136 @@ export const ipc = {
             IPC_COMMANDS.providerRefreshModels,
             () => refuseRegistryWrite(IPC_COMMANDS.providerRefreshModels),
             { providerId },
+        );
+    },
+
+    /**
+     * Builds an improvement preview without calling a model.
+     *
+     * The preview resolves the scope against recorded changes, so a browser
+     * preview refuses instead of inventing a file list the backend never built.
+     */
+    improvementPreview(request: ImprovementRequestDto): Promise<ImprovementPreviewDto> {
+        return invokeCommand(
+            IPC_COMMANDS.improvementPreview,
+            () =>
+                refusePreviewRead(
+                    IPC_COMMANDS.improvementPreview,
+                    'Open the screen in the desktop shell to preview an improvement.',
+                ),
+            { request },
+        );
+    },
+
+    /** Starts an improvement after the preview was confirmed. */
+    improvementStart(
+        request: ImprovementStartRequestDto,
+    ): Promise<ImprovementStartedDto> {
+        return invokeCommand(
+            IPC_COMMANDS.improvementStart,
+            () =>
+                refusePreviewRead(
+                    IPC_COMMANDS.improvementStart,
+                    'Open the screen in the desktop shell to start an improvement.',
+                ),
+            { request },
+        );
+    },
+
+    /** Cancels a running improvement and returns whether it was still running. */
+    improvementCancel(sessionId: number): Promise<boolean> {
+        return invokeCommand<boolean>(
+            IPC_COMMANDS.improvementCancel,
+            () => false,
+            { sessionId },
+        );
+    },
+
+    /** Reads the stored improvement history of one project. */
+    improvementHistory(
+        projectId: number,
+        limit = 50,
+    ): Promise<readonly ImprovementSessionDto[]> {
+        return invokeCommand<readonly ImprovementSessionDto[]>(
+            IPC_COMMANDS.improvementHistory,
+            () => [],
+            { projectId, limit },
+        );
+    },
+
+    /** Reads one stored improvement with its proposals and applications. */
+    improvementDetail(sessionId: number): Promise<ImprovementDetailDto> {
+        return invokeCommand(
+            IPC_COMMANDS.improvementDetail,
+            () =>
+                refusePreviewRead(
+                    IPC_COMMANDS.improvementDetail,
+                    'Open the screen in the desktop shell to read an improvement.',
+                ),
+            { sessionId },
+        );
+    },
+
+    /** Records the user's decision on one proposal. */
+    improvementProposalStatus(
+        request: ProposalStatusRequestDto,
+    ): Promise<ImprovementProposalDto> {
+        return invokeCommand(
+            IPC_COMMANDS.improvementProposalStatus,
+            () => refuseRegistryWrite(IPC_COMMANDS.improvementProposalStatus),
+            { request },
+        );
+    },
+
+    /** Previews the exact files an apply selection writes; nothing is written. */
+    improvementApplyPreview(
+        request: ImprovementApplyRequestDto,
+    ): Promise<ImprovementApplyPreviewDto> {
+        return invokeCommand(
+            IPC_COMMANDS.improvementApplyPreview,
+            () =>
+                refusePreviewRead(
+                    IPC_COMMANDS.improvementApplyPreview,
+                    'Open the screen in the desktop shell to preview an application.',
+                ),
+            { request },
+        );
+    },
+
+    /** Applies a reviewed proposal selection. */
+    improvementApply(
+        request: ImprovementApplyRequestDto,
+    ): Promise<ImprovementApplyOutcomeDto> {
+        return invokeCommand(
+            IPC_COMMANDS.improvementApply,
+            () => refuseRegistryWrite(IPC_COMMANDS.improvementApply),
+            { request },
+        );
+    },
+
+    /** Plans an undo or redo of one applied improvement. */
+    improvementChangePlan(
+        request: ImprovementChangePlanRequestDto,
+    ): Promise<ImprovementChangePlanDto> {
+        return invokeCommand(
+            IPC_COMMANDS.improvementChangePlan,
+            () =>
+                refusePreviewRead(
+                    IPC_COMMANDS.improvementChangePlan,
+                    'Open the screen in the desktop shell to plan an undo.',
+                ),
+            { request },
+        );
+    },
+
+    /** Applies a reviewed improvement undo or redo. */
+    improvementChangeApply(
+        request: ImprovementChangeApplyRequestDto,
+    ): Promise<ImprovementChangeOutcomeDto> {
+        return invokeCommand(
+            IPC_COMMANDS.improvementChangeApply,
+            () => refuseRegistryWrite(IPC_COMMANDS.improvementChangeApply),
+            { request },
         );
     },
 

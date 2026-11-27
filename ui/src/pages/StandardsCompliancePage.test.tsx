@@ -9,6 +9,7 @@
 
 import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { MemoryRouter } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { NEUTRAL_PROFILE_ID } from '../components/StandardsProfiles';
@@ -141,9 +142,11 @@ function deferred<T>() {
 
 function renderPage() {
     return render(
-        <I18nProvider initialLocale="en">
-            <StandardsCompliancePage />
-        </I18nProvider>,
+        <MemoryRouter>
+            <I18nProvider initialLocale="en">
+                <StandardsCompliancePage />
+            </I18nProvider>
+        </MemoryRouter>,
     );
 }
 

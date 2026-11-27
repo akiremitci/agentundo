@@ -628,6 +628,17 @@ export function RecoveryPage() {
                 {t('sections.recovery.title')}
             </h1>
             <p className="section__description">{t('sections.recovery.description')}</p>
+            <Link
+                className="recovery-button recovery-button--ghost"
+                to="/improvement"
+                state={
+                    projectId !== null
+                        ? { projectId, mode: 'direct', scope: { kind: 'project', value: '' } }
+                        : undefined
+                }
+            >
+                {t('improvement.openLink')}
+            </Link>
 
             {!isTauriRuntime() && (
                 <p className="recovery-note" role="note">
