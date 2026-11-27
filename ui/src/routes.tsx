@@ -15,6 +15,7 @@ import { AiProvidersPage } from './pages/AiProvidersPage';
 import { AiReviewPage } from './pages/AiReviewPage';
 import { CodeImprovementPage } from './pages/CodeImprovementPage';
 import { DashboardPage } from './pages/DashboardPage';
+import { LiveMonitoringPage } from './pages/LiveMonitoringPage';
 import { ProjectsPage } from './pages/ProjectsPage';
 import { RecoveryPage } from './pages/RecoveryPage';
 import { SettingsPage } from './pages/SettingsPage';
@@ -29,6 +30,7 @@ export interface SectionRoute extends SectionMeta {
 
 const PAGE_BY_SECTION: Readonly<Record<SectionId, ReactElement>> = {
     dashboard: <DashboardPage />,
+    live: <LiveMonitoringPage />,
     projects: <ProjectsPage />,
     activity: <ActivityHistoryPage />,
     recovery: <RecoveryPage />,
