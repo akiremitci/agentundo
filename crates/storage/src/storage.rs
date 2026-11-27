@@ -5,6 +5,7 @@
 // Author: Ahmet Kiremitci
 // Description: Facade wiring the data directory, database and blob store together
 
+use crate::ai_review::SqliteAiReviewRepository;
 use crate::app_settings::SqliteSettingsRepository;
 use crate::change_repository::SqliteChangeRepository;
 use crate::data_dir::DataPaths;
@@ -92,6 +93,11 @@ impl Storage {
     /// Returns the standards profiles repository.
     pub fn standards_profiles(&self) -> SqliteStandardsProfileRepository {
         SqliteStandardsProfileRepository::new(self.database.clone())
+    }
+
+    /// Returns the AI provider configuration and review history repository.
+    pub fn ai_reviews(&self) -> SqliteAiReviewRepository {
+        SqliteAiReviewRepository::new(self.database.clone())
     }
 
     /// Returns the durable desktop settings store.

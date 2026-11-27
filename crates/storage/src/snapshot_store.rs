@@ -177,6 +177,33 @@ impl FileSnapshotStore {
             .map(|(_, metadata)| metadata.len()))
     }
 
+    /// Reads a stored blob, refusing one larger than `max_bytes`.
+    ///
+    /// Returns `None` when the blob is absent. The bound keeps a caller from
+    /// loading a huge generated file into memory; the review context builder
+    /// treats an oversized file as unsupported and says so in its report
+    /// instead of silently truncating it into a misleading diff.
+    pub fn read_bytes_limited(
+        &self,
+        hash: &ContentHash,
+        max_bytes: usize,
+    ) -> StorageResult<Option<Vec<u8>>> {
+        let Some((path, metadata)) = self.blob_metadata(hash)? else {
+            return Ok(None);
+        };
+        if metadata.len() > max_bytes as u64 {
+            return Err(StorageError::Unsupported {
+                message: format!(
+                    "snapshot {} is larger than the {max_bytes} byte read limit",
+                    hash.short(12)
+                ),
+            });
+        }
+        let bytes =
+            fs::read(&path).map_err(|source| StorageError::io("read snapshot blob", source))?;
+        Ok(Some(bytes))
+    }
+
     fn store_bytes_impl(&self, content: &[u8]) -> StorageResult<StoredSnapshot> {
         let hash = ContentHash::from_bytes(content);
         let size = content.len() as u64;
@@ -600,6 +627,17 @@ impl SqliteSnapshotStore {
 
             Ok(Some(SnapshotMetadata::new(stored_hash, size, created_at)))
         })
+    }
+
+    /// Reads a stored blob through the underlying file store.
+    ///
+    /// See [`FileSnapshotStore::read_bytes_limited`] for the size contract.
+    pub fn read_bytes_limited(
+        &self,
+        hash: &ContentHash,
+        max_bytes: usize,
+    ) -> StorageResult<Option<Vec<u8>>> {
+        self.blobs.read_bytes_limited(hash, max_bytes)
     }
 
     /// Number of distinct snapshots recorded in the database.
