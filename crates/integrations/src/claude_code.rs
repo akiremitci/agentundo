@@ -110,6 +110,10 @@ impl ToolAdapter for ClaudeCodeAdapter {
     }
 }
 
+/// How many leading records are scanned to find the working directory of a
+/// transcript that is seen for the first time.
+const FIRST_SIGHT_METADATA_LINES: usize = 200;
+
 /// Polls one Claude Code session file. Exposed for fixture tests.
 pub fn poll_file(
     path: &Path,
@@ -132,22 +136,44 @@ pub fn poll_file(
     let offset = match cursor.offsets.get(&key).copied() {
         Some(offset) if offset <= length => offset,
         _ => {
+            // First sight: establish which session the file belongs to, then
+            // start at the end so months of history are not replayed as if they
+            // happened while monitoring.
+            //
+            // The first record is not always the one that carries the working
+            // directory: Claude Code writes bookkeeping records (`queue-operation`
+            // and similar) before the first message. Looking only at the first
+            // line left such a transcript permanently unattributed, because the
+            // offset moved to the end and later polls never saw its metadata.
             let mut reader =
                 BufReader::new(file.try_clone().map_err(|error| AdapterError::Io {
                     path: path.to_path_buf(),
                     source: error,
                 })?);
-            let mut first = String::new();
-            reader
-                .read_line(&mut first)
-                .map_err(|error| AdapterError::Io {
-                    path: path.to_path_buf(),
-                    source: error,
-                })?;
-            if let Some(meta) = parse_line(first.trim()) {
-                if working_directory_matches(meta.cwd.as_deref().unwrap_or(""), &root_string) {
+            for _ in 0..FIRST_SIGHT_METADATA_LINES {
+                let mut line = String::new();
+                match reader.read_line(&mut line) {
+                    Ok(0) => break,
+                    Ok(_) => {}
+                    Err(error) => {
+                        return Err(AdapterError::Io {
+                            path: path.to_path_buf(),
+                            source: error,
+                        })
+                    }
+                }
+                let Some(meta) = parse_line(line.trim()) else {
+                    continue;
+                };
+                let Some(cwd) = meta.cwd.as_deref() else {
+                    continue;
+                };
+                if working_directory_matches(cwd, &root_string) {
                     emit_session_started(context, cursor, path, &meta, events);
                 }
+                // The first record with a working directory decides the
+                // project; a later one belongs to a resumed or forked run.
+                break;
             }
             cursor.offsets.insert(key, length);
             return Ok(());
@@ -463,6 +489,42 @@ mod tests {
     fn a_read_tool_use_is_not_a_change() {
         let line = r#"{"type":"assistant","sessionId":"s1","message":{"content":[{"type":"tool_use","id":"t1","name":"Read","input":{"file_path":"src/a.rs"}}]}}"#;
         assert!(parse_line(line).expect("parses").tools.is_empty());
+    }
+
+    /// A real Claude Code transcript starts with bookkeeping records that carry
+    /// no working directory. The session must still be attributed, otherwise the
+    /// whole file stays unknown because the first poll moves to the end.
+    #[test]
+    fn a_transcript_whose_first_record_has_no_cwd_is_still_attributed() {
+        let temp = tempfile::tempdir().expect("temp");
+        let root = temp.path().join("project");
+        std::fs::create_dir(&root).expect("project");
+        let file = temp.path().join("session.jsonl");
+        std::fs::write(
+            &file,
+            format!(
+                "{{\"type\":\"queue-operation\",\"operation\":\"enqueue\",\"timestamp\":\"2026-10-16T16:20:40.631Z\"}}\n\
+{{\"type\":\"user\",\"sessionId\":\"s1\",\"cwd\":\"{}\"}}\n",
+                root.to_string_lossy()
+            ),
+        )
+        .expect("writes");
+
+        let context = PollContext {
+            project: agentundo_core::ProjectId::new(1).expect("project"),
+            root: &root,
+            home: temp.path(),
+            now: Timestamp::from_millis(2_000_000_000_000).expect("timestamp"),
+        };
+        let mut cursor = PollCursor::default();
+        let mut events = Vec::new();
+        poll_file(&file, &context, &mut cursor, &mut events).expect("baselines");
+
+        let started = events
+            .iter()
+            .find(|event| matches!(event.kind, AdapterEventKind::SessionStarted { .. }))
+            .expect("the session is attributed even though the first record has no cwd");
+        assert_eq!(started.session.as_str(), "s1");
     }
 
     #[test]
