@@ -100,6 +100,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "improvement",
         sql: include_str!("migrations/015_improvement.sql"),
     },
+    Migration {
+        version: 16,
+        name: "query_indexes",
+        sql: include_str!("migrations/016_query_indexes.sql"),
+    },
 ];
 
 /// Version of the migration that declares "at most one change set per operation".
@@ -324,9 +329,9 @@ mod tests {
         // settings, 009 the universal integration identity tables, 010 the
         // integration runtime state, token usage and change set annotations and
         // 011 the durable adapter cursors, 012 hierarchical tracking, 013
-        // partial recovery, 014 the AI review tables and 015 the code
-        // improvement tables.
-        assert_eq!(latest_version(), 15);
+        // partial recovery, 014 the AI review tables, 015 the code improvement
+        // tables and 016 the read-path indexes measured by P3-16.
+        assert_eq!(latest_version(), 16);
     }
 
     #[test]
@@ -576,6 +581,7 @@ mod tests {
                 (13, "partial_recovery".to_string()),
                 (14, "ai_review".to_string()),
                 (15, "improvement".to_string()),
+                (16, "query_indexes".to_string()),
             ]
         );
     }
@@ -584,11 +590,11 @@ mod tests {
     fn file_permissions_migration_is_additive_and_adds_nullable_modes() {
         let connection = migrated_connection();
 
-        assert_eq!(latest_version(), 15);
+        assert_eq!(latest_version(), 16);
         assert_eq!(
             current_version(&connection).expect("version"),
-            15,
-            "every migration up to 015 must be applied"
+            16,
+            "every migration up to 016 must be applied"
         );
 
         // Both mode columns exist, are nullable and carry no default: NULL means
@@ -663,6 +669,7 @@ mod tests {
                 (13, "partial_recovery".to_string()),
                 (14, "ai_review".to_string()),
                 (15, "improvement".to_string()),
+                (16, "query_indexes".to_string()),
             ]
         );
     }
@@ -703,7 +710,7 @@ mod tests {
             )
             .expect("legacy rows");
 
-        assert_eq!(apply(&mut connection).expect("applies 003 through 015"), 15);
+        assert_eq!(apply(&mut connection).expect("applies 003 through 016"), 16);
 
         // The legacy row survived and its modes stayed NULL.
         let modes: (Option<i64>, Option<i64>) = connection
@@ -805,7 +812,7 @@ mod tests {
             )
             .expect("legacy rows");
 
-        assert_eq!(apply(&mut connection).expect("applies 004 through 015"), 15);
+        assert_eq!(apply(&mut connection).expect("applies 004 through 016"), 16);
 
         // The existing project row is untouched and starts active: removal is a
         // marker, not a rewrite of the registry.
@@ -851,13 +858,16 @@ mod tests {
 
         // Reapplying is idempotent: no migration row is repeated and the
         // version stays at the latest one.
-        assert_eq!(apply(&mut connection).expect("second apply"), 15);
+        assert_eq!(
+            apply(&mut connection).expect("second apply"),
+            latest_version()
+        );
         let recorded: i64 = connection
             .query_row("SELECT COUNT(*) FROM schema_migrations", [], |row| {
                 row.get(0)
             })
             .expect("count");
-        assert_eq!(recorded, 15);
+        assert_eq!(recorded, i64::from(latest_version()));
     }
 
     #[test]
@@ -1055,6 +1065,7 @@ mod tests {
                 (13, "partial_recovery".to_string()),
                 (14, "ai_review".to_string()),
                 (15, "improvement".to_string()),
+                (16, "query_indexes".to_string()),
             ]
         );
     }
@@ -1081,7 +1092,7 @@ mod tests {
         seed_change_sets(&connection, 2);
         assert!(has_duplicate_change_set_operations(&connection).expect("reads duplicates"));
 
-        assert_eq!(apply(&mut connection).expect("applies 007 through 015"), 15);
+        assert_eq!(apply(&mut connection).expect("applies 007 through 016"), 16);
 
         // Both rows are still there: a migration never destroys history.
         let stored: i64 = connection
@@ -1136,7 +1147,10 @@ mod tests {
             .expect("a plain index does not reject a duplicate");
 
         // Reapplying is idempotent and does not try the unique index again.
-        assert_eq!(apply(&mut connection).expect("second apply"), 15);
+        assert_eq!(
+            apply(&mut connection).expect("second apply"),
+            latest_version()
+        );
     }
 
     #[test]
@@ -1146,7 +1160,7 @@ mod tests {
         let mut connection = connection_at_version(7);
         seed_change_sets(&connection, 1);
 
-        assert_eq!(apply(&mut connection).expect("applies 007 through 015"), 15);
+        assert_eq!(apply(&mut connection).expect("applies 007 through 016"), 16);
 
         // The legacy row survived byte for byte and its new columns stay NULL.
         let row: (i64, i64, i64, i64, Option<i64>, Option<String>) = connection
@@ -1176,6 +1190,129 @@ mod tests {
             "change_sets_operation_unique",
             1,
         );
+    }
+
+    /// A populated v15 database upgrades to v16 without losing or rewriting a
+    /// single row.
+    ///
+    /// This is the real upgrade path every existing installation takes: history
+    /// recorded by earlier phases, including unknown attribution (`tool_id` on
+    /// the operation only, `router` NULL), a finished AI review and an
+    /// improvement session with an applied patch. Migration 016 only adds
+    /// indexes, so every count must be identical afterwards and every legacy
+    /// record must still be readable through the same query.
+    #[test]
+    fn populated_v15_database_upgrades_to_v16_without_data_loss() {
+        let mut connection = connection_at_version(16);
+        connection
+            .execute_batch(
+                "INSERT INTO snapshots (hash, size, created_at) VALUES ('h1', 1, 100), ('h2', 2, 100), ('h3', 3, 100);
+                 INSERT INTO projects (id, name, root_path, created_at, updated_at)
+                 VALUES (1, 'legacy', '/tmp/legacy', 100, 100), (2, 'other', '/tmp/other', 100, 100);
+                 INSERT INTO sessions (id, project_id, started_at, agent_name)
+                 VALUES (1, 1, 100, 'claude'), (2, 2, 100, NULL);
+                 INSERT INTO operations (id, session_id, kind, created_at, model, provider)
+                 VALUES (1, 1, 'agent', 100, 'model-a', 'provider-a'),
+                        (2, 2, 'agent', 100, NULL, NULL);
+                 INSERT INTO change_sets (id, project_id, session_id, operation_id, created_at)
+                 VALUES (1, 1, 1, 1, 100), (2, 2, 2, 2, 200);
+                 INSERT INTO file_changes (change_set_id, path, change_kind, before_hash, after_hash, before_size, after_size)
+                 VALUES (1, 'src/a.rs', 'modified', 'h1', 'h2', 1, 2),
+                        (1, 'src/b.rs', 'created', NULL, 'h2', NULL, 2),
+                        (2, 'src/c.rs', 'deleted', 'h3', NULL, 3, NULL);
+                 INSERT INTO ai_reviews (id, project_id, scope_json, categories_json, provider_label,
+                        model, status, started_at, fingerprint)
+                 VALUES (1, 1, '{}', '[]', 'Ollama', 'qwen', 'completed', 100, 'fp');
+                 INSERT INTO improvement_sessions (id, project_id, mode, scope_json, categories_json,
+                        provider_label, model, status, started_at, fingerprint)
+                 VALUES (1, 1, 'improve', '{}', '[]', 'Ollama', 'qwen', 'completed', 100, 'fp2');",
+            )
+            .expect("legacy rows");
+
+        let before: Vec<i64> = [
+            "projects",
+            "sessions",
+            "operations",
+            "change_sets",
+            "file_changes",
+            "ai_reviews",
+            "improvement_sessions",
+        ]
+        .iter()
+        .map(|table| {
+            connection
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })
+                .expect("count before")
+        })
+        .collect();
+
+        assert_eq!(apply(&mut connection).expect("applies 016"), 16);
+
+        let after: Vec<i64> = [
+            "projects",
+            "sessions",
+            "operations",
+            "change_sets",
+            "file_changes",
+            "ai_reviews",
+            "improvement_sessions",
+        ]
+        .iter()
+        .map(|table| {
+            connection
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })
+                .expect("count after")
+        })
+        .collect();
+        assert_eq!(
+            before, after,
+            "the upgrade must not drop or duplicate a row"
+        );
+
+        // Legacy attribution is untouched: a change set recorded without a tool
+        // and with NULL provider stays exactly that.
+        let legacy: (Option<i64>, Option<String>, Option<String>) = connection
+            .query_row(
+                "SELECT o.tool_id, o.provider, o.model FROM change_sets cs
+                 JOIN operations o ON o.id = cs.operation_id WHERE cs.id = 2",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .expect("legacy attribution");
+        assert_eq!(legacy, (None, None, None));
+
+        // The new indexes exist and the ordered project scan uses them.
+        for (table, index) in [
+            ("file_changes", "file_changes_change_set_id_idx"),
+            ("change_sets", "change_sets_project_created_idx"),
+        ] {
+            let present: bool = connection
+                .query_row(
+                    "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type='index' AND name=?1)",
+                    params![index],
+                    |row| row.get(0),
+                )
+                .expect("index lookup");
+            assert!(present, "{table} is missing index {index}");
+        }
+        let plan: String = connection
+            .query_row(
+                "EXPLAIN QUERY PLAN SELECT id FROM file_changes WHERE change_set_id = 1",
+                [],
+                |row| row.get(3),
+            )
+            .expect("plan");
+        assert!(
+            plan.contains("file_changes_change_set_id_idx"),
+            "the file change lookup must use the new index: {plan}"
+        );
+
+        // Reapplying is a no-op and keeps the version.
+        assert_eq!(apply(&mut connection).expect("second apply"), 16);
     }
 
     #[test]
@@ -1307,6 +1444,6 @@ mod tests {
             .expect("query")
             .collect::<Result<Vec<_>, _>>()
             .expect("rows");
-        assert_eq!(recorded.last(), Some(&(15, "improvement".to_string())));
+        assert_eq!(recorded.last(), Some(&(16, "query_indexes".to_string())));
     }
 }
