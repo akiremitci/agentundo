@@ -595,6 +595,9 @@ impl IntegrationService {
         let runtime = IntegrationRuntime::new(storage);
         let handle = app.clone();
         runtime.set_notifier(Arc::new(move |event| {
+            // The live screen receives the same push with a stable dedup key,
+            // and the integration screen keeps its existing event name.
+            crate::live::on_integration_event(&handle, &event);
             let _ = handle.emit(EVENT_INTEGRATION, event);
         }));
         runtime.start();
