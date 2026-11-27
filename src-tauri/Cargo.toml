@@ -26,6 +26,7 @@ agentundo-core.workspace = true
 agentundo-recovery.workspace = true
 agentundo-storage.workspace = true
 agentundo-ai.workspace = true
+agentundo-diff.workspace = true
 agentundo-integrations.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -33,6 +34,7 @@ tauri.workspace = true
 tauri-plugin-autostart.workspace = true
 tauri-plugin-single-instance.workspace = true
 notify.workspace = true
+sha2.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

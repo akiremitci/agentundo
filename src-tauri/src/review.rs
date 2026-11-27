@@ -52,7 +52,7 @@ pub const EVENT_REVIEW: &str = "agentundo://review-event";
 const LIVE_TOOL: &str = "ai-review";
 
 /// Keychain service name used for provider API keys.
-const KEYCHAIN_SERVICE: &str = "AgentUndo.ai-provider";
+pub(crate) const KEYCHAIN_SERVICE: &str = "AgentUndo.ai-provider";
 
 /// One entry of the review scope selector.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -562,21 +562,21 @@ pub fn initialise(app: &AppHandle) {
 
 /// A resolved selection and its per-change-set filters.
 #[derive(Debug, Default)]
-struct ResolvedScope {
+pub(crate) struct ResolvedScope {
     /// Change sets mapped to their filter.
-    selected: BTreeMap<i64, SelectionFilter>,
+    pub(crate) selected: BTreeMap<i64, SelectionFilter>,
 }
 
 #[derive(Debug, Default)]
-struct SelectionFilter {
+pub(crate) struct SelectionFilter {
     /// `None` means every file of the change set.
-    paths: Option<BTreeSet<String>>,
+    pub(crate) paths: Option<BTreeSet<String>>,
     /// Restrict specific paths to specific hunk indices.
-    hunks: BTreeMap<String, BTreeSet<usize>>,
+    pub(crate) hunks: BTreeMap<String, BTreeSet<usize>>,
 }
 
 impl SelectionFilter {
-    fn allow_all() -> Self {
+    pub(crate) fn allow_all() -> Self {
         Self::default()
     }
 
@@ -604,14 +604,14 @@ impl SelectionFilter {
         }
     }
 
-    fn includes(&self, path: &str) -> bool {
+    pub(crate) fn includes(&self, path: &str) -> bool {
         self.paths
             .as_ref()
             .map(|paths| paths.contains(path))
             .unwrap_or(true)
     }
 
-    fn hunk_filter(&self, path: &str) -> Option<&BTreeSet<usize>> {
+    pub(crate) fn hunk_filter(&self, path: &str) -> Option<&BTreeSet<usize>> {
         self.hunks.get(path)
     }
 }
@@ -662,7 +662,7 @@ fn scope_change_sets(
     Ok(change_set_ids_from(sets))
 }
 
-fn resolve_scope(
+pub(crate) fn resolve_scope(
     storage: &Storage,
     project: ProjectId,
     scope: &ReviewScopeDto,
@@ -962,7 +962,7 @@ fn standards_excerpt(profile: &agentundo_core::standards::Profile) -> String {
     text
 }
 
-fn review_attribution(storage: &Storage, change_set_id: i64) -> ReviewAttribution {
+pub(crate) fn review_attribution(storage: &Storage, change_set_id: i64) -> ReviewAttribution {
     let set_id = ChangeSetId::new(change_set_id).ok();
     let attribution = set_id.and_then(|id| {
         storage
@@ -1272,7 +1272,7 @@ fn check_start_confirmation(
     Ok(())
 }
 
-fn model_provider(
+pub(crate) fn model_provider(
     provider: &AiProviderRecord,
     api_key: Option<String>,
     timeout: Duration,
@@ -1313,7 +1313,7 @@ fn preview_for(
     Ok(prepare_review(storage, request)?.preview)
 }
 
-fn finding_dto(finding: FindingRecord) -> ReviewFindingDto {
+pub(crate) fn finding_dto(finding: FindingRecord) -> ReviewFindingDto {
     ReviewFindingDto {
         id: finding.id,
         review_id: finding.review_id,
