@@ -90,6 +90,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "partial_recovery",
         sql: include_str!("migrations/013_partial_recovery.sql"),
     },
+    Migration {
+        version: 14,
+        name: "ai_review",
+        sql: include_str!("migrations/014_ai_review.sql"),
+    },
 ];
 
 /// Version of the migration that declares "at most one change set per operation".
@@ -313,8 +318,9 @@ mod tests {
         // 007 adds agent, model and task tracking, 008 the durable desktop
         // settings, 009 the universal integration identity tables, 010 the
         // integration runtime state, token usage and change set annotations and
-        // 011 the durable adapter cursors.
-        assert_eq!(latest_version(), 13);
+        // 011 the durable adapter cursors, 012 hierarchical tracking, 013
+        // partial recovery and 014 the AI review tables.
+        assert_eq!(latest_version(), 14);
     }
 
     #[test]
@@ -562,6 +568,7 @@ mod tests {
                 (11, "adapter_cursors".to_string()),
                 (12, "hierarchical_tracking".to_string()),
                 (13, "partial_recovery".to_string()),
+                (14, "ai_review".to_string()),
             ]
         );
     }
@@ -570,11 +577,11 @@ mod tests {
     fn file_permissions_migration_is_additive_and_adds_nullable_modes() {
         let connection = migrated_connection();
 
-        assert_eq!(latest_version(), 13);
+        assert_eq!(latest_version(), 14);
         assert_eq!(
             current_version(&connection).expect("version"),
-            13,
-            "every migration up to 013 must be applied"
+            14,
+            "every migration up to 014 must be applied"
         );
 
         // Both mode columns exist, are nullable and carry no default: NULL means
@@ -647,6 +654,7 @@ mod tests {
                 (11, "adapter_cursors".to_string()),
                 (12, "hierarchical_tracking".to_string()),
                 (13, "partial_recovery".to_string()),
+                (14, "ai_review".to_string()),
             ]
         );
     }
@@ -687,7 +695,7 @@ mod tests {
             )
             .expect("legacy rows");
 
-        assert_eq!(apply(&mut connection).expect("applies 003 through 013"), 13);
+        assert_eq!(apply(&mut connection).expect("applies 003 through 014"), 14);
 
         // The legacy row survived and its modes stayed NULL.
         let modes: (Option<i64>, Option<i64>) = connection
@@ -789,7 +797,7 @@ mod tests {
             )
             .expect("legacy rows");
 
-        assert_eq!(apply(&mut connection).expect("applies 004 through 013"), 13);
+        assert_eq!(apply(&mut connection).expect("applies 004 through 014"), 14);
 
         // The existing project row is untouched and starts active: removal is a
         // marker, not a rewrite of the registry.
@@ -835,13 +843,13 @@ mod tests {
 
         // Reapplying is idempotent: no migration row is repeated and the
         // version stays at the latest one.
-        assert_eq!(apply(&mut connection).expect("second apply"), 13);
+        assert_eq!(apply(&mut connection).expect("second apply"), 14);
         let recorded: i64 = connection
             .query_row("SELECT COUNT(*) FROM schema_migrations", [], |row| {
                 row.get(0)
             })
             .expect("count");
-        assert_eq!(recorded, 13);
+        assert_eq!(recorded, 14);
     }
 
     #[test]
@@ -1037,6 +1045,7 @@ mod tests {
                 (11, "adapter_cursors".to_string()),
                 (12, "hierarchical_tracking".to_string()),
                 (13, "partial_recovery".to_string()),
+                (14, "ai_review".to_string()),
             ]
         );
     }
@@ -1063,7 +1072,7 @@ mod tests {
         seed_change_sets(&connection, 2);
         assert!(has_duplicate_change_set_operations(&connection).expect("reads duplicates"));
 
-        assert_eq!(apply(&mut connection).expect("applies 007 through 013"), 13);
+        assert_eq!(apply(&mut connection).expect("applies 007 through 014"), 14);
 
         // Both rows are still there: a migration never destroys history.
         let stored: i64 = connection
@@ -1118,7 +1127,7 @@ mod tests {
             .expect("a plain index does not reject a duplicate");
 
         // Reapplying is idempotent and does not try the unique index again.
-        assert_eq!(apply(&mut connection).expect("second apply"), 13);
+        assert_eq!(apply(&mut connection).expect("second apply"), 14);
     }
 
     #[test]
@@ -1128,7 +1137,7 @@ mod tests {
         let mut connection = connection_at_version(7);
         seed_change_sets(&connection, 1);
 
-        assert_eq!(apply(&mut connection).expect("applies 007 through 013"), 13);
+        assert_eq!(apply(&mut connection).expect("applies 007 through 014"), 14);
 
         // The legacy row survived byte for byte and its new columns stay NULL.
         let row: (i64, i64, i64, i64, Option<i64>, Option<String>) = connection
@@ -1289,6 +1298,6 @@ mod tests {
             .expect("query")
             .collect::<Result<Vec<_>, _>>()
             .expect("rows");
-        assert_eq!(recorded.last(), Some(&(13, "partial_recovery".to_string())));
+        assert_eq!(recorded.last(), Some(&(14, "ai_review".to_string())));
     }
 }

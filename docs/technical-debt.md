@@ -516,3 +516,20 @@ P3-12 all move to P3-16. They are not marked as completed by P3-12.
 | P313-2 | MINOR | OPEN | The packaged app was launched and its window verified through `CGWindowListCopyWindowInfo`, but `screencapture` is denied screen-recording permission and the window content is not exposed to `System Events`. No screenshot or click-through exists for the Live Monitoring screen. Exit: run the packaged-window click-through with screen-recording and accessibility permission. |
 | P313-3 | MINOR | OPEN | No CPU/RAM measurement was recorded for the open and hidden window. AgentUndo does not sample its own process in this build, and external tool usage cannot be attributed, so the screen shows no estimate. Exit: add process-level sampling or measure with an external profiler and report both states. |
 | P313-4 | NIT | OPEN | The "current session" window falls back to the last hour when no session start is known. This is visible in the scope note only indirectly. Exit: state the fallback in the empty state or the window selector. |
+
+## P3-14 close-out findings (recorded 2026-11-27)
+
+| ID | Severity | Status | Finding |
+| --- | --- | --- | --- |
+| P314-1 | MAJOR (process gap) | OPEN | No independent reviewer/subagent is available in this environment, so P3-14 is unaudited by a read-only reviewer and is **not** reported as independently reviewed. Exit: independent reviewer pass over the P3-14 range. |
+| P314-2 | MINOR | OPEN | No real provider run was performed: no free hosted key was available, paid models are not allowed, and no Ollama service runs on the build machine. The Ollama and OpenAI-compatible adapters are covered only by mocked HTTP tests. Exit: one run against a permitted free model and one local Ollama run, recorded separately from the fixture suites. |
+| P314-3 | MINOR | OPEN | The packaged app could not be exercised at the window level (`screencapture`/`System Events` are denied), so no screenshot or click-through exists for the review or provider screens. Exit: packaged-window click-through with screen-recording and accessibility permission. |
+| P314-4 | NIT | OPEN | Batch isolation is implemented and earlier findings are kept, but no test runs two batches where the second one fails. Exit: a two-batch engine test that asserts `partial` and the retained first-batch findings. |
+| P314-5 | NIT | OPEN | The preview never shows a cost estimate because no reliable price source is integrated; `estimated_cost` therefore stays `null`. This is deliberate, not a silent zero. Exit: integrate a documented price source and record its provenance. |
+| P314-6 | NIT | OPEN | Secret detection is best effort and the UI says so; no completeness claim is made. Exit: keep the wording, or extend the detector with evidence. |
+
+### Carried forward to P3-16 (not closed by P3-14)
+
+The P3-12 item P312-1 and P3-12 item P312-4, and the P3-13 items P313-1 through
+P313-4, remain open and unchanged. P311-1 through P311-4 and the P3-10 items
+also stay where they were. P3-14 does not mark any of them completed.

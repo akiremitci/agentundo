@@ -22,6 +22,7 @@ mod integration_runtime;
 mod live;
 mod monitor;
 mod recovery;
+mod review;
 mod state;
 mod tray;
 
@@ -61,6 +62,17 @@ pub use recovery::{
     RecoveryScopeRequestDto, RecoveryScopeValueDto, RecoverySessionDto, RecoveryStatusDto,
     RecoveryTreeNodeDto, RecoveryTreePageDto, RecoveryTreeRequestDto,
 };
+pub use review::{
+    ai_finding_history, ai_finding_status, ai_provider_delete, ai_provider_list,
+    ai_provider_models_save, ai_provider_refresh_models, ai_provider_save, ai_review_cancel,
+    ai_review_categories, ai_review_detail, ai_review_history, ai_review_preview, ai_review_start,
+    AiProviderDto, AiProviderModelsSaveRequestDto, AiProviderSaveRequestDto, FindingStatusEventDto,
+    FindingStatusRequestDto, ProviderModelDto, ReviewCoveredFileDto, ReviewDetailDto,
+    ReviewEstimateDto, ReviewEventDto, ReviewFileDiffDto, ReviewFindingDto,
+    ReviewHistoryRequestDto, ReviewOmittedDto, ReviewPreviewDto, ReviewPreviewFileDto,
+    ReviewPreviewRequestDto, ReviewScopeDto, ReviewSecretWarningDto, ReviewService,
+    ReviewStartRequestDto, ReviewStartedDto, ReviewSummaryDto,
+};
 pub use state::AppState;
 
 use tauri::Manager;
@@ -89,10 +101,12 @@ pub fn run() {
         .manage(DesktopState::new())
         .manage(IntegrationService::new())
         .manage(LiveService::new())
+        .manage(ReviewService::new())
         .setup(|app| {
             tray::setup(app.handle())?;
             desktop::initialise(app.handle());
             integration_runtime::initialise(app.handle());
+            review::initialise(app.handle());
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -138,7 +152,21 @@ pub fn run() {
             integration_runtime::integration_status,
             integration_runtime::integration_set_enabled,
             live::live_snapshot,
-            live::live_events
+            live::live_events,
+            review::ai_review_categories,
+            review::ai_review_preview,
+            review::ai_review_start,
+            review::ai_review_cancel,
+            review::ai_review_history,
+            review::ai_review_detail,
+            review::ai_review_file_diff,
+            review::ai_finding_status,
+            review::ai_finding_history,
+            review::ai_provider_list,
+            review::ai_provider_save,
+            review::ai_provider_delete,
+            review::ai_provider_models_save,
+            review::ai_provider_refresh_models
         ])
         .build(tauri::generate_context!())
         .expect("failed to build the AgentUndo desktop shell")

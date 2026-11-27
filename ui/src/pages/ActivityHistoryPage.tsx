@@ -34,6 +34,7 @@ import {
     type ActivityFilters,
     type ActivityTextFilters,
 } from './activityModel';
+import { reviewTargetForChangeSet } from './aiReviewModel';
 import { formatTimestamp } from './recoveryModel';
 
 /**
@@ -679,12 +680,23 @@ export function ActivityHistoryPage() {
                         {t('activity.detailTitle')}
                     </h2>
                     {selectedEntry !== null && (
-                        <Link
-                            className="recovery-button recovery-button--primary"
-                            to={recoveryRouteFor(selectedEntry)}
-                        >
-                            {t('activity.openInRecovery')}
-                        </Link>
+                        <div className="review-actions">
+                            <Link
+                                className="recovery-button recovery-button--primary"
+                                to={recoveryRouteFor(selectedEntry)}
+                            >
+                                {t('activity.openInRecovery')}
+                            </Link>
+                            <Link
+                                className="recovery-button recovery-button--ghost"
+                                to={reviewTargetForChangeSet(
+                                    selectedEntry.projectId,
+                                    selectedEntry.changeSetId,
+                                )}
+                            >
+                                {t('activity.openInReview')}
+                            </Link>
+                        </div>
                     )}
                 </div>
 

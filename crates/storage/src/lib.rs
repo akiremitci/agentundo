@@ -23,6 +23,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod ai_review;
 pub mod app_settings;
 pub mod change_repository;
 pub mod data_dir;
@@ -42,6 +43,11 @@ pub mod snapshot_store;
 pub mod standards_profiles;
 pub mod storage;
 
+pub use ai_review::{
+    AiProviderRecord, AiReviewRecord, FindingRecord, FindingStatusEventRecord, NewAiProvider,
+    NewFinding, NewReview, ProviderModelRecord, ReviewFileRecord, SqliteAiReviewRepository,
+    FINDING_STATUSES, PROVIDER_KINDS, REVIEW_STATUSES, SEVERITIES,
+};
 pub use app_settings::SqliteSettingsRepository;
 pub use change_repository::{
     OperationAttribution, OperationModelRecord, SessionTrackingRecord, SqliteChangeRepository,

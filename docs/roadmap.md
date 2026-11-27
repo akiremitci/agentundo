@@ -87,7 +87,17 @@ Nothing is in progress. The next phase starts from the first remaining item.
    documented in `docs/live-monitoring.md`; the 22 scenarios are mapped to tests
    in `docs/p3-13-coverage.md`. The packaged click-through and the independent
    review remain open.
-4. **P3-14 — AI Review.**
+4. **P3-14 — AI Review (implemented).** Reviews of recorded agent changes with a
+   user-chosen provider and model: resolved scopes down to selected hunks,
+   thirteen review categories, a no-API-call preview, a bounded context builder,
+   best-effort secret redaction, validated structured findings, persistent
+   history, finding statuses with an append-only audit, and hand-over to and
+   from Recovery and Live Monitoring. Nothing is fixed or applied automatically.
+   The architecture and safety contract are in `docs/ai-review.md`, provider and
+   model capabilities in `docs/ai-provider-capabilities.md`, and the 28 required
+   scenarios are mapped to tests in `docs/p3-14-coverage.md`. Real provider runs
+   (P314-2), the packaged click-through (P314-3) and the independent review
+   (P314-1) remain open.
 5. **P3-15 — Code Improvement.**
 6. **P3-16 — Multi-tool real-world E2E and security validation.** The same
    project edited by several tools, parallel agents, a model switch inside one
@@ -115,6 +125,10 @@ as documented limitations by the user.
 - Safety of the migration 007 duplicate-history fallback path on a database that
   already carries duplicate change sets for one operation.
 - Synthetic ingest failure after a deduplication claim (`P310-1`).
+- Real AI Review provider runs against a permitted free model and a local Ollama
+  service (`P314-2`); mocked adapter tests are not real-provider evidence.
+- Independent reviewer pass over P3-14 (`P314-1`) and a packaged-window
+  click-through of the review and provider screens (`P314-3`).
 
 ## Notes
 

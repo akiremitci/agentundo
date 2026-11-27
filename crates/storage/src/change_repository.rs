@@ -461,6 +461,22 @@ impl SqliteChangeRepository {
         )
     }
 
+    /// Loads the change sets recorded for one operation inside a project.
+    pub fn change_sets_for_operation(
+        &self,
+        project_id: ProjectId,
+        operation_id: OperationId,
+        limit: usize,
+    ) -> StorageResult<Vec<ChangeSet>> {
+        self.query_change_sets_with(
+            "SELECT cs.id, cs.project_id, cs.session_id, cs.operation_id, cs.created_at
+             FROM change_sets cs
+             WHERE cs.project_id = ?1 AND cs.operation_id = ?2
+             ORDER BY cs.created_at DESC, cs.id DESC LIMIT ?3",
+            &[&project_id.get(), &operation_id.get(), &sql_limit(limit)],
+        )
+    }
+
     /// Loads the newest change sets produced by `agent_name`, newest first.
     ///
     /// Agent scoping joins `sessions.agent_name`, so it covers every session the
