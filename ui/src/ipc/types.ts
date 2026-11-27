@@ -49,6 +49,21 @@ export const IPC_COMMANDS = {
     // Live monitoring (P3-13)
     liveSnapshot: 'live_snapshot',
     liveEvents: 'live_events',
+    // AI review (P3-14)
+    reviewCategories: 'ai_review_categories',
+    reviewPreview: 'ai_review_preview',
+    reviewStart: 'ai_review_start',
+    reviewCancel: 'ai_review_cancel',
+    reviewHistory: 'ai_review_history',
+    reviewDetail: 'ai_review_detail',
+    reviewFileDiff: 'ai_review_file_diff',
+    findingStatus: 'ai_finding_status',
+    findingHistory: 'ai_finding_history',
+    providerList: 'ai_provider_list',
+    providerSave: 'ai_provider_save',
+    providerDelete: 'ai_provider_delete',
+    providerModelsSave: 'ai_provider_models_save',
+    providerRefreshModels: 'ai_provider_refresh_models',
 } as const;
 
 /** Union of every exposed IPC command name. */
@@ -1225,4 +1240,279 @@ export interface LiveEventsRequestDto {
 export interface LiveEventsPageDto {
     generatedAt: number;
     events: readonly LiveEventDto[];
+}
+
+/** Scope kinds offered by the AI review screen. */
+export type AiReviewScopeKind =
+    | 'project'
+    | 'tool'
+    | 'tool_instance'
+    | 'agent'
+    | 'agent_subtree'
+    | 'provider'
+    | 'router'
+    | 'model'
+    | 'execution_segment'
+    | 'session'
+    | 'session_tree'
+    | 'task'
+    | 'operation'
+    | 'change_set'
+    | 'file'
+    | 'file_change'
+    | 'hunks'
+    | 'multiple';
+
+/** One entry of the AI review scope selector. */
+export interface AiReviewScopeDto {
+    /** Scope kind in snake_case, matching the backend vocabulary. */
+    kind: AiReviewScopeKind;
+    /** Name, path or identifier the kind needs. */
+    value?: string;
+    /** Agent a model scope is narrowed to. */
+    agentId?: number | null;
+    /** Tool a model scope is narrowed to. */
+    tool?: string | null;
+    /** Router a model scope is narrowed to. */
+    router?: string | null;
+    /** Whether a model scope selects only records without a router. */
+    routerUnset?: boolean;
+    /** Change set a file change or hunk selection narrows to. */
+    changeSetId?: number | null;
+    /** Zero-based hunk indices of a hunks selection. */
+    hunks?: number[];
+    /** Entries of a multiple selection. */
+    selections?: readonly AiReviewScopeDto[];
+}
+
+/** Request shared by the review preview and start commands. */
+export interface AiReviewPreviewRequestDto {
+    projectId: number;
+    scope: AiReviewScopeDto;
+    categories: readonly string[];
+    profileId?: string | null;
+    providerId: number;
+    model: string;
+}
+
+/** Request of the review start command. */
+export interface AiReviewStartRequestDto extends AiReviewPreviewRequestDto {
+    /** The user accepted a model whose free status is not verified. */
+    allowUnverifiedModel?: boolean;
+    /** The user confirmed sending the selected code to the endpoint. */
+    confirmExternal?: boolean;
+}
+
+/** One reviewed file shown in the preview. */
+export interface AiReviewPreviewFileDto {
+    changeSetId: number;
+    path: string;
+    changeKind: 'created' | 'modified' | 'deleted';
+    language: string;
+    hunkCount: number;
+    insertions: number;
+    deletions: number;
+}
+
+/** Summary of a detected sensitive value; the value itself is never sent. */
+export interface AiReviewSecretWarningDto {
+    kind: string;
+    count: number;
+    paths: readonly string[];
+}
+
+/** One piece of context the review will not send. */
+export interface AiReviewOmittedDto {
+    path: string;
+    reason: string;
+}
+
+/** Token and cost estimate of a review. */
+export interface AiReviewEstimateDto {
+    inputTokens: number;
+    cost: number | null;
+    currency: string | null;
+    priceKnown: boolean;
+}
+
+/** Preview produced before any model call. */
+export interface AiReviewPreviewDto {
+    projectId: number;
+    changeSetIds: readonly number[];
+    changeSetCount: number;
+    fileCount: number;
+    files: readonly AiReviewPreviewFileDto[];
+    categories: readonly string[];
+    profileId: string | null;
+    profileName: string | null;
+    providerId: number;
+    providerLabel: string;
+    providerKind: string;
+    providerIsLocal: boolean;
+    model: string;
+    modelVerifiedFree: boolean;
+    requiresApproval: boolean;
+    estimate: AiReviewEstimateDto;
+    secrets: readonly AiReviewSecretWarningDto[];
+    omitted: readonly AiReviewOmittedDto[];
+}
+
+/** Result of the review start command. */
+export interface AiReviewStartedDto {
+    reviewId: number;
+    batchCount: number;
+}
+
+/** Progress event of a running review. */
+export interface AiReviewEventDto {
+    reviewId: number;
+    status: string;
+    stage: string;
+    batchIndex: number;
+    batchTotal: number;
+    findings: number;
+    message: string | null;
+}
+
+/** Summary row of the review history. */
+export interface AiReviewSummaryDto {
+    id: number;
+    projectId: number;
+    scope: unknown;
+    categories: readonly string[];
+    profileId: string | null;
+    providerLabel: string;
+    model: string;
+    actualModel: string | null;
+    status: 'running' | 'completed' | 'failed' | 'cancelled' | 'interrupted';
+    startedAt: number;
+    endedAt: number | null;
+    tokensInput: number;
+    tokensOutput: number;
+    estimatedCost: number | null;
+    error: string | null;
+    partial: boolean;
+    stale: boolean;
+    severityCounts: Readonly<Record<string, number>>;
+}
+
+/** One finding of a stored review. */
+export interface AiReviewFindingDto {
+    id: number;
+    reviewId: number;
+    severity: 'critical' | 'high' | 'medium' | 'low' | 'info';
+    category: string;
+    title: string;
+    description: string;
+    path: string | null;
+    lineStart: number | null;
+    lineEnd: number | null;
+    changeSetId: number | null;
+    hunkIndex: number | null;
+    evidence: string | null;
+    explanation: string | null;
+    suggestedFix: string | null;
+    confidence: number | null;
+    referenceStatus: 'verified' | 'unverified_file' | 'unverified_range';
+    status: 'open' | 'acknowledged' | 'resolved' | 'dismissed' | 'false_positive';
+    reviewModel: string;
+    createdAt: number;
+}
+
+/** One file covered by a stored review. */
+export interface AiReviewCoveredFileDto {
+    changeSetId: number;
+    path: string;
+    beforeHash: string | null;
+    afterHash: string | null;
+}
+
+/** Detail of one stored review. */
+export interface AiReviewDetailDto {
+    review: AiReviewSummaryDto;
+    files: readonly AiReviewCoveredFileDto[];
+    findings: readonly AiReviewFindingDto[];
+}
+
+/** One hunk of a stored review diff. */
+export interface AiReviewHunkDto {
+    index: number;
+    oldStart: number;
+    newStart: number;
+    removed: readonly string[];
+    added: readonly string[];
+    contextBefore: readonly string[];
+    contextAfter: readonly string[];
+}
+
+/** Rebuilt diff of one file of a stored review. */
+export interface AiReviewFileDiffDto {
+    reviewId: number;
+    changeSetId: number;
+    path: string;
+    language: string;
+    changeKind: 'created' | 'modified' | 'deleted';
+    hunks: readonly AiReviewHunkDto[];
+}
+
+/** One audit entry of a finding status. */
+export interface AiFindingStatusEventDto {
+    fromStatus: string;
+    toStatus: string;
+    note: string | null;
+    at: number;
+}
+
+/** Configured AI provider with its declared models. */
+export interface AiProviderDto {
+    id: number;
+    kind: 'ollama' | 'openai-compatible' | 'openrouter';
+    label: string;
+    baseUrl: string;
+    defaultModel: string | null;
+    enabled: boolean;
+    isLocal: boolean;
+    requiresKey: boolean;
+    hasApiKey: boolean;
+    models: readonly AiProviderModelDto[];
+}
+
+/** One declared model of a provider. */
+export interface AiProviderModelDto {
+    model: string;
+    verifiedFree: boolean;
+    contextWindow: number | null;
+}
+
+/** Request of the provider save command. */
+export interface AiProviderSaveRequestDto {
+    id?: number | null;
+    kind: AiProviderDto['kind'];
+    label: string;
+    baseUrl: string;
+    defaultModel?: string | null;
+    enabled: boolean;
+    isLocal: boolean;
+    requiresKey: boolean;
+    apiKey?: string;
+    clearApiKey?: boolean;
+}
+
+/** Request of the provider model list command. */
+export interface AiProviderModelsSaveRequestDto {
+    providerId: number;
+    models: readonly AiProviderModelDto[];
+}
+
+/** Request of the review history command. */
+export interface AiReviewHistoryRequestDto {
+    projectId: number;
+    limit?: number;
+}
+
+/** Request of the finding status command. */
+export interface AiFindingStatusRequestDto {
+    findingId: number;
+    status: AiReviewFindingDto['status'];
+    note?: string | null;
 }

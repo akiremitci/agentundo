@@ -83,6 +83,18 @@ describe('application shell', () => {
                 expect(
                     await screen.findByText('No projects are registered yet. Register a project in the Projects screen, then refresh.'),
                 ).toBeInTheDocument();
+            } else if (label === 'AI Review') {
+                // The review screen is real; without a project it explains the
+                // required first step instead of inventing a preview.
+                expect(
+                    await screen.findByText('Register a project before reviewing agent changes.'),
+                ).toBeInTheDocument();
+            } else if (label === 'AI Providers') {
+                // The provider screen is real; the browser preview has no
+                // configured provider, so it shows the empty state.
+                expect(
+                    await screen.findByText('No provider is configured yet. Add a local Ollama endpoint or a compatible API.'),
+                ).toBeInTheDocument();
             } else {
                 expect(screen.getByText('Coming in a later phase')).toBeInTheDocument();
             }

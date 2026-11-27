@@ -14,6 +14,20 @@ import {
     type ActivityChangeSetDto,
     type ActivityPageDto,
     type ActivityRequestDto,
+    type AiFindingStatusEventDto,
+    type AiFindingStatusRequestDto,
+    type AiProviderDto,
+    type AiProviderModelDto,
+    type AiProviderModelsSaveRequestDto,
+    type AiProviderSaveRequestDto,
+    type AiReviewDetailDto,
+    type AiReviewFileDiffDto,
+    type AiReviewHistoryRequestDto,
+    type AiReviewPreviewDto,
+    type AiReviewPreviewRequestDto,
+    type AiReviewStartRequestDto,
+    type AiReviewStartedDto,
+    type AiReviewSummaryDto,
     type AppVersionInfo,
     type CreateProfileRequestDto,
     type DeleteProfileResponseDto,
@@ -625,6 +639,161 @@ export const ipc = {
             IPC_COMMANDS.liveEvents,
             () => ({ generatedAt: 0, events: [] }),
             { request },
+        );
+    },
+
+    /** Lists the review categories the backend accepts. */
+    reviewCategories(): Promise<readonly string[]> {
+        return invokeCommand<readonly string[]>(
+            IPC_COMMANDS.reviewCategories,
+            () => [],
+        );
+    },
+
+    /**
+     * Builds a review preview without calling a model.
+     *
+     * The preview resolves the scope against recorded changes, so a browser
+     * preview refuses instead of inventing a file list the backend never built.
+     */
+    reviewPreview(request: AiReviewPreviewRequestDto): Promise<AiReviewPreviewDto> {
+        return invokeCommand(
+            IPC_COMMANDS.reviewPreview,
+            () =>
+                refusePreviewRead(
+                    IPC_COMMANDS.reviewPreview,
+                    'Open the screen in the desktop shell to preview a review.',
+                ),
+            { request },
+        );
+    },
+
+    /** Starts a review after the preview was confirmed. */
+    reviewStart(request: AiReviewStartRequestDto): Promise<AiReviewStartedDto> {
+        return invokeCommand(
+            IPC_COMMANDS.reviewStart,
+            () =>
+                refusePreviewRead(
+                    IPC_COMMANDS.reviewStart,
+                    'Open the screen in the desktop shell to start a review.',
+                ),
+            { request },
+        );
+    },
+
+    /** Cancels a running review and returns whether it was still running. */
+    reviewCancel(reviewId: number): Promise<boolean> {
+        return invokeCommand<boolean>(
+            IPC_COMMANDS.reviewCancel,
+            () => false,
+            { reviewId },
+        );
+    },
+
+    /** Reads the stored review history of one project. */
+    reviewHistory(request: AiReviewHistoryRequestDto): Promise<readonly AiReviewSummaryDto[]> {
+        return invokeCommand<readonly AiReviewSummaryDto[]>(
+            IPC_COMMANDS.reviewHistory,
+            () => [],
+            { request },
+        );
+    },
+
+    /** Reads one stored review with its covered files and findings. */
+    reviewDetail(reviewId: number): Promise<AiReviewDetailDto> {
+        return invokeCommand(
+            IPC_COMMANDS.reviewDetail,
+            () =>
+                refusePreviewRead(
+                    IPC_COMMANDS.reviewDetail,
+                    'Open the screen in the desktop shell to read a review.',
+                ),
+            { reviewId },
+        );
+    },
+
+    /** Rebuilds the recorded diff of one reviewed file. */
+    reviewFileDiff(
+        reviewId: number,
+        changeSetId: number,
+        path: string,
+    ): Promise<AiReviewFileDiffDto> {
+        return invokeCommand(
+            IPC_COMMANDS.reviewFileDiff,
+            () =>
+                refusePreviewRead(
+                    IPC_COMMANDS.reviewFileDiff,
+                    'Open the screen in the desktop shell to read a review diff.',
+                ),
+            { reviewId, changeSetId, path },
+        );
+    },
+
+    /** Changes the user visible status of a finding. */
+    findingStatus(
+        request: AiFindingStatusRequestDto,
+    ): Promise<AiReviewDetailDto['findings'][number]> {
+        return invokeCommand(
+            IPC_COMMANDS.findingStatus,
+            () => refuseRegistryWrite(IPC_COMMANDS.findingStatus),
+            { request },
+        );
+    },
+
+    /** Reads the append-only audit trail of a finding status. */
+    findingHistory(findingId: number): Promise<readonly AiFindingStatusEventDto[]> {
+        return invokeCommand<readonly AiFindingStatusEventDto[]>(
+            IPC_COMMANDS.findingHistory,
+            () => [],
+            { findingId },
+        );
+    },
+
+    /** Lists configured providers with their declared models. */
+    providerList(): Promise<readonly AiProviderDto[]> {
+        return invokeCommand<readonly AiProviderDto[]>(
+            IPC_COMMANDS.providerList,
+            () => [],
+        );
+    },
+
+    /** Creates or updates a provider and optionally stores its key. */
+    providerSave(request: AiProviderSaveRequestDto): Promise<AiProviderDto> {
+        return invokeCommand(
+            IPC_COMMANDS.providerSave,
+            () => refuseRegistryWrite(IPC_COMMANDS.providerSave),
+            { request },
+        );
+    },
+
+    /** Deletes a provider and its stored key. */
+    providerDelete(providerId: number): Promise<boolean> {
+        return invokeCommand<boolean>(
+            IPC_COMMANDS.providerDelete,
+            () => refuseRegistryWrite(IPC_COMMANDS.providerDelete),
+            { providerId },
+        );
+    },
+
+    /** Replaces the declared model list of a provider. */
+    providerModelsSave(
+        request: AiProviderModelsSaveRequestDto,
+    ): Promise<readonly AiProviderModelDto[]> {
+        return invokeCommand(
+            IPC_COMMANDS.providerModelsSave,
+            () => refuseRegistryWrite(IPC_COMMANDS.providerModelsSave),
+            { request },
+        );
+    },
+
+    /** Asks the provider for its model list and stores it. */
+    providerRefreshModels(
+        providerId: number,
+    ): Promise<readonly AiProviderModelDto[]> {
+        return invokeCommand(
+            IPC_COMMANDS.providerRefreshModels,
+            () => refuseRegistryWrite(IPC_COMMANDS.providerRefreshModels),
+            { providerId },
         );
     },
 

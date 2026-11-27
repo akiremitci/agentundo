@@ -8,7 +8,7 @@
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { useSearchParams } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 
 import { RecoveryTree } from '../components/RecoveryTree';
 import { useI18n, type TranslationKey } from '../i18n';
@@ -56,6 +56,7 @@ import {
     type HunkSelectionMap,
     type RecoveryScopeSelection,
 } from './recoveryModel';
+import { reviewTargetForChangeSet } from './aiReviewModel';
 import { buildApplyRequest, buildPlanRequest } from './recoveryModel';
 
 /** Translation key of every planned file action. */
@@ -1025,13 +1026,26 @@ export function RecoveryPage() {
                                 <h2 className="recovery-panel__title" id="recovery-plan-title">
                                     {t('recovery.planTitle')}
                                 </h2>
-                                <span className="recovery-badge">
-                                    {t(
-                                        plan.direction === 'undo'
-                                            ? 'recovery.directionUndo'
-                                            : 'recovery.directionRedo',
+                                <div className="review-actions">
+                                    <span className="recovery-badge">
+                                        {t(
+                                            plan.direction === 'undo'
+                                                ? 'recovery.directionUndo'
+                                                : 'recovery.directionRedo',
+                                        )}
+                                    </span>
+                                    {plan.changeSetIds.length > 0 && (
+                                        <Link
+                                            className="recovery-button recovery-button--ghost"
+                                            to={reviewTargetForChangeSet(
+                                                plan.projectId,
+                                                plan.changeSetIds[0]!,
+                                            )}
+                                        >
+                                            {t('recovery.reviewPlan')}
+                                        </Link>
                                     )}
-                                </span>
+                                </div>
                             </div>
 
                             <dl className="recovery-meta">

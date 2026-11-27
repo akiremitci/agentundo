@@ -21,6 +21,7 @@ import type {
     LiveWindowKey,
     ProjectSummary,
 } from '../ipc/types';
+import { reviewTargetForAgent } from './aiReviewModel';
 import {
     agentDisplayName,
     bucketValue,
@@ -386,6 +387,14 @@ function AgentCard({
                 {route !== null && (
                     <Link className="live-card__link" to={route}>
                         {t('live.viewRecovery')}
+                    </Link>
+                )}
+                {agent.agentId !== null && (
+                    <Link
+                        className="live-card__link"
+                        to={reviewTargetForAgent(agent.projectId, agent.agentId)}
+                    >
+                        {t('live.viewReview')}
                     </Link>
                 )}
             </article>
