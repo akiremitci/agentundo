@@ -26,7 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (migrations, project registration, content-addressed snapshot store), and
   the clap-based CLI skeleton.
 - Tauri 2 desktop shell with IPC commands and a React + TypeScript frontend
-  skeleton (design tokens, light/dark themes, en/tr i18n, nine-section
+  skeleton (design tokens, light/dark themes, en/tr i18n, ten-section
   navigation).
 - Soft project removal that preserves history and allows a safe re-add.
 
@@ -139,6 +139,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Design and adapter contract:
   [docs/integration-architecture.md](docs/integration-architecture.md). Concrete
   tool adapters are P3-11 and do not exist yet.
+
+#### Live Monitoring / AI Command Center
+
+- A dedicated Live Monitoring section (EN "Live Monitoring", TR "Canlı İzleme",
+  screen title "AI Command Center") between Dashboard and Projects. Dashboard
+  stays the overview and Activity History stays the record; the new screen shows
+  current state only.
+- One bounded snapshot command and one event command. Counters, agent cards,
+  series, distributions, model switches and health share the same project and
+  identity narrowing, so a filter cannot change what one panel measures
+  compared with another.
+- Honest counters: a detected tool is not a connected tool, a historical agent
+  is not active, an unreported run state stays `unknown`, missing line
+  statistics and token usage are reported as missing instead of zero.
+- Agent cards grouped per tool and nested only through recorded parent links;
+  each card carries tool, agent, parent, model, provider, router, requested
+  model (unsupported), project, session, task, segment, runtime, last observed
+  time, changed files, lines and tokens.
+- Model switches derived from consecutive segments of the same session and
+  agent, including a return to an earlier model, with the previous segment and
+  its statistics preserved.
+- Zero-filled activity series for 5m/15m/30m/1h/today/session windows, plus
+  tool, agent and model distributions with the measured metric named.
+- Bounded, deduplicated live event stream with separate occurrence and
+  observation times, severity, and a visual pause that never stops recording.
+- Watcher and adapter health, capability levels, last successful event, polling
+  interval and an explicit limitations list; pending events and external tool
+  CPU/RAM are reported as not measurable.
+- Recovery hand-over links that preselect a change set, execution segment, agent,
+  session or tool scope without applying anything.
+- Polling stops while the window is hidden and resumes with one fresh snapshot;
+  the backend watcher and adapters keep running.
 
 #### Hierarchical tracking and hunk level recovery
 
