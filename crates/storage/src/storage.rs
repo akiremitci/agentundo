@@ -12,6 +12,7 @@ use crate::database::Database;
 use crate::error::StorageResult;
 use crate::hierarchy::SqliteHierarchyRepository;
 use crate::integration_repository::SqliteIntegrationRepository;
+use crate::live::SqliteLiveRepository;
 use crate::project_repository::SqliteProjectRepository;
 use crate::recovery_journal::SqliteRecoveryJournalStore;
 use crate::snapshot_store::{FileSnapshotStore, SqliteSnapshotStore};
@@ -81,6 +82,11 @@ impl Storage {
     /// Returns the hierarchical tracking repository.
     pub fn hierarchy(&self) -> SqliteHierarchyRepository {
         SqliteHierarchyRepository::new(&self.database)
+    }
+
+    /// Returns the live monitoring query repository.
+    pub fn live(&self) -> SqliteLiveRepository {
+        SqliteLiveRepository::new(&self.database)
     }
 
     /// Returns the standards profiles repository.

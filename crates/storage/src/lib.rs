@@ -31,6 +31,7 @@ pub mod error;
 pub mod event_sink;
 pub mod hierarchy;
 pub mod integration_repository;
+pub mod live;
 pub mod migrations;
 pub mod observe;
 mod permissions;
@@ -48,6 +49,10 @@ pub use change_repository::{
 pub use integration_repository::{
     AdapterStatusRecord, AgentRecord, ChangeSetAttribution, IngestRequest, InstanceRecord,
     SegmentRecord, SqliteIntegrationRepository, ToolRecord,
+};
+pub use live::{
+    LiveAgent, LiveBucket, LiveCounts, LiveDistribution, LiveFact, LiveModelSwitch, LiveOverview,
+    LiveWindow, SqliteLiveRepository,
 };
 
 pub use data_dir::{DataPaths, Platform, BLOBS_DIR_NAME, DATABASE_FILE_NAME, DATA_DIR_ENV_VAR};
