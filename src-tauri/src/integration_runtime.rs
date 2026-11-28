@@ -234,6 +234,18 @@ impl IntegrationRuntime {
         }
     }
 
+    /// Reports whether the polling thread is currently running.
+    ///
+    /// Used by diagnostics and by the regression test that proves a dropped
+    /// clone cannot stop the shared thread.
+    pub fn is_running(&self) -> bool {
+        let inner = self.lock();
+        let Some(stop) = inner.stop.as_ref() else {
+            return false;
+        };
+        inner.handle.is_some() && !stop.load(Ordering::SeqCst)
+    }
+
     /// Enables or disables one adapter and persists the choice.
     pub fn set_enabled(&self, tool: &str, enabled: bool) -> Result<(), String> {
         self.storage
@@ -725,12 +737,10 @@ fn live_event(
     live
 }
 
-impl Drop for IntegrationRuntime {
-    fn drop(&mut self) {
-        self.stop();
-    }
-}
-
+// Every handle to the runtime is a clone sharing one inner state, and the polling
+// thread itself holds a clone. Stopping belongs to the explicit shutdown paths
+// (application exit) only: a `Drop` here would run on every temporary clone and
+// kill the shared polling thread the moment a command returned.
 fn enabled_map(storage: &Storage) -> Vec<(String, bool)> {
     bundled_adapters()
         .iter()
@@ -897,5 +907,26 @@ mod tests {
                 .expect("codex")
                 .enabled
         );
+    }
+
+    /// The runtime is handed out as clones, so a clone being dropped must not
+    /// stop the shared polling thread. Without this guarantee background
+    /// tracking stops a moment after the application starts.
+    #[test]
+    fn dropping_a_clone_keeps_the_polling_thread_running() {
+        let (_temp, storage) = fixture();
+        let runtime = IntegrationRuntime::new(storage);
+        runtime.start();
+        assert!(runtime.is_running(), "the thread starts with the runtime");
+
+        let clone = runtime.clone();
+        drop(clone);
+        assert!(
+            runtime.is_running(),
+            "dropping a clone must not stop the shared polling thread"
+        );
+
+        runtime.stop();
+        assert!(!runtime.is_running(), "an explicit stop still works");
     }
 }
