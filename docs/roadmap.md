@@ -56,6 +56,17 @@ is still ahead, plus a short summary of what is already closed.
   and by every future adapter. Design:
   [integration-architecture.md](integration-architecture.md). No concrete AI
   tool adapter exists yet; those are P3-11.
+- **P3-16 — Multi-tool real-world E2E and security validation.** The recovery
+  engine, the AI paths and the packaged app were exercised against the real
+  macOS filesystem, a real local Ollama service and the real on-disk data of
+  OpenCode, Codex and Claude Code. Two real defects were found and fixed (a
+  silently rejected improvement proposal and a permanently unattributed Claude
+  Code transcript), the activity history gained the indexes it was missing, and
+  the release decision is **conditionally ready**. Evidence:
+  [p3-16-validation.md](p3-16-validation.md),
+  [p3-16-security-report.md](p3-16-security-report.md),
+  [p3-16-performance-report.md](p3-16-performance-report.md),
+  [release-readiness.md](release-readiness.md).
 
 See [CHANGELOG.md](../CHANGELOG.md) for the detail of each item.
 
@@ -108,10 +119,13 @@ Nothing is in progress. The next phase starts from the first remaining item.
    `docs/improvement-apply-recovery.md`, and the 35 scenarios in
    `docs/p3-15-coverage.md`. Real provider runs (P314-2), packaged click-through
    (P315-3) and independent review (P315-1) remain open.
-6. **P3-16 — Multi-tool real-world E2E and security validation.** The same
-   project edited by several tools, parallel agents, a model switch inside one
-   agent, a model reached through a router, and conflicting selective undo/redo,
-   exercised against real scenarios.
+6. **P3-16 — Multi-tool real-world E2E and security validation (closed).** The
+   recovery engine, the AI paths and the packaged app were exercised against the
+   real filesystem, a real local model and real tool data. Evidence and the
+   conditional release decision are in `docs/p3-16-validation.md`,
+   `docs/p3-16-security-report.md`, `docs/p3-16-performance-report.md` and
+   `docs/release-readiness.md`. New items are recorded as `P316-1` through
+   `P316-8` in [technical-debt.md](technical-debt.md).
 7. **P3-17 — Cross-platform packaging and first stable release.** macOS, Windows
    and Linux packages for ARM64 and x64, with GitHub Actions allowed. Runtime
    verification and build verification are reported separately.
@@ -121,8 +135,9 @@ Nothing is in progress. The next phase starts from the first remaining item.
 These items stay open until they are closed with evidence or explicitly accepted
 as documented limitations by the user.
 
-- Independent reviewer audits of P3-8, P3-9 and P3-10. Structured self-reviews
-  are not a substitute and must not be reported as independent review.
+- Independent reviewer audits of P3-8 through P3-16. Structured self-reviews
+  are not a substitute and must not be reported as independent review (`P310-2`,
+  `P311-1`, `P312-1`, `P313-1`, `P314-1`, `P315-1`, `P316-1`).
 - macOS auto-start enable/disable runtime test (`P39-2`).
 - Windows and Linux system tray, window lifecycle and safe-exit runtime tests
   (`P39-1`).
@@ -134,13 +149,19 @@ as documented limitations by the user.
 - Safety of the migration 007 duplicate-history fallback path on a database that
   already carries duplicate change sets for one operation.
 - Synthetic ingest failure after a deduplication claim (`P310-1`).
-- Real AI Review provider runs against a permitted free model and a local Ollama
-  service (`P314-2`); mocked adapter tests are not real-provider evidence.
+- Real AI Review and Code Improvement runs against a free hosted provider
+  (`P314-2` local half closed by P3-16 with a real Ollama run; the hosted half is
+  still open). Mocked adapter tests are not real-provider evidence.
 - Independent reviewer pass over P3-14 (`P314-1`) and a packaged-window
-  click-through of the review and provider screens (`P314-3`).
-- Independent reviewer pass over P3-15 (`P315-1`), a packaged-window
-  click-through of the improvement screen (`P315-3`) and real-provider evidence
-  for improvement generation, which shares the still-open `P314-2`.
+  click-through of the review and provider screens (`P314-3`, `P316-5`).
+- Independent reviewer pass over P3-15 (`P315-1`) and a packaged-window
+  click-through of the improvement screen (`P315-3`, `P316-5`).
+- The hierarchy tool level is 5.8 s at one million change sets (`P316-2`); it
+  must be bounded or pre-aggregated before a release claims large histories.
+- A packaged-window run of the language switch, full-screen mode and
+  reduced-motion (`P316-6`).
+- Cursor-based paging and an indexed path search for the deep activity page and
+  the file-path filter (`P316-3`).
 
 ## Notes
 

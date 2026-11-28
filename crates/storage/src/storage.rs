@@ -34,9 +34,20 @@ pub struct Storage {
 
 impl Storage {
     /// Opens storage rooted at `paths`.
+    ///
+    /// After the migrations the connection refreshes the planner statistics
+    /// with `PRAGMA optimize`. Without persisted statistics SQLite cannot tell
+    /// a selective filter from a sequential one and picks the ordered index for
+    /// every history query, which measurably slows the filtered views down. The
+    /// call is cheap (about 15 ms on a 100k change set history) and SQLite only
+    /// re-analyses a table when it has changed enough to matter.
     pub fn open(paths: DataPaths) -> StorageResult<Self> {
         paths.ensure_created()?;
         let database = Database::open(paths.database_path())?;
+        database.with_connection(|connection| {
+            connection.execute_batch("PRAGMA optimize;")?;
+            Ok(())
+        })?;
         Ok(Self { paths, database })
     }
 

@@ -522,9 +522,9 @@ P3-12 all move to P3-16. They are not marked as completed by P3-12.
 | ID | Severity | Status | Finding |
 | --- | --- | --- | --- |
 | P314-1 | MAJOR (process gap) | OPEN | No independent reviewer/subagent is available in this environment, so P3-14 is unaudited by a read-only reviewer and is **not** reported as independently reviewed. Exit: independent reviewer pass over the P3-14 range. |
-| P314-2 | MINOR | OPEN | No real provider run was performed: no free hosted key was available, paid models are not allowed, and no Ollama service runs on the build machine. The Ollama and OpenAI-compatible adapters are covered only by mocked HTTP tests. Exit: one run against a permitted free model and one local Ollama run, recorded separately from the fixture suites. |
-| P314-3 | MINOR | OPEN | The packaged app could not be exercised at the window level (`screencapture`/`System Events` are denied), so no screenshot or click-through exists for the review or provider screens. Exit: packaged-window click-through with screen-recording and accessibility permission. |
-| P314-4 | NIT | OPEN | Batch isolation is implemented and earlier findings are kept, but no test runs two batches where the second one fails. Exit: a two-batch engine test that asserts `partial` and the retained first-batch findings. |
+| P314-2 | MINOR | CLOSED (2026-11-28) | Closed by P3-16: a real local Ollama run (`qwen3.8:27b`, local, therefore free) returned two validated review findings with `status=Completed`, and a real improvement run returned one anchored proposal after the `flatten_lines` fix. Recorded in `docs/p3-16-validation.md` section 3 and separate from the fixture suites. A free hosted provider was still not available, so the hosted adapter path remains fixture-only; that part of the exit condition is not claimed. |
+| P314-3 | MINOR | OPEN | P3-16 captured the packaged provider screen and filled the form through the real window, but the save click did not create a provider row before the screen locked, so a complete click-through still does not exist. Exit: packaged-window click-through with screen-recording and accessibility permission, saving a provider and running a review. |
+| P314-4 | NIT | CLOSED (2026-11-28) | Closed by P3-16: `crates/ai/src/review/engine.rs::tests::a_failed_second_batch_keeps_the_first_batch_findings` forces two batches through `probe_one_file_tokens()`, fails the second with a transient connection reset, and asserts the run is `partial` with the first-batch findings retained. |
 | P314-5 | NIT | OPEN | The preview never shows a cost estimate because no reliable price source is integrated; `estimated_cost` therefore stays `null`. This is deliberate, not a silent zero. Exit: integrate a documented price source and record its provenance. |
 | P314-6 | NIT | OPEN | Secret detection is best effort and the UI says so; no completeness claim is made. Exit: keep the wording, or extend the detector with evidence. |
 
@@ -539,8 +539,8 @@ also stay where they were. P3-14 does not mark any of them completed.
 | ID | Severity | Status | Finding |
 | --- | --- | --- | --- |
 | P315-1 | MAJOR (process gap) | OPEN | No independent reviewer/subagent is available in this environment, so P3-15 is unaudited by a read-only reviewer and is **not** reported as independently reviewed. Exit: independent reviewer pass over the P3-15 range. |
-| P315-2 | MINOR | OPEN | Improvement generation is covered only by mock provider and fixture tests. No real hosted model or local Ollama run was performed; this shares the still-open P314-2. Exit: one permitted free-hosted run and one local Ollama run, reported separately from fixture suites. |
-| P315-3 | MINOR | OPEN | The packaged improvement screen could not be exercised at the window level (`screencapture`/`System Events` are denied), so no screenshot or click-through exists. Exit: packaged-window click-through with screen-recording and accessibility permission. |
+| P315-2 | MINOR | CLOSED (2026-11-28) | Closed by P3-16: a real local Ollama run (`qwen3.8:27b`) produced `status=Completed proposals=1` with one anchored `bug_fix` hunk after the `flatten_lines` fix; before the fix the same setup produced zero proposals. Recorded in `docs/p3-16-validation.md` section 3. A free hosted run was not available and is not claimed. |
+| P315-3 | MINOR | OPEN | P3-16 rendered the packaged improvement screen and captured it, but the preview → confirm → apply click-through was not completed before the screen locked (`P316-5`). Exit: packaged-window click-through with recorded evidence. |
 | P315-4 | MINOR | OPEN | Apply, undo and redo are verified against a real temporary macOS filesystem through the recovery engine, but not by a click-through in the packaged app. The engine path and byte preservation are proven; the packaged runtime path is not. Exit: packaged macOS apply/undo/redo run with recorded evidence. |
 | P315-5 | NIT | OPEN | New files, deletions and renames are not offered because the current safe apply path only replaces exact existing text. Exit: add explicit, separately confirmed support through the recovery engine. |
 | P315-6 | NIT | OPEN | Cost stays `null` for improvements because no reliable price source exists (`P314-5`); the preview says so instead of showing zero. Exit: same as P314-5. |
@@ -549,3 +549,34 @@ also stay where they were. P3-14 does not mark any of them completed.
 
 P311-1 through P311-4, P312-1, P312-4, P313-1 through P313-4 and P314-1 through
 P314-6 remain open and unchanged. P3-15 does not mark any earlier item completed.
+
+## P3-16 close-out findings (recorded 2026-11-28)
+
+| ID | Severity | Status | Finding |
+| --- | --- | --- | --- |
+| P316-1 | MAJOR (process gap) | OPEN | No independent reviewer/subagent exists in this environment, so P3-16 is unaudited by a read-only reviewer and is **not** reported as independently reviewed. Everything in `docs/p3-16-validation.md` is structured self-review. Exit: independent reviewer pass over the P3-8 through P3-16 range. |
+| P316-2 | MEDIUM | OPEN | The hierarchy tool level aggregates a whole project into one grouped page. Measured on the real packaged stack: 45 ms at 10k change sets, 515 ms at 100k and **5.8 s at 1M**, which makes the screen look hung. The cost is `COUNT(DISTINCT ...)` over every change set of the project plus a `GROUP BY` through a temp B-tree. Exit: pre-aggregate the level or bound it by a time window before rendering, with the benchmark re-run as proof. |
+| P316-3 | LOW | OPEN | `activity_page_deep` and the file-path filter grow linearly (799 ms and 1.1 s at 1M change sets) because offset paging and `instr(fc.path, ?)` cannot use an index. Exit: cursor-based paging and a path search structure, measured at 1M. |
+| P316-4 | MAJOR (process gap) | OPEN | No Windows or Linux runtime exists in this environment. The recovery engine has a dedicated Windows implementation (`anchor_windows.rs`) and `cargo clippy --all-targets` passes for the host, but neither target has been executed. Tray, autostart and safe exit are compile-only there (`P39-1`, `WIN-2`). Exit: platform runtime matrix in P3-17. |
+| P316-5 | MINOR | OPEN | The packaged review and improvement flow is proven through the engine, the real provider and rendered screens, but the in-window preview → confirm → apply → undo click-through was not completed: the app screen locked mid-session. Exit: one recorded packaged run of the full cycle. |
+| P316-6 | MINOR | OPEN | The packaged language switch, full-screen mode and reduced-motion were not exercised. The native `<select>` opens outside the captured window and the screen later locked. i18n values are pinned by 289 UI tests. Exit: a packaged-window run of each. |
+| P316-7 | NIT | OPEN | The macOS menu-bar extra is not exposed to the accessibility tree (`AXExtrasMenuBar` lists only system items), so the tray menu items cannot be listed or clicked programmatically on this OS. Exit: document the manual check, or add an in-app equivalent action that is automatable. |
+| P316-8 | NIT | OPEN | Adding the 016 indexes alone slowed the filtered activity views (51 ms → 173 ms) because the planner had no statistics; `Storage::open` now runs `PRAGMA optimize` (measured at 15 ms). Revisit if SQLite changes its default analysis behaviour. |
+
+### Fixes delivered by P3-16 (not debt)
+
+| Item | Finding |
+| --- | --- |
+| Improvement proposals were silently rejected | A real model returned several source lines inside one `removed` array element joined by `\n`; the exact-match hunk applier splits content into lines, so the embedded newline never matched and a valid proposal was dropped. `flatten_lines` in `crates/ai/src/improvement/response.rs` now splits each element, keeps the anchor exact, and fails closed when the split does not match. Three regression tests pin it. Real-provider evidence: 0 proposals before, 1 after. |
+| Claude Code transcripts could stay permanently unattributed | The first-sight scan read only the first record; a real transcript starts with bookkeeping records that carry no `cwd`, so the session was never attributed and the offset then skipped the metadata forever. The scan now reads up to 200 leading records and stops at the first working directory. Unit test `a_transcript_whose_first_record_has_no_cwd_is_still_attributed` plus real-transcript evidence. |
+| The activity history scanned `file_changes` per change set | Migration `016_query_indexes` adds `file_changes_change_set_id_idx` and `change_sets_project_created_idx`. First activity page at 100k change sets went from 581 ms to 25 ms. |
+
+### Carried forward to P3-17 (not closed by P3-16)
+
+WIN-1 through WIN-4, D-1, D-3, D-5, P31-1 through P31-8, P32-1 through P32-11,
+P33-1 through P33-13, P34-1 through P34-9, P35-2 through P35-4, P39-1 through
+P39-3, P310-2, P310-3, P311-1 through P311-4, P312-1, P312-4, P313-1 through
+P313-4, P314-1, P314-3, P314-5, P314-6 and P315-1, P315-3 through P315-6 remain
+open. P3-16 closed P314-2, P314-4 and P315-2 with real evidence (rows above) and
+did not close any other earlier item. Where P3-16 partially exercised an open
+item, its row now names that evidence so the next phase does not repeat it.

@@ -296,6 +296,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   recovery scope and the tree filter, and a stable "no execution segment" group
   for records without a segment.
 
+#### Real-world validation and hardening
+
+- Migration 016 adds the query indexes the activity history and the tracking tree
+  join on, and `Storage::open` runs `PRAGMA optimize` so the planner has
+  statistics. The first activity page at 100k change sets went from 581 ms to
+  25 ms.
+- Real filesystem safety suite for recovery: vanished target, read-only
+  directory, hard link, swapped project root and a file replaced by a symlink
+  before apply, each proving a fail-closed outcome.
+- Read-only real-environment suite for the tool adapters: installation detection,
+  an OpenCode session, a Codex rollout and a Claude Code transcript read from the
+  live data of the tools.
+- Storage benchmark and query-plan harnesses with median-of-five timing at 10k,
+  100k and 1M change sets.
+
 ### Changed
 
 - Standards scanning evaluates only the rules the assigned profile declares and
@@ -307,6 +322,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Code Improvement no longer silently drops a valid proposal when a model puts
+  several source lines into one removed/added array element joined by a newline;
+  the lines are split and the anchor stays exact, so a mismatching split still
+  fails closed.
+- A Claude Code transcript whose first record carries no working directory (a
+  real transcript often starts with bookkeeping records) is now attributed: the
+  first-sight scan reads a bounded number of leading records and takes the first
+  working directory instead of only the first line.
 - Unassigned projects fall back to the `neutral` profile rather than the
   AgentUndo default, so an unconfigured project no longer produces findings it
   never opted into.

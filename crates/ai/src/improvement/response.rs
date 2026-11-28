@@ -160,6 +160,34 @@ fn normalize_category(value: &str) -> Option<&'static str> {
         })
 }
 
+/// Flattens one hunk line array into single lines.
+///
+/// Models frequently put several source lines into one array element, either
+/// because the prompt asked for a block or because the answer was formatted
+/// with escaped newlines. A raw multi-line element can never match a single
+/// line of the base content, so such a proposal was silently rejected even
+/// though it was valid.
+///
+/// Splitting on the line terminator is safe: anchoring still requires an exact,
+/// unique match of every resulting line, so a wrong split fails closed exactly
+/// like a wrong line would. A single trailing terminator is dropped because it
+/// only marks the end of the element and does not describe an extra blank line.
+fn flatten_lines(value: Vec<String>) -> Vec<String> {
+    let mut lines = Vec::with_capacity(value.len());
+    for element in value {
+        if !element.contains('\n') {
+            lines.push(element);
+            continue;
+        }
+        let mut parts: Vec<&str> = element.split('\n').collect();
+        if element.ends_with('\n') {
+            parts.pop();
+        }
+        lines.extend(parts.into_iter().map(ToString::to_string));
+    }
+    lines
+}
+
 fn normalize_risk(value: Option<&str>) -> &'static str {
     match value.map(|value| value.trim().to_ascii_lowercase()) {
         Some(value) if value == "low" => "low",
@@ -257,10 +285,10 @@ pub fn parse_answer(answer: &str, files: &[ImprovementFileInput], model: &str) -
             .hunks
             .into_iter()
             .map(|hunk| TextHunk {
-                removed: hunk.removed,
-                added: hunk.added,
-                context_before: hunk.context_before,
-                context_after: hunk.context_after,
+                removed: flatten_lines(hunk.removed),
+                added: flatten_lines(hunk.added),
+                context_before: flatten_lines(hunk.context_before),
+                context_after: flatten_lines(hunk.context_after),
             })
             .collect();
         let content_after = match apply_text_hunks(&file.content, &hunks) {
@@ -399,5 +427,60 @@ mod tests {
         assert!(!parsed.proposals[0]
             .explanation
             .contains("sk-abcdefghijklmnopqrstuvwx"));
+    }
+
+    #[test]
+    fn a_multi_line_hunk_element_is_split_and_anchored() {
+        // Real models regularly put several source lines into one array element.
+        // Such an answer must be applied, not silently rejected.
+        let content = "fn read() {\n    let value = 1;\n    println!(\"{value}\");\n    value\n}\n";
+        let file = build_improvement_file(
+            "src/lib.rs",
+            &content_hash(content),
+            content.as_bytes(),
+            ReviewAttribution::default(),
+            Vec::new(),
+        )
+        .expect("file");
+        let multiline = "{\"proposals\":[{\"path\":\"src/lib.rs\",\"category\":\"bug_fix\",\
+\"title\":\"Keep the value\",\"explanation\":\"Prints before returning\",\"riskLevel\":\"low\",\
+\"hunks\":[{\"removed\":[\"    let value = 1;\\n    println!(\\\"{value}\\\");\"],\
+\"added\":[\"    let value = 1;\\n    println!(\\\"value={value}\\\");\"],\
+\"contextBefore\":[\"fn read() {\"],\"contextAfter\":[\"    value\"]}]}]}";
+        let parsed = parse_answer(multiline, &[file], "model");
+        assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
+        assert_eq!(parsed.proposals.len(), 1);
+        let proposal = &parsed.proposals[0];
+        assert_eq!(proposal.hunks[0].removed.len(), 2);
+        assert_eq!(proposal.hunks[0].added.len(), 2);
+        assert!(proposal.content_after.contains("value={value}"));
+    }
+
+    #[test]
+    fn a_multi_line_element_still_fails_closed_when_it_does_not_match() {
+        // Splitting must not weaken the exact anchor: a wrong second line is
+        // still a rejection, never a partial write.
+        let multiline = "{\"proposals\":[{\"path\":\"src/lib.rs\",\"category\":\"bug_fix\",\
+\"title\":\"Wrong block\",\"explanation\":\"Replaces two lines\",\"riskLevel\":\"low\",\
+\"hunks\":[{\"removed\":[\"    let value = 1;\\n    let other = 2;\"],\
+\"added\":[\"    let value = 2;\\n    let other = 3;\"],\
+\"contextBefore\":[\"fn read() {\"],\"contextAfter\":[\"    value\"]}]}]}";
+        let parsed = parse_answer(multiline, &[file()], "model");
+        assert!(parsed.proposals.is_empty());
+        assert!(parsed.warnings[0].contains("cannot be anchored"));
+    }
+
+    #[test]
+    fn a_trailing_terminator_does_not_add_a_blank_line() {
+        // An element that ends with a newline only marks the end of the block.
+        let trailing = "{\"proposals\":[{\"path\":\"src/lib.rs\",\"category\":\"bug_fix\",\
+\"title\":\"Use a wider type\",\"explanation\":\"Avoids a panic\",\"riskLevel\":\"low\",\
+\"hunks\":[{\"removed\":[\"    let value = 1;\\n\"],\
+\"added\":[\"    let value = 1_i64;\\n\"],\
+\"contextBefore\":[\"fn read() {\"],\"contextAfter\":[\"    value\"]}]}]}";
+        let parsed = parse_answer(trailing, &[file()], "model");
+        assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
+        assert_eq!(parsed.proposals[0].hunks[0].removed.len(), 1);
+        assert_eq!(parsed.proposals[0].hunks[0].added.len(), 1);
     }
 }
