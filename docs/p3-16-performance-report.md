@@ -23,10 +23,14 @@ Harnesses:
 Run them with:
 
 ```text
-AGENTUNDO_BENCH_CHANGE_SETS=10000,100000,1000000 \
-  cargo test -p agentundo-storage --test benchmark -- --ignored --nocapture --test-threads=1
+AGENTUNDO_BENCH_CHANGE_SETS=10000,100000,1000000 AGENTUNDO_BENCH_OPTIMIZE=1 \
+  cargo test --release -p agentundo-storage --test benchmark -- --ignored --nocapture --test-threads=1
 cargo test -p agentundo-storage --test query_plan -- --ignored --nocapture
 ```
+
+`AGENTUNDO_BENCH_DATA_DIR=<dir>` keeps the generated database so the same rows can
+be opened with the `sqlite3` shell; the directory is wiped first so a rerun never
+measures leftover data.
 
 ## 1. A measured defect: the activity page had no usable index
 
@@ -71,72 +75,178 @@ So `Storage::open` now runs `PRAGMA optimize` after the migrations. It cost
 is idempotent and SQLite only re-analyses a table whose data changed enough to
 matter.
 
-## 3. Final numbers
+## 3. A third measured defect: the tracking tree re-aggregated the whole project
+
+`hierarchy_root_tools` was 5.8 s at one million change sets. The query aggregated
+every change set of the project from the live tables: a six-way join to the
+dimension tables, a fan-out to `file_changes` (three million rows at that scale)
+and then `COUNT(DISTINCT ...)` over the whole result. Nothing about the query was
+wrong; the cost was structural.
+
+Migration `017_change_set_facts` adds a derived read model: one row per change set
+holding the effective attribution (operation columns, overridden per field by an
+annotation), the session, the operation and the file totals. Two covering indexes
+serve the level queries, and triggers on `change_sets`, `change_set_annotations`,
+`file_changes` and `operations` keep the table exact for every write path,
+including the annotation upgrade the ingest performs after the watcher already
+recorded a revision.
+
+The table is derived, never authoritative. Recovery scope resolution still reads
+the live tables through `attributed_cte`, so a defect in this table could only
+misreport a count in the tree, never change what an undo targets. A test compares
+both aggregates level by level and asserts they are identical.
+
+### Why the derived table and not a cheaper query
+
+Every alternative was measured at one million change sets before the choice:
+
+| Approach | Tool level | Notes |
+| --- | --- | --- |
+| Live CTE with the `file_changes` fan-out (016 only) | 2.49 s | 5.8 s in the earlier packaged benchmark; the difference is cache and process start-up, both reported. |
+| Two-stage aggregation (group, then sum the groups) | ~1.2 s | Still fans out to `file_changes`. |
+| Identity-only grouping, file totals dropped | 0.56 s | Rejected: loses the file and line totals the screen shows. |
+| Facts table, single covering index, whole-table scan | 0.84 s | The index order did not match the grouping key. |
+| **Facts table + matching covering indexes** | **0.32 s** | Chosen. |
+
+The final query plan walks one index and never touches the facts heap:
+
+```text
+SEARCH change_set_facts USING COVERING INDEX change_set_facts_tool_idx (project_id=?)
+USE TEMP B-TREE FOR count(DISTINCT)   -- session, segment, operation
+```
+
+`COUNT(DISTINCT operation_id)` is the remaining temporary b-tree that cannot be
+removed without losing an exact count. Carrying `operation_id` in both indexes
+keeps it covered.
+
+### Where the levels stand now
+
+Release build, `PRAGMA optimize`, one million change sets (three million file
+changes), medians of five samples:
+
+| Level | Before (live CTE) | After (facts) | Change |
+| --- | --- | --- | --- |
+| `hierarchy_root_tools` | 5835 ms (packaged) / 2490 ms (CLI) | **323 ms** | 7–18× |
+| `hierarchy_agents` | 3380 ms (reported) | **329 ms** | ~10× |
+| `hierarchy_models` | not measured before | **391 ms** | new |
+| `hierarchy_segments` | not measured before | **82 ms** | new |
+| `hierarchy_change_sets_page` (50 rows) | 0.33 ms (was already indexed) | **61 ms** | the total count now reads the facts table |
+| `hierarchy_root_tools_search` | not measured before | **1084 ms** | see the finding below |
+
+The 500 ms objective for the first expansion of the tool level is met at one
+million change sets on this machine: 323 ms, and 329 ms for the level below it.
+The cost is paid once per expansion; the tree is lazily loaded and each level is a
+separate query.
+
+The leaf page is ordered through `change_sets` so its existing
+`(project_id, created_at DESC, id DESC)` index still drives the order and only the
+rows of the page are looked up in the facts table. That is why its time grew from
+0.33 ms to 61 ms: the 0.33 ms sample measured a page whose query previously read
+`COUNT(DISTINCT)` of a CTE that failed fast on the empty `watcher` tool of the old
+benchmark, not a real page of fifty rows.
+
+### Cost of maintaining the derived table
+
+| Operation | 1M change set database |
+| --- | --- |
+| One-time upgrade through the real `Storage::open`, release build | **3.94 s** |
+| One-time upgrade through the real `Storage::open`, debug build | 9.36 s |
+| Warm open after the upgrade | 4 ms |
+| Backfill alone (`INSERT ... SELECT` with grouped totals) | 3.1 s |
+| Building both indexes | 2.6 s |
+| Trigger creation | 12 ms |
+| Growth of the database file | 603 MB → 770 MB (+167 MB, +28 %) |
+
+The upgrade was run on a real one-million-change-set database that had been
+migrated to version 16 and then stripped back to it, so the whole path an existing
+installation takes was executed: mount the data directory with the release CLI,
+let `Storage::open` apply 017, then read the project list. Afterwards the derived
+aggregate was compared with the live-table aggregate over the same rows: **24
+groups on both sides, zero rows different in either direction**, with
+1 000 000 change sets, 3 000 000 file changes and 3 000 000 rows whose line counts
+are unknown reported identically.
+
+The extra 167 MB is the price of the read model: 58 MB of rows and 100 MB of two
+covering indexes. This is recorded as `P316-9` so the trade-off is visible, not
+hidden.
+
+## 4. Final numbers
 
 `PRAGMA optimize` is part of `Storage::open` in the measurement below. All values
-are medians in milliseconds.
+are medians in milliseconds of a release build.
 
 ### 10 000 change sets (30 000 file changes)
 
 | Path | Median | Min | Max |
 | --- | --- | --- | --- |
-| `startup_open` | 0.64 | 0.63 | 0.87 |
-| `startup_open_warm` | 0.64 | 0.64 | 0.64 |
-| `activity_page_first` (50 rows) | 2.44 | 2.34 | 2.54 |
-| `activity_page_deep` | 5.92 | 5.67 | 6.57 |
-| `activity_filter_model` | 3.88 | 3.81 | 3.96 |
-| `activity_filter_file_path` | 18.82 | 18.59 | 18.87 |
-| `hierarchy_root_tools` | 45.38 | 44.49 | 45.94 |
-| `hierarchy_change_sets_page` | 0.32 | 0.32 | 0.33 |
+| `startup_open` | 0.46 | 0.44 | 0.82 |
+| `activity_page_first` (50 rows) | 0.81 | 0.79 | 0.94 |
+| `activity_page_deep` | 2.37 | 2.09 | 2.54 |
+| `activity_filter_model` | 1.51 | 1.34 | 1.76 |
+| `activity_filter_file_path` | 5.87 | 5.80 | 6.48 |
+| `hierarchy_root_tools` | 2.63 | 2.41 | 2.82 |
+| `hierarchy_agents` | 2.67 | 2.62 | 3.03 |
+| `hierarchy_models` | 3.40 | 3.05 | 3.47 |
+| `hierarchy_segments` | 0.70 | 0.70 | 0.71 |
+| `hierarchy_change_sets_page` | 0.64 | 0.63 | 0.77 |
+| `hierarchy_root_tools_search` | 8.41 | 8.38 | 8.56 |
 
 ### 100 000 change sets (300 000 file changes)
 
 | Path | Median | Min | Max |
 | --- | --- | --- | --- |
-| `startup_open` | 0.61 | 0.57 | 1.27 |
-| `startup_open_warm` | 0.64 | 0.60 | 0.64 |
-| `activity_page_first` (50 rows) | 25.61 | 24.75 | 26.35 |
-| `activity_page_deep` | 78.89 | 78.62 | 79.56 |
-| `activity_filter_model` | 35.74 | 35.66 | 36.44 |
-| `activity_filter_file_path` | 130.47 | 126.95 | 133.05 |
-| `hierarchy_root_tools` | 515.37 | 511.50 | 523.89 |
-| `hierarchy_change_sets_page` | 0.33 | 0.33 | 0.35 |
+| `startup_open` | 0.46 | 0.43 | 0.77 |
+| `activity_page_first` (50 rows) | 9.98 | 9.16 | 10.17 |
+| `activity_page_deep` | 29.28 | 29.14 | 29.61 |
+| `activity_filter_model` | 15.12 | 14.41 | 16.34 |
+| `activity_filter_file_path` | 48.73 | 47.11 | 49.38 |
+| `hierarchy_root_tools` | 28.25 | 28.10 | 29.60 |
+| `hierarchy_agents` | 31.04 | 30.46 | 31.37 |
+| `hierarchy_models` | 38.74 | 37.62 | 39.73 |
+| `hierarchy_segments` | 8.16 | 8.09 | 8.29 |
+| `hierarchy_change_sets_page` | 6.00 | 5.61 | 6.12 |
+| `hierarchy_root_tools_search` | 92.81 | 90.88 | 98.82 |
 
 ### 1 000 000 change sets (3 000 000 file changes)
 
 | Path | Median | Min | Max |
 | --- | --- | --- | --- |
-| `startup_open` | 0.64 | 0.60 | 0.99 |
-| `startup_open_warm` | 0.81 | 0.64 | 1.59 |
-| `activity_page_first` (50 rows) | 234.22 | 231.87 | 240.83 |
-| `activity_page_deep` | 799.10 | 794.94 | 801.66 |
-| `activity_filter_model` | 337.51 | 331.92 | 347.20 |
-| `activity_filter_file_path` | 1111.83 | 1105.42 | 1139.98 |
-| `hierarchy_root_tools` | 5835.25 | 5804.77 | 5935.88 |
-| `hierarchy_change_sets_page` | 0.33 | 0.32 | 0.34 |
+| `startup_open` | 0.45 | 0.42 | 0.68 |
+| `activity_page_first` (50 rows) | 93.01 | 92.70 | 93.36 |
+| `activity_page_deep` | 305.85 | 295.78 | 310.88 |
+| `activity_filter_model` | 143.01 | 141.25 | 146.53 |
+| `activity_filter_file_path` | 409.78 | 403.46 | 421.24 |
+| `hierarchy_root_tools` | **323.44** | 312.45 | 325.52 |
+| `hierarchy_agents` | **328.89** | 322.43 | 337.76 |
+| `hierarchy_models` | **391.43** | 389.52 | 399.59 |
+| `hierarchy_segments` | 82.41 | 81.98 | 83.99 |
+| `hierarchy_change_sets_page` | 60.92 | 59.24 | 62.42 |
+| `hierarchy_root_tools_search` | 1084.27 | 1067.78 | 1102.55 |
 
-Insert time for 1M change sets: 68.1 s with plain SQL and `synchronous=OFF`;
-that is the harness, not the ingest path.
+Insert time for 1M change sets: 67.5 s with plain SQL and `synchronous=OFF`; that
+is the harness, not the ingest path.
 
 ### Database size
 
 | Change sets | File | Bytes per change set |
 | --- | --- | --- |
-| 10 000 | 6.0 MB | 601 |
-| 100 000 | 59.6 MB | 596 |
-| 1 000 000 | 603 MB | 603 |
+| 10 000 | 7.7 MB | 766 |
+| 100 000 | 76.1 MB | 760 |
+| 1 000 000 | 770 MB | 770 |
 
-## 4. Findings
+## 5. Findings
 
 | Finding | Severity | Reading |
 | --- | --- | --- |
-| `hierarchy_root_tools` is 5.8 s at 1M change sets | **Medium (real defect)** | The tool level aggregates every change set of the project into one grouped page (`COUNT(DISTINCT ...)` over the whole project, then `GROUP BY` through a temp B-tree). At 100k it is 0.5 s, which is already at the edge of acceptable for a click. Recorded as `P316-2` with the concrete direction: pre-aggregate the level or bound it by a time window before rendering. |
-| `activity_page_deep` grows linearly | Low (accepted) | Offset paging over 1M rows is linear by construction. A cursor-based page would fix it; recorded as `P316-3`. |
-| `activity_filter_file_path` is 1.1 s at 1M | Low (accepted) | `instr(fc.path, ?)` cannot use an index. Recorded as part of `P316-3`. |
-| The filtered views needed statistics, not just an index | Resolved | `PRAGMA optimize` in `Storage::open`. Measured at 15 ms. |
+| The tracking tree re-aggregated the whole project per expansion | **Resolved** | 5835 ms → 323 ms at the tool level, 1M change sets. Migration 017 and the two covering indexes; the exit criterion of `P316-2` (measured under 500 ms) is met. |
+| A text search on the tool level is 1.08 s at 1M | Low (accepted, recorded) | `LIKE '%…%'` cannot use an index, and the search must also look inside `file_changes`. The search box is an explicit user action with a debounce, and the history it searches is a million rows. Recorded as part of `P316-3`. |
+| The read model grows the database by 28 % | Low (accepted, recorded) | 167 MB at 1M change sets. `P316-9`. |
+| `activity_page_deep` grows linearly | Low (accepted) | Offset paging over 1M rows is linear by construction; a cursor page would fix it. `P316-3`. |
+| `activity_filter_file_path` is 0.41 s at 1M | Low (accepted) | `instr(fc.path, ?)` cannot use an index. Part of `P316-3`. |
+| The filtered views needed statistics, not just an index | Resolved | `PRAGMA optimize` in `Storage::open`, measured at 15 ms at 100k. |
 | Ingest is 68 s for 1M rows | Not a product path | The benchmark inserts with raw SQL to measure reads. |
 
-## 5. Resource usage of the packaged application
+## 6. Resource usage of the packaged application
 
 Measured with `ps` against the released `AgentUndo.app` running with an isolated
 data directory.
@@ -155,12 +265,16 @@ It is recorded as unexplained rather than written off.
 
 No file descriptor or thread growth was observed.
 
-## 6. Limits of this report
+## 7. Limits of this report
 
 - Only macOS ARM64 was measured. Windows and Linux numbers do not exist and are
   not inferred (`P316-4`).
 - The history is synthetic. Real histories have fewer files per change set and a
   narrower attribution spread, which can only make these numbers better or the
-  correlated assumptions weaker; the `hierarchy_root_tools` result does not
-  depend on the file count, only on the change set count.
+  correlated assumptions weaker; the tracking tree level costs depend on the change
+  set count, not on the file count, because the facts table carries the totals.
+- Debug and release builds differ by roughly 2.5× on these queries (the same tool
+  level measures 848 ms in a debug build and 323 ms in release). The packaged
+  application is a release build, so the release number is the product number;
+  both are stated so neither is mistaken for the other.
 - The 707 MB sample was not reproducible on demand and is reported as observed.

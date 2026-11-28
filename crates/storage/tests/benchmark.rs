@@ -133,7 +133,19 @@ fn report(label: &str, elapsed: Duration) {
 #[ignore = "large synthetic history; run explicitly"]
 fn large_history_read_paths_stay_bounded() {
     for change_sets in scales() {
-        let temp = tempfile::tempdir().expect("temp dir");
+        // `AGENTUNDO_BENCH_DATA_DIR` keeps the synthetic database on disk so the
+        // same rows can be inspected with the sqlite3 shell after the run. The
+        // directory is wiped first, so a rerun never measures leftover data.
+        let keep_dir = std::env::var("AGENTUNDO_BENCH_DATA_DIR").ok();
+        let temp = match &keep_dir {
+            Some(dir) => {
+                let dir = PathBuf::from(dir);
+                let _ = fs::remove_dir_all(&dir);
+                fs::create_dir_all(&dir).expect("bench data dir");
+                tempfile::TempDir::new_in(dir).expect("temp dir")
+            }
+            None => tempfile::tempdir().expect("temp dir"),
+        };
         let root = temp.path().join("project");
         fs::create_dir_all(&root).expect("project root");
         let data = temp.path().join("data");
@@ -235,7 +247,7 @@ fn large_history_read_paths_stay_bounded() {
         });
 
         let hierarchy = reopened.hierarchy();
-        timed("hierarchy_root_tools", || {
+        let tools = timed("hierarchy_root_tools", || {
             hierarchy
                 .children(
                     project_id,
@@ -246,28 +258,135 @@ fn large_history_read_paths_stay_bounded() {
                 )
                 .expect("tools")
         });
-        let root_page = hierarchy
-            .children(
-                project_id,
-                &HierarchyParent {
-                    level: Some(HierarchyLevel::Tools),
-                    ..HierarchyParent::default()
-                },
-                &HierarchyFilter::default(),
-                0,
-                50,
-            )
-            .expect("agents");
-        println!("BENCH hierarchy_agents nodes={}", root_page.nodes.len());
-        timed("hierarchy_change_sets_page", || {
-            let parent = HierarchyParent {
-                level: Some(HierarchyLevel::Agents),
-                tool: Some("watcher".to_string()),
-                ..HierarchyParent::default()
-            };
-            let _ = hierarchy.children(project_id, &parent, &HierarchyFilter::default(), 0, 50);
+        println!("BENCH hierarchy_root_tools nodes={}", tools.nodes.len());
+
+        // The dataset records no tool, so the unknown group is the only tool
+        // node and every deeper level is scoped through it. That is the worst
+        // case the UI can hit: one group holding the whole history.
+        let tool_key = tools
+            .nodes
+            .first()
+            .and_then(|node| node.tool.clone())
+            .unwrap_or_else(|| "unknown".to_string());
+        let agents = timed("hierarchy_agents", || {
+            hierarchy
+                .children(
+                    project_id,
+                    &HierarchyParent {
+                        level: Some(HierarchyLevel::Tools),
+                        tool: Some(tool_key.clone()),
+                        ..HierarchyParent::default()
+                    },
+                    &HierarchyFilter::default(),
+                    0,
+                    50,
+                )
+                .expect("agents")
+        });
+        println!("BENCH hierarchy_agents nodes={}", agents.nodes.len());
+        let agent = agents.nodes.first().cloned();
+        let agent_id = agent.as_ref().and_then(|node| node.agent_id);
+
+        let models = timed("hierarchy_models", || {
+            hierarchy
+                .children(
+                    project_id,
+                    &HierarchyParent {
+                        level: Some(HierarchyLevel::Agents),
+                        tool: Some(tool_key.clone()),
+                        agent_id,
+                        ..HierarchyParent::default()
+                    },
+                    &HierarchyFilter::default(),
+                    0,
+                    50,
+                )
+                .expect("models")
+        });
+        println!("BENCH hierarchy_models nodes={}", models.nodes.len());
+        let model = models.nodes.first().cloned();
+
+        timed("hierarchy_segments", || {
+            hierarchy
+                .children(
+                    project_id,
+                    &HierarchyParent {
+                        level: Some(HierarchyLevel::Models),
+                        tool: Some(tool_key.clone()),
+                        agent_id,
+                        provider: model.as_ref().and_then(|node| node.provider.clone()),
+                        model: model.as_ref().and_then(|node| node.model.clone()),
+                        router: model.as_ref().and_then(|node| node.router.clone()),
+                        ..HierarchyParent::default()
+                    },
+                    &HierarchyFilter::default(),
+                    0,
+                    50,
+                )
+                .expect("segments")
         });
 
+        let leaves = timed("hierarchy_change_sets_page", || {
+            hierarchy
+                .children(
+                    project_id,
+                    &HierarchyParent {
+                        level: Some(HierarchyLevel::Segments),
+                        tool: Some(tool_key.clone()),
+                        agent_id,
+                        provider: model.as_ref().and_then(|node| node.provider.clone()),
+                        model: model.as_ref().and_then(|node| node.model.clone()),
+                        router: model.as_ref().and_then(|node| node.router.clone()),
+                        segment_id: None,
+                        ..HierarchyParent::default()
+                    },
+                    &HierarchyFilter::default(),
+                    0,
+                    50,
+                )
+                .expect("leaves")
+        });
+        println!(
+            "BENCH hierarchy_change_sets_page nodes={} total={}",
+            leaves.nodes.len(),
+            leaves.total
+        );
+        timed("hierarchy_root_tools_search", || {
+            hierarchy
+                .children(
+                    project_id,
+                    &HierarchyParent::default(),
+                    &HierarchyFilter {
+                        search: Some("file1.rs".to_string()),
+                        ..HierarchyFilter::default()
+                    },
+                    0,
+                    50,
+                )
+                .expect("searched tools")
+        });
+
+        let settings: Vec<(String, String)> = reopened
+            .database()
+            .with_connection(|connection| {
+                let mut settings = Vec::new();
+                for (name, sql) in [
+                    ("cache_size", "PRAGMA cache_size"),
+                    ("mmap_size", "PRAGMA mmap_size"),
+                    ("page_size", "PRAGMA page_size"),
+                    ("journal_mode", "PRAGMA journal_mode"),
+                ] {
+                    let value: String = connection.query_row(sql, [], |row| {
+                        let stored: rusqlite::types::Value = row.get(0)?;
+                        Ok(format!("{stored:?}"))
+                    })?;
+                    settings.push((name.to_string(), value));
+                }
+                Ok(settings)
+            })
+            .expect("settings");
+        println!("BENCH pragmas {settings:?}");
+        println!("BENCH database_path {}", data.display());
         let size = fs::metadata(data.join("agentundo.sqlite3"))
             .map(|meta| meta.len())
             .unwrap_or(0);
@@ -276,5 +395,11 @@ fn large_history_read_paths_stay_bounded() {
             size / (change_sets.max(1) as u64)
         );
         let _: ProjectId = project_id;
+        drop(reopened);
+        if keep_dir.is_some() {
+            // The caller asked for the rows: keep the directory for inspection.
+            let kept = temp.keep();
+            println!("BENCH kept {}", kept.display());
+        }
     }
 }

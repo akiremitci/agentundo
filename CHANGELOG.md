@@ -309,7 +309,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   an OpenCode session, a Codex rollout and a Claude Code transcript read from the
   live data of the tools.
 - Storage benchmark and query-plan harnesses with median-of-five timing at 10k,
-  100k and 1M change sets.
+  100k and 1M change sets, now covering all five tracking tree levels and the
+  tree search, with an optional `AGENTUNDO_BENCH_DATA_DIR` to keep the generated
+  database for inspection.
+- Migration 017 adds `change_set_facts`, a derived per-change-set read model with
+  the effective attribution and file totals, maintained by triggers on
+  `change_sets`, `change_set_annotations`, `file_changes` and `operations` and
+  backfilled for existing history. Every tracking tree level reads it through two
+  covering indexes: the tool level at one million change sets went from 5.8 s to
+  323 ms and the agent level from 3.4 s to 329 ms. Recovery scope resolution is
+  unchanged and still reads the live tables, and a test asserts both aggregates
+  are identical.
 
 ### Changed
 

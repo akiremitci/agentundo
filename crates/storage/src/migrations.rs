@@ -105,6 +105,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "query_indexes",
         sql: include_str!("migrations/016_query_indexes.sql"),
     },
+    Migration {
+        version: 17,
+        name: "change_set_facts",
+        sql: include_str!("migrations/017_change_set_facts.sql"),
+    },
 ];
 
 /// Version of the migration that declares "at most one change set per operation".
@@ -330,8 +335,9 @@ mod tests {
         // integration runtime state, token usage and change set annotations and
         // 011 the durable adapter cursors, 012 hierarchical tracking, 013
         // partial recovery, 014 the AI review tables, 015 the code improvement
-        // tables and 016 the read-path indexes measured by P3-16.
-        assert_eq!(latest_version(), 16);
+        // tables, 016 the read-path indexes measured by P3-16 and 017 the
+        // per-change-set read model for the tracking tree.
+        assert_eq!(latest_version(), 17);
     }
 
     #[test]
@@ -582,6 +588,7 @@ mod tests {
                 (14, "ai_review".to_string()),
                 (15, "improvement".to_string()),
                 (16, "query_indexes".to_string()),
+                (17, "change_set_facts".to_string()),
             ]
         );
     }
@@ -590,11 +597,11 @@ mod tests {
     fn file_permissions_migration_is_additive_and_adds_nullable_modes() {
         let connection = migrated_connection();
 
-        assert_eq!(latest_version(), 16);
+        assert_eq!(latest_version(), 17);
         assert_eq!(
             current_version(&connection).expect("version"),
-            16,
-            "every migration up to 016 must be applied"
+            17,
+            "every migration up to 017 must be applied"
         );
 
         // Both mode columns exist, are nullable and carry no default: NULL means
@@ -670,6 +677,7 @@ mod tests {
                 (14, "ai_review".to_string()),
                 (15, "improvement".to_string()),
                 (16, "query_indexes".to_string()),
+                (17, "change_set_facts".to_string()),
             ]
         );
     }
@@ -710,7 +718,7 @@ mod tests {
             )
             .expect("legacy rows");
 
-        assert_eq!(apply(&mut connection).expect("applies 003 through 016"), 16);
+        assert_eq!(apply(&mut connection).expect("applies 003 through 017"), 17);
 
         // The legacy row survived and its modes stayed NULL.
         let modes: (Option<i64>, Option<i64>) = connection
@@ -812,7 +820,7 @@ mod tests {
             )
             .expect("legacy rows");
 
-        assert_eq!(apply(&mut connection).expect("applies 004 through 016"), 16);
+        assert_eq!(apply(&mut connection).expect("applies 004 through 017"), 17);
 
         // The existing project row is untouched and starts active: removal is a
         // marker, not a rewrite of the registry.
@@ -1066,6 +1074,7 @@ mod tests {
                 (14, "ai_review".to_string()),
                 (15, "improvement".to_string()),
                 (16, "query_indexes".to_string()),
+                (17, "change_set_facts".to_string()),
             ]
         );
     }
@@ -1092,7 +1101,7 @@ mod tests {
         seed_change_sets(&connection, 2);
         assert!(has_duplicate_change_set_operations(&connection).expect("reads duplicates"));
 
-        assert_eq!(apply(&mut connection).expect("applies 007 through 016"), 16);
+        assert_eq!(apply(&mut connection).expect("applies 007 through 017"), 17);
 
         // Both rows are still there: a migration never destroys history.
         let stored: i64 = connection
@@ -1160,7 +1169,7 @@ mod tests {
         let mut connection = connection_at_version(7);
         seed_change_sets(&connection, 1);
 
-        assert_eq!(apply(&mut connection).expect("applies 007 through 016"), 16);
+        assert_eq!(apply(&mut connection).expect("applies 007 through 017"), 17);
 
         // The legacy row survived byte for byte and its new columns stay NULL.
         let row: (i64, i64, i64, i64, Option<i64>, Option<String>) = connection
@@ -1248,7 +1257,7 @@ mod tests {
         })
         .collect();
 
-        assert_eq!(apply(&mut connection).expect("applies 016"), 16);
+        assert_eq!(apply(&mut connection).expect("applies 016 and 017"), 17);
 
         let after: Vec<i64> = [
             "projects",
@@ -1312,7 +1321,7 @@ mod tests {
         );
 
         // Reapplying is a no-op and keeps the version.
-        assert_eq!(apply(&mut connection).expect("second apply"), 16);
+        assert_eq!(apply(&mut connection).expect("second apply"), 17);
     }
 
     #[test]
@@ -1444,6 +1453,268 @@ mod tests {
             .expect("query")
             .collect::<Result<Vec<_>, _>>()
             .expect("rows");
-        assert_eq!(recorded.last(), Some(&(16, "query_indexes".to_string())));
+        assert_eq!(recorded.last(), Some(&(17, "change_set_facts".to_string())));
+    }
+
+    /// The derived facts row is maintained by triggers on every write path the
+    /// application uses: change set insert and delete, file change insert,
+    /// update and delete, annotation insert and delete, and an operation
+    /// maintenance update.
+    #[test]
+    fn change_set_facts_follow_every_write_path() {
+        let connection = migrated_connection();
+        connection
+            .execute_batch(
+                "INSERT INTO projects (id, name, root_path, created_at, updated_at)
+                     VALUES (1, 'demo', '/work/demo', 1, 1);
+                 INSERT INTO tools (id, key, display_name, created_at)
+                     VALUES (1, 'opencode', 'OpenCode', 1);
+                 INSERT INTO tool_instances (id, project_id, tool_id, instance_key, created_at)
+                     VALUES (1, 1, 1, 'window-1', 1);
+                 INSERT INTO sessions (id, project_id, started_at) VALUES (1, 1, 1);
+                 INSERT INTO agents
+                     (id, project_id, tool_id, tool_instance_id, instance_key, name, kind, created_at)
+                     VALUES (1, 1, 1, 1, 'window-1', 'main', 'main', 1);
+                 INSERT INTO execution_segments
+                     (id, project_id, session_id, agent_id, ordinal, router, provider, model,
+                      started_at)
+                     VALUES (1, 1, 1, 1, 1, 'router-a', 'provider-a', 'model-a', 1);
+                 INSERT INTO operations
+                     (id, session_id, kind, created_at, tool_id, tool_instance_id, agent_id,
+                      execution_segment_id, router, provider, model)
+                     VALUES (1, 1, 'agent', 1, 1, 1, 1, 1, 'router-a', 'provider-a', 'model-a');
+                 INSERT INTO change_sets (id, project_id, session_id, operation_id, created_at)
+                     VALUES (1, 1, 1, 1, 100);",
+            )
+            .expect("fixture");
+
+        fn facts(
+            connection: &Connection,
+        ) -> (
+            Option<i64>,
+            Option<String>,
+            Option<String>,
+            i64,
+            i64,
+            i64,
+            i64,
+        ) {
+            connection
+                .query_row(
+                    "SELECT tool_id, provider, model, file_count, insertions, deletions,
+                            missing_line_stats
+                     FROM change_set_facts WHERE change_set_id = 1",
+                    [],
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                            row.get(5)?,
+                            row.get(6)?,
+                        ))
+                    },
+                )
+                .expect("facts row")
+        }
+
+        // The change set insert copies the operation attribution.
+        assert_eq!(
+            facts(&connection),
+            (
+                Some(1),
+                Some("provider-a".to_string()),
+                Some("model-a".to_string()),
+                0,
+                0,
+                0,
+                0
+            )
+        );
+
+        // File changes accumulate exact totals; a NULL line count is recorded
+        // as missing instead of being treated as zero.
+        connection
+            .execute_batch(
+                "INSERT INTO file_changes (change_set_id, path, change_kind, insertions, deletions)
+                     VALUES (1, 'a.rs', 'modified', 3, 1);
+                 INSERT INTO file_changes (change_set_id, path, change_kind)
+                     VALUES (1, 'b.rs', 'created');",
+            )
+            .expect("file changes");
+        assert_eq!(
+            facts(&connection),
+            (
+                Some(1),
+                Some("provider-a".to_string()),
+                Some("model-a".to_string()),
+                2,
+                3,
+                1,
+                1
+            )
+        );
+
+        // An annotation wins per field over the operation columns.
+        connection
+            .execute(
+                "INSERT INTO change_set_annotations
+                     (change_set_id, tool_id, agent_id, provider, model, created_at)
+                 VALUES (1, 1, NULL, 'provider-b', 'model-b', 100)",
+                [],
+            )
+            .expect("annotation");
+        assert_eq!(
+            facts(&connection),
+            (
+                Some(1),
+                Some("provider-b".to_string()),
+                Some("model-b".to_string()),
+                2,
+                3,
+                1,
+                1
+            )
+        );
+
+        // A later operation update must not overwrite the annotation.
+        connection
+            .execute(
+                "UPDATE operations SET provider = 'provider-c', model = 'model-c',
+                        router = 'router-c' WHERE id = 1",
+                [],
+            )
+            .expect("operation update");
+        assert_eq!(
+            facts(&connection),
+            (
+                Some(1),
+                Some("provider-b".to_string()),
+                Some("model-b".to_string()),
+                2,
+                3,
+                1,
+                1
+            )
+        );
+
+        // Removing the annotation falls back to the operation's own columns.
+        connection
+            .execute(
+                "DELETE FROM change_set_annotations WHERE change_set_id = 1",
+                [],
+            )
+            .expect("annotation delete");
+        assert_eq!(
+            facts(&connection),
+            (
+                Some(1),
+                Some("provider-c".to_string()),
+                Some("model-c".to_string()),
+                2,
+                3,
+                1,
+                1
+            )
+        );
+
+        // A corrected line count and a deleted file keep the totals exact.
+        connection
+            .execute(
+                "UPDATE file_changes SET insertions = 5, deletions = 2 WHERE path = 'a.rs'",
+                [],
+            )
+            .expect("stat correction");
+        connection
+            .execute("DELETE FROM file_changes WHERE path = 'b.rs'", [])
+            .expect("file delete");
+        assert_eq!(
+            facts(&connection),
+            (
+                Some(1),
+                Some("provider-c".to_string()),
+                Some("model-c".to_string()),
+                1,
+                5,
+                2,
+                0
+            )
+        );
+
+        // Deleting the change set removes its derived row.
+        connection
+            .execute("DELETE FROM change_sets WHERE id = 1", [])
+            .expect("change set delete");
+        let remaining: i64 = connection
+            .query_row("SELECT COUNT(*) FROM change_set_facts", [], |row| {
+                row.get(0)
+            })
+            .expect("count");
+        assert_eq!(remaining, 0);
+    }
+
+    /// The backfill reconstructs the derived row for history that was recorded
+    /// before migration 017, including a watcher record whose attribution lives
+    /// only on the operation.
+    #[test]
+    fn change_set_facts_backfill_reconstructs_existing_history() {
+        let mut connection = connection_at_version(16);
+        connection
+            .execute_batch(
+                "INSERT INTO projects (id, name, root_path, created_at, updated_at)
+                     VALUES (1, 'legacy', '/tmp/legacy', 1, 1);
+                 INSERT INTO sessions (id, project_id, started_at) VALUES (1, 1, 1);
+                 INSERT INTO operations (id, session_id, kind, created_at, provider, model)
+                     VALUES (1, 1, 'agent', 1, 'provider-a', 'model-a');
+                 INSERT INTO change_sets (id, project_id, session_id, operation_id, created_at)
+                     VALUES (1, 1, 1, 1, 100);
+                 INSERT INTO file_changes (change_set_id, path, change_kind, insertions, deletions)
+                     VALUES (1, 'a.rs', 'modified', 3, 1), (1, 'b.rs', 'created', NULL, NULL);",
+            )
+            .expect("legacy rows");
+
+        assert_eq!(apply(&mut connection).expect("applies 017"), 17);
+
+        let row: (
+            Option<i64>,
+            Option<String>,
+            Option<String>,
+            i64,
+            i64,
+            i64,
+            i64,
+        ) = connection
+            .query_row(
+                "SELECT tool_id, provider, model, file_count, insertions, deletions,
+                        missing_line_stats
+                 FROM change_set_facts WHERE change_set_id = 1",
+                [],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                    ))
+                },
+            )
+            .expect("backfilled row");
+        assert_eq!(
+            row,
+            (
+                None,
+                Some("provider-a".to_string()),
+                Some("model-a".to_string()),
+                2,
+                3,
+                1,
+                1
+            )
+        );
     }
 }

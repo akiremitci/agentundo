@@ -56,7 +56,14 @@ fn insert(storage: &Storage, project: i64) {
         .expect("insert");
 }
 
-fn explain(storage: &Storage, label: &str, sql: &str, params: &[&dyn rusqlite::ToSql]) {
+/// Prints the chosen plan and returns every detail line, so a test can assert on
+/// the access path instead of trusting a printed log.
+fn explain(
+    storage: &Storage,
+    label: &str,
+    sql: &str,
+    params: &[&dyn rusqlite::ToSql],
+) -> Vec<String> {
     println!("PLAN {label}:");
     storage
         .database()
@@ -69,13 +76,15 @@ fn explain(storage: &Storage, label: &str, sql: &str, params: &[&dyn rusqlite::T
                     row.get::<_, String>(3)?,
                 ))
             })?;
+            let mut details = Vec::new();
             for row in rows {
                 let (id, parent, detail) = row?;
                 println!("  [{id}/{parent}] {detail}");
+                details.push(detail);
             }
-            Ok(())
+            Ok(details)
         })
-        .expect("explain");
+        .expect("explain")
 }
 
 #[test]
@@ -114,22 +123,67 @@ fn hot_read_paths_use_indexes_not_full_scans() {
         &[&project.id.get(), &"src/f"],
     );
 
-    explain(
+    // Every tracking tree level reads the derived facts table. A plan that
+    // falls back to a table scan of `change_set_facts` would silently return to
+    // the pre-P3-16 cost at one million change sets, so the access path is
+    // asserted, not just printed.
+    let tool_plan = explain(
         &storage,
         "hierarchy_tool_level",
-        "WITH attributed AS (
-            SELECT cs.id AS change_set_id, cs.project_id, cs.session_id, cs.operation_id,
-                   cs.created_at, COALESCE(a.tool_id, o.tool_id) AS tool_id
-            FROM change_sets cs
-            JOIN operations o ON o.id = cs.operation_id
-            LEFT JOIN change_set_annotations a ON a.change_set_id = cs.id
-            WHERE cs.project_id = ?
-         )
-         SELECT tool_id, COUNT(DISTINCT attributed.change_set_id), COUNT(fc.id)
-         FROM attributed
-         LEFT JOIN file_changes fc ON fc.change_set_id = attributed.change_set_id
-         GROUP BY tool_id",
+        "SELECT tool_id, COUNT(DISTINCT session_id), COUNT(DISTINCT segment_id),
+                COUNT(DISTINCT operation_id), COUNT(*), SUM(file_count),
+                SUM(insertions), SUM(deletions), SUM(missing_line_stats),
+                MIN(created_at), MAX(created_at)
+         FROM change_set_facts WHERE project_id = ? GROUP BY tool_id",
         &[&project.id.get()],
+    );
+    assert!(
+        tool_plan
+            .iter()
+            .any(|detail| detail.contains("change_set_facts_tool_idx")),
+        "the tool level must read the covering index: {tool_plan:?}"
+    );
+    assert!(
+        !tool_plan
+            .iter()
+            .any(|detail| detail.starts_with("SCAN change_set_facts")),
+        "the tool level must not scan the facts table: {tool_plan:?}"
+    );
+
+    let model_plan = explain(
+        &storage,
+        "hierarchy_model_level",
+        "SELECT tool_id, agent_id, provider, model, router, MIN(tool_instance_id),
+                COUNT(DISTINCT session_id), COUNT(DISTINCT segment_id),
+                COUNT(DISTINCT operation_id), COUNT(*), SUM(file_count),
+                SUM(insertions), SUM(deletions), SUM(missing_line_stats),
+                MIN(created_at), MAX(created_at)
+         FROM change_set_facts WHERE project_id = ?
+         GROUP BY tool_id, agent_id, provider, model, router",
+        &[&project.id.get()],
+    );
+    assert!(
+        model_plan
+            .iter()
+            .any(|detail| detail.contains("change_set_facts_model_idx")),
+        "the model level must read the covering index: {model_plan:?}"
+    );
+
+    let leaf_plan = explain(
+        &storage,
+        "hierarchy_change_set_leaves",
+        "SELECT cs.id FROM change_sets cs
+         JOIN change_set_facts f ON f.change_set_id = cs.id
+         WHERE cs.project_id = ?
+         ORDER BY cs.created_at DESC, cs.id DESC
+         LIMIT 50 OFFSET 0",
+        &[&project.id.get()],
+    );
+    assert!(
+        leaf_plan
+            .iter()
+            .any(|detail| detail.contains("change_sets_project_created_idx")),
+        "the leaf page must walk the ordered index: {leaf_plan:?}"
     );
 
     explain(

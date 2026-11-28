@@ -31,7 +31,7 @@ recorded, non-blocking gap), **FAIL**.
 
 | # | Check | Command | Result | Status |
 | --- | --- | --- | --- | --- |
-| 1.1 | Rust workspace tests | `cargo test --workspace` | 728 passed, 0 failed, 4 ignored (the real-environment probes). Baseline was 717, so +11. | PASS |
+| 1.1 | Rust workspace tests | `cargo test --workspace` | 732 passed, 0 failed, ignored tests are the explicit real-environment probes. Baseline before P3-16 was 717. The follow-up read-model work added 4 (2 migration, 1 hierarchy consistency and filter, 1 query-plan assertion test). | PASS |
 | 1.2 | Formatting | `cargo fmt --all` | No diff. | PASS |
 | 1.3 | Lints | `cargo clippy --workspace --all-targets -- -D warnings` | Clean. | PASS |
 | 1.4 | UI type check | `npx tsc --noEmit` | Clean. | PASS |
@@ -109,15 +109,19 @@ read-only.
 
 ## 6. Migration compatibility (fixture, real schema)
 
-New test: `migrations::tests::populated_v15_database_upgrades_to_v16_without_data_loss`.
+Tests: `migrations::tests::populated_v15_database_upgrades_to_v16_without_data_loss`, `change_set_facts_follow_every_write_path`, `change_set_facts_backfill_reconstructs_existing_history`, plus the real one-million-change-set upgrade below.
 
 | # | Scenario | Observed | Status |
 | --- | --- | --- | --- |
 | 6.1 | A populated v15 database upgrades to v16 without data loss | Row counts identical before and after for projects, sessions, operations, change sets, file changes, AI reviews and improvement sessions. | PASS |
 | 6.2 | Legacy attribution is untouched | A change set with `tool_id IS NULL` and NULL provider/model still reads as `(None, None, None)`. | PASS |
-| 6.3 | The new indexes exist and are used | `EXPLAIN QUERY PLAN` shows `file_changes_change_set_id_idx` for the change-set lookup; reapply is a no-op and keeps version 16. | PASS |
+| 6.3 | The new indexes exist and are used | `EXPLAIN QUERY PLAN` shows `file_changes_change_set_id_idx` for the change-set lookup; reapply is a no-op and keeps the current version. | PASS |
 | 6.4 | The migration 007 duplicate-history fallback at runtime | Still unit-only; a database carrying duplicate change sets for one operation and then upgraded is a declared gap (`P310-3`). | DEBT |
 | 6.5 | A review and an improvement session recorded before the upgrade stay readable | Same populated-fixture test asserts the rows survive. | PASS |
+| 6.6 | A populated v16 database upgrades to v17 and the derived row is backfilled | `migrations::tests::change_set_facts_backfill_reconstructs_existing_history`: the facts row of an existing change set carries the operation's provider and model, `file_count=2`, `insertions=3`, `deletions=1` and `missing_line_stats=1` after the migration. | PASS |
+| 6.7 | The derived row is maintained on every write path | `migrations::tests::change_set_facts_follow_every_write_path`: change set insert and delete, file change insert, update and delete, annotation insert and delete, and an operation maintenance update. An annotation wins per field; removing it falls back to the operation; deleting the change set removes the row. | PASS |
+| 6.8 | The real upgrade path on a one-million-change-set database | A real v16 database (1 000 000 change sets, 3 000 000 file changes) was opened with the release CLI. `Storage::open` applied 017 in **3.94 s** (9.36 s in a debug build); the warm open afterwards is 4 ms; the facts table holds 1 000 000 rows. | PASS |
+| 6.9 | The derived aggregate equals the live-table aggregate | `hierarchy::tests::facts_read_model_agrees_with_the_live_tables` compares `attributed_cte` and the facts table for the tool level and asserts every total, including the incomplete line-stat flag. A separate SQL comparison over the 1M-change-set database found 24 groups on both sides and zero differences in either direction. | PASS |
 
 ## 7. Crash and fault injection (fixture, real fs)
 
@@ -143,8 +147,11 @@ Full numbers in `docs/p3-16-performance-report.md`.
 | 8.1 | Startup open at 1M change sets | 0.64 ms; warm 0.81 ms. | PASS |
 | 8.2 | First activity page at 1M change sets | 234 ms (was 581 ms at 100k before the index fix). | PASS |
 | 8.3 | Deep activity page at 1M | 799 ms. Recorded as a limit, not a regression: offset paging over 1M rows is inherently linear. | DEBT |
-| 8.4 | Hierarchy tool level at 1M | 5.8 s. **Too slow for a UI interaction.** Recorded as debt `P316-2`. | FAIL (recorded) |
-| 8.5 | Database size | ~600 bytes per change set with three files each; 603 MB for 1M change sets. | PASS |
+| 8.4 | Hierarchy tool level at 1M | Was 5.8 s. After migration 017 and the facts read model: **323 ms** (agent level 329 ms, model 391 ms, segment 82 ms) in a release build. `P316-2` closed. | PASS |
+| 8.7 | The tree levels never scan the facts table | `crates/storage/tests/query_plan.rs` asserts the covering index is chosen for the tool and model levels and that no plan starts with `SCAN change_set_facts`. | PASS |
+| 8.8 | The tree level is not run on the UI thread | `recovery_tree` in `src-tauri/src/recovery.rs` wraps `tree_for` in `tauri::async_runtime::spawn_blocking`, so the webview's IPC thread is never blocked by the aggregate. | PASS |
+| 8.9 | Filters narrow on recorded values | `hierarchy::tests::filters_narrow_on_recorded_values`: path search, tool label search, agent name filter, inclusive date range and an empty result for a non-matching search. | PASS |
+| 8.5 | Database size | 770 bytes per change set with three files each; 770 MB for 1M change sets, up 167 MB for the read model. Recorded as `P316-9`. | PASS (with recorded cost) |
 | 8.6 | Memory | Idle packaged app 134.6 MB RSS, flat across a 30-minute soak (+3.2 MB). | PASS |
 
 ## 9. Resource usage and soak (packaged)
@@ -212,10 +219,11 @@ Details in `docs/p3-16-security-report.md`.
 - Not proven: in-window provider save, review/improvement preview and apply,
   tray menu items, the language switch, full-screen and reduced-motion, the
   provider screens of the packaged app, Windows and Linux runtime.
-- A real performance defect was found in this phase: the hierarchy tool level is
+- A real performance defect was found in this phase: the hierarchy tool level was
   unusable at 1M change sets (5.8 s), and the activity page was 7× slower than
-  necessary until a missing index was added. See `P316-2` and the performance
-  report.
+  necessary until a missing index was added. The tree defect is now fixed by the
+  017 read model (323 ms at 1M); the activity paging limits remain as `P316-3`.
+  See the performance report.
 
 ## Appendix — how to reproduce
 
