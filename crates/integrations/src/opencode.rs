@@ -14,11 +14,10 @@
 //! - `session_v2` supplies the session, parent session, agent, model, provider,
 //!   token totals and archive time.
 //! - Tool calls named `edit`, `write`, `patch`, `apply_patch` or `multiedit`
-//!   supply the changed paths. They are read from the layout the database
-//!   actually uses: OpenCode 2.x keeps them inside the `content` array of
-//!   `session_message`, while older databases kept one `session_part` row per
-//!   part. Only one layout is read, never both, so a call is never counted
-//!   twice.
+//!   supply the changed paths. OpenCode writes a call either as a `session_part`
+//!   row or as a block inside `session_message.content`, and some builds write
+//!   both. Both stores are read and merged by tool-call identity, so a call is
+//!   counted once whichever layout the database uses.
 //! - Each message carries its own model, so a model change inside one session is
 //!   attributed to the messages that actually used that model.
 //!
@@ -26,7 +25,7 @@
 //! for example, is not stored by OpenCode, so the descriptor omits router
 //! detection instead of guessing it from the provider.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 
 use agentundo_core::integration::{
@@ -405,9 +404,85 @@ fn change_parts(
     session_id: &str,
     watermark: i64,
 ) -> Result<PartScan, rusqlite::Error> {
+    // The `session_part` table is not present in every database version; a
+    // missing table means that layout simply has nothing to contribute.
+    let mut parts = if has_table(connection, "session_part")? {
+        part_rows(connection, session_id, watermark)?
+    } else {
+        Vec::new()
+    };
+    let mut newest = parts
+        .iter()
+        .map(|part| part.time_created)
+        .max()
+        .unwrap_or(watermark);
+
+    // Newer databases also keep the whole message, including the model that
+    // produced it and sometimes the tool call itself. Both stores are read and
+    // merged by tool-call identity: the same call must never be counted twice,
+    // and a message's own model must reach the call it belongs to.
     if has_table(connection, "session_message")? {
-        return message_parts(connection, session_id, watermark);
+        let messages = message_rows(connection, session_id, watermark)?;
+        let mut models: BTreeMap<String, ReportedModel> = BTreeMap::new();
+        for message in &messages {
+            newest = newest.max(message.time_created);
+            if let Some(model) = &message.model {
+                models.insert(message.id.clone(), model.clone());
+            }
+        }
+        for part in &mut parts {
+            if part.model.is_none() {
+                part.model = models.get(&part.message_id).cloned();
+            }
+        }
+        let mut seen: BTreeSet<String> = parts
+            .iter()
+            .filter_map(|part| part_identity(&part.data))
+            .collect();
+        for message in messages {
+            let Some(blocks) = tool_blocks(&message.data) else {
+                continue;
+            };
+            for (index, block) in blocks.into_iter().enumerate() {
+                if let Some(identity) = &block.identity {
+                    if !seen.insert(identity.clone()) {
+                        continue;
+                    }
+                }
+                parts.push(PartRow {
+                    message_id: message.id.clone(),
+                    ordinal: i64::try_from(index).unwrap_or(0),
+                    data: block.data,
+                    time_created: block.time_created,
+                    model: message.model.clone(),
+                });
+            }
+        }
     }
+
+    parts.sort_by_key(|part| part.time_created);
+    Ok(PartScan {
+        parts,
+        newest: Some(newest),
+    })
+}
+
+/// Tool calls of one scan, plus the newest record the scan looked at.
+///
+/// The newest timestamp is reported separately from the calls: a message with no
+/// file change must still advance the watermark, otherwise every poll re-reads
+/// it.
+struct PartScan {
+    parts: Vec<PartRow>,
+    newest: Option<i64>,
+}
+
+/// Reads the canonical `session_part` tool rows.
+fn part_rows(
+    connection: &Connection,
+    session_id: &str,
+    watermark: i64,
+) -> Result<Vec<PartRow>, rusqlite::Error> {
     let mut statement = connection.prepare(
         "SELECT message_id, ordinal, data, time_created
          FROM session_part
@@ -426,21 +501,160 @@ fn change_parts(
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
-    let newest = rows.iter().map(|row| row.time_created).max();
-    Ok(PartScan {
-        parts: rows,
-        newest,
-    })
+    // A call that is still running is re-read on the next poll instead of being
+    // consumed now; its timestamp must not advance the watermark either.
+    Ok(rows
+        .into_iter()
+        .filter(|row| completion_of(&row.data) != Completion::Pending)
+        .collect())
 }
 
-/// Tool calls of one scan, plus the newest record the scan looked at.
+/// One message row of a session, with the model it recorded.
+struct MessageRow {
+    id: String,
+    data: String,
+    model: Option<ReportedModel>,
+    time_created: i64,
+}
+
+/// Reads the messages of one session, with the model each one recorded.
+fn message_rows(
+    connection: &Connection,
+    session_id: &str,
+    watermark: i64,
+) -> Result<Vec<MessageRow>, rusqlite::Error> {
+    let mut statement = connection.prepare(
+        "SELECT id, data, time_created
+         FROM session_message
+         WHERE session_id = ?1 AND time_created >= ?2
+         ORDER BY time_created ASC
+         LIMIT 2000",
+    )?;
+    let rows = statement
+        .query_map([session_id, &watermark.to_string()], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, data, time_created)| MessageRow {
+            model: message_model(&data),
+            id,
+            data,
+            time_created,
+        })
+        .collect())
+}
+
+/// Reads the model an assistant message recorded.
+fn message_model(data: &str) -> Option<ReportedModel> {
+    let value: serde_json::Value = serde_json::from_str(data).ok()?;
+    let model = value.get("model")?;
+    let reported = ReportedModel {
+        provider: model
+            .get("providerID")
+            .or_else(|| model.get("provider_id"))
+            .and_then(|value| value.as_str())
+            .map(str::to_owned),
+        model: model
+            .get("id")
+            .or_else(|| model.get("modelID"))
+            .and_then(|value| value.as_str())
+            .map(str::to_owned),
+    };
+    (reported.provider.is_some() || reported.model.is_some()).then_some(reported)
+}
+
+/// A tool call embedded in a message's `content` array.
+struct ContentBlock {
+    identity: Option<String>,
+    data: String,
+    time_created: i64,
+}
+
+/// Extracts tool calls embedded in a message's `content` array.
 ///
-/// The newest timestamp is reported separately from the calls: a message with no
-/// file change must still advance the watermark, otherwise every poll re-reads
-/// it.
-struct PartScan {
-    parts: Vec<PartRow>,
-    newest: Option<i64>,
+/// Some OpenCode 2.x builds write each tool call once as a `session_part` row
+/// and once as a content block; others write only the block. Returning both and
+/// letting the caller merge by identity keeps either layout correct.
+fn tool_blocks(data: &str) -> Option<Vec<ContentBlock>> {
+    let value: serde_json::Value = serde_json::from_str(data).ok()?;
+    let content = value.get("content")?.as_array()?;
+    let fallback = value
+        .get("time")
+        .and_then(|time| time.get("created"))
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or(0);
+    let mut blocks = Vec::new();
+    for block in content.iter() {
+        if block.get("type").and_then(|kind| kind.as_str()) != Some("tool") {
+            continue;
+        }
+        let at = block
+            .get("time")
+            .and_then(|time| {
+                time.get("completed")
+                    .or_else(|| time.get("ran"))
+                    .or_else(|| time.get("created"))
+            })
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(fallback);
+        let rendered = block.to_string();
+        if completion_of(&rendered) == Completion::Pending {
+            continue;
+        }
+        blocks.push(ContentBlock {
+            identity: part_identity(&rendered),
+            data: rendered,
+            time_created: at,
+        });
+    }
+    Some(blocks)
+}
+
+/// The tool-call identity OpenCode writes on a call, when it writes one.
+fn part_identity(data: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(data).ok()?;
+    value
+        .get("id")
+        .and_then(|id| id.as_str())
+        .map(str::to_owned)
+}
+
+/// How far a recorded tool call has progressed.
+///
+/// OpenCode writes a message row before its tool call has finished, so a call
+/// can be read while it is still running. Such a call is not an observation yet:
+/// treating it as one both loses the finished call and advances the watermark
+/// past it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Completion {
+    /// The call finished and produced its final result.
+    Completed,
+    /// The call finished without a result (error, cancellation).
+    Failed,
+    /// The call is still running; read it again on a later poll.
+    Pending,
+}
+
+/// Classifies the recorded state of a tool call.
+fn completion_of(data: &str) -> Completion {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(data) else {
+        return Completion::Failed;
+    };
+    match value
+        .get("state")
+        .and_then(|state| state.get("status"))
+        .and_then(|status| status.as_str())
+    {
+        Some("completed") => Completion::Completed,
+        Some("error" | "failed" | "cancelled" | "aborted") => Completion::Failed,
+        _ => Completion::Pending,
+    }
 }
 
 /// Reports whether the database has a table with this exact name.
@@ -450,91 +664,6 @@ fn has_table(connection: &Connection, name: &str) -> Result<bool, rusqlite::Erro
         [name],
         |row| row.get(0),
     )
-}
-
-/// Reads tool calls from the `session_message` layout (OpenCode 2.x).
-///
-/// Every message that ran a tool keeps its calls in `content` as
-/// `{"type":"tool","name":"edit","state":{"status":"completed","input":{...}}}`.
-/// The message also records the model that produced it, so the observation is
-/// attributed to the model that really ran, not to whatever the session holds
-/// at poll time.
-fn message_parts(
-    connection: &Connection,
-    session_id: &str,
-    watermark: i64,
-) -> Result<PartScan, rusqlite::Error> {
-    let mut statement = connection.prepare(
-        "SELECT id, data, time_created
-         FROM session_message
-         WHERE session_id = ?1 AND time_created >= ?2
-         ORDER BY time_created ASC
-         LIMIT 2000",
-    )?;
-    let messages = statement
-        .query_map([session_id, &watermark.to_string()], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, i64>(2)?,
-            ))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-
-    let mut parts = Vec::new();
-    let mut newest = watermark;
-    for (message_id, data, time_created) in messages {
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(&data) else {
-            continue;
-        };
-        let model = value.get("model").and_then(|model| {
-            let reported = ReportedModel {
-                provider: model
-                    .get("providerID")
-                    .or_else(|| model.get("provider_id"))
-                    .and_then(|value| value.as_str())
-                    .map(str::to_owned),
-                model: model
-                    .get("id")
-                    .or_else(|| model.get("modelID"))
-                    .and_then(|value| value.as_str())
-                    .map(str::to_owned),
-            };
-            (reported.provider.is_some() || reported.model.is_some()).then_some(reported)
-        });
-        // The message's own timestamp is when the run started; the tool call's
-        // completion time is what a change belongs to. Both live in the same
-        // record, so fall back to the tool time and then to the message time.
-        let mut content_time = time_created;
-        if let Some(content) = value.get("content").and_then(|content| content.as_array()) {
-            for (index, block) in content.iter().enumerate() {
-                let is_tool = block.get("type").and_then(|kind| kind.as_str()) == Some("tool");
-                if !is_tool {
-                    continue;
-                }
-                let at = block
-                    .get("time")
-                    .and_then(|time| time.get("completed"))
-                    .or_else(|| block.get("time").and_then(|time| time.get("ran")))
-                    .and_then(serde_json::Value::as_i64)
-                    .unwrap_or(time_created);
-                content_time = content_time.max(at);
-                parts.push(PartRow {
-                    message_id: message_id.clone(),
-                    ordinal: i64::try_from(index).unwrap_or(0),
-                    data: block.to_string(),
-                    time_created: at,
-                    model: model.clone(),
-                });
-            }
-        }
-        newest = newest.max(content_time);
-    }
-    parts.sort_by_key(|part| part.time_created);
-    Ok(PartScan {
-        parts,
-        newest: Some(newest),
-    })
 }
 
 struct SessionRow {
@@ -571,11 +700,10 @@ impl PartRow {
         ) {
             return None;
         }
-        let state = value.get("state")?;
-        if state.get("status").and_then(|status| status.as_str()) != Some("completed") {
+        if completion_of(&self.data) != Completion::Completed {
             return None;
         }
-        let input = state.get("input")?;
+        let input = value.get("state")?.get("input")?;
         let path = ["path", "filePath", "file_path", "target_file"]
             .iter()
             .find_map(|key| input.get(*key).and_then(|value| value.as_str()))?;
@@ -877,5 +1005,198 @@ mod tests {
         assert!(!again
             .iter()
             .any(|event| matches!(event.kind, AdapterEventKind::ChangesObserved { .. })));
+    }
+
+    /// A real OpenCode 2.x database keeps the tool call as a `session_part` row
+    /// while the message keeps only the model. Reading one store alone loses
+    /// either the change or the model, so both are read and merged.
+    #[test]
+    fn a_part_row_takes_its_model_from_the_message_that_ran_it() {
+        let temp = tempfile::tempdir().expect("temp");
+        let root = temp.path().join("project");
+        std::fs::create_dir(&root).expect("project");
+        let database = temp.path().join("opencode.db");
+        let now = Timestamp::from_millis(3_000_000_000_000).expect("timestamp");
+        let at = now.as_millis();
+        let message = format!(
+            r#"{{"agent":"build","model":{{"id":"glm-5.3","providerID":"evren"}},
+                 "time":{{"created":{at}}},"content":[]}}"#
+        );
+        let part = format!(
+            r#"{{"type":"tool","id":"call_edit","name":"edit",
+                 "state":{{"status":"completed","input":{{"path":"{root}/math.js"}}}}}}"#,
+            root = root.to_string_lossy()
+        );
+        {
+            let connection = rusqlite::Connection::open(&database).expect("opens");
+            connection
+                .execute_batch(
+                    "CREATE TABLE session_v2 (
+                        id TEXT PRIMARY KEY, parent_id TEXT, agent TEXT, model TEXT,
+                        tokens_input INTEGER, tokens_output INTEGER,
+                        time_created INTEGER, time_updated INTEGER, time_archived INTEGER,
+                        directory TEXT, path TEXT
+                    );
+                    CREATE TABLE session_message (
+                        id TEXT PRIMARY KEY, session_id TEXT, data TEXT, time_created INTEGER
+                    );
+                    CREATE TABLE session_part (
+                        message_id TEXT, session_id TEXT, ordinal INTEGER,
+                        type TEXT, data TEXT, time_created INTEGER
+                    );",
+                )
+                .expect("schema");
+            connection
+                .execute(
+                    "INSERT INTO session_v2 VALUES
+                        ('ses_2', NULL, 'build', '{\"id\":\"glm-5.3\",\"providerID\":\"evren\"}',
+                         0, 0, ?1, ?1, NULL, ?2, NULL)",
+                    rusqlite::params![at, root.to_string_lossy()],
+                )
+                .expect("session");
+            connection
+                .execute(
+                    "INSERT INTO session_message VALUES ('msg_2', 'ses_2', ?1, ?2)",
+                    rusqlite::params![message, at],
+                )
+                .expect("message");
+            connection
+                .execute(
+                    "INSERT INTO session_part VALUES ('msg_2', 'ses_2', 0, 'tool', ?1, ?2)",
+                    rusqlite::params![part, at],
+                )
+                .expect("part");
+        }
+
+        let context = PollContext {
+            project: agentundo_core::ProjectId::new(1).expect("project"),
+            root: &root,
+            home: temp.path(),
+            now,
+        };
+        let mut cursor = PollCursor::default();
+        let events = poll_database(&database, &context, &mut cursor).expect("polls");
+        let changes: Vec<_> = events
+            .iter()
+            .filter_map(|event| match &event.kind {
+                AdapterEventKind::ChangesObserved { files, operation } => {
+                    Some((files.clone(), operation.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(changes.len(), 1, "one call, recorded once");
+        assert_eq!(changes[0].0[0].path(), Path::new("math.js"));
+        assert_eq!(changes[0].1.model.model(), Some("glm-5.3"));
+
+        let again = poll_database(&database, &context, &mut cursor).expect("polls");
+        assert!(!again
+            .iter()
+            .any(|event| matches!(event.kind, AdapterEventKind::ChangesObserved { .. })));
+    }
+
+    /// OpenCode writes a message row while its tool call is still running. A
+    /// running call must not be consumed: it has no result yet, and consuming it
+    /// advances the watermark past the finished call, so the change is lost for
+    /// good. This is what happened in the live multi-tool session.
+    #[test]
+    fn a_running_tool_call_is_read_again_once_it_finishes() {
+        let temp = tempfile::tempdir().expect("temp");
+        let root = temp.path().join("project");
+        std::fs::create_dir(&root).expect("project");
+        let path = root.join("math.js");
+        std::fs::write(&path, "export function add() {}\n").expect("file");
+        let database = temp.path().join("opencode.db");
+        let at = 4_000_000_000_000_i64;
+        let now = Timestamp::from_millis(at + 5_000).expect("timestamp");
+        {
+            let connection = rusqlite::Connection::open(&database).expect("opens");
+            connection
+                .execute_batch(
+                    "CREATE TABLE session_v2 (
+                        id TEXT PRIMARY KEY, parent_id TEXT, agent TEXT, model TEXT,
+                        tokens_input INTEGER, tokens_output INTEGER,
+                        time_created INTEGER, time_updated INTEGER, time_archived INTEGER,
+                        directory TEXT, path TEXT
+                    );
+                    CREATE TABLE session_part (
+                        message_id TEXT, session_id TEXT, ordinal INTEGER,
+                        type TEXT, data TEXT, time_created INTEGER
+                    );",
+                )
+                .expect("schema");
+            connection
+                .execute(
+                    "INSERT INTO session_v2 VALUES
+                        ('ses_3', NULL, 'build', '{\"id\":\"glm-5.3\",\"providerID\":\"evren\"}',
+                         0, 0, ?1, ?1, NULL, ?2, NULL)",
+                    rusqlite::params![at, root.to_string_lossy()],
+                )
+                .expect("session");
+        }
+        let running = format!(
+            r#"{{"type":"tool","id":"call_running","name":"edit",
+                 "state":{{"status":"running","input":{{"path":"{path}"}}}}}}"#,
+            path = path.to_string_lossy()
+        );
+        let finished = format!(
+            r#"{{"type":"tool","id":"call_running","name":"edit",
+                 "state":{{"status":"completed","input":{{"path":"{path}"}}}}}}"#,
+            path = path.to_string_lossy()
+        );
+        let context = PollContext {
+            project: agentundo_core::ProjectId::new(1).expect("project"),
+            root: &root,
+            home: temp.path(),
+            now,
+        };
+        let mut cursor = PollCursor::default();
+        cursor.set_counter("opencode.watermark", at);
+
+        {
+            let connection = rusqlite::Connection::open(&database).expect("opens");
+            connection
+                .execute(
+                    "INSERT INTO session_part VALUES ('msg_3', 'ses_3', 0, 'tool', ?1, ?2)",
+                    rusqlite::params![running, at + 1_000],
+                )
+                .expect("part");
+        }
+        let first = poll_database(&database, &context, &mut cursor).expect("polls");
+        assert!(
+            !first
+                .iter()
+                .any(|event| matches!(event.kind, AdapterEventKind::ChangesObserved { .. })),
+            "a running call is not a change yet"
+        );
+
+        {
+            let connection = rusqlite::Connection::open(&database).expect("opens");
+            connection
+                .execute(
+                    "UPDATE session_part SET data = ?1, time_created = ?2 WHERE message_id = 'msg_3'",
+                    rusqlite::params![finished, at + 2_000],
+                )
+                .expect("finish part");
+        }
+        std::fs::write(
+            &path,
+            "export function add() {}\nexport function sub() {}\n",
+        )
+        .expect("file");
+        let second = poll_database(&database, &context, &mut cursor).expect("polls");
+        let changes: Vec<_> = second
+            .iter()
+            .filter_map(|event| match &event.kind {
+                AdapterEventKind::ChangesObserved { files, .. } => Some(files.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            changes.len(),
+            1,
+            "the finished call is recorded exactly once"
+        );
+        assert_eq!(changes[0][0].path(), Path::new("math.js"));
     }
 }
