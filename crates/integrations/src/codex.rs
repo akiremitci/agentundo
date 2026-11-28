@@ -111,6 +111,10 @@ impl ToolAdapter for CodexAdapter {
     }
 }
 
+/// How recently a rollout file must have been written for its whole content to
+/// be read on first sight.
+const FIRST_SIGHT_REPLAY_WINDOW: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
 /// Polls one rollout file. Exposed for fixture tests.
 pub fn poll_file(
     path: &Path,
@@ -135,8 +139,13 @@ pub fn poll_file(
         Some(offset) if offset <= length => offset,
         _ => {
             // First sight of a file: read its metadata line so the session is
-            // known, then start at the end. Replaying months of history into the
-            // activity log would misrepresent what happened while monitoring.
+            // known. A session that is running now, or that ended moments ago, is
+            // read from its first byte: with a five second poll interval a short
+            // run can begin and end between two polls, and skipping it would lose
+            // work the application claims to monitor. Older files start at the
+            // end so months of history are not replayed as if they happened while
+            // monitoring. Re-reading is safe: every observation carries a
+            // deduplication key.
             let mut first = String::new();
             let mut reader = file.try_clone().map_err(|error| AdapterError::Io {
                 path: path.to_path_buf(),
@@ -150,13 +159,25 @@ pub fn poll_file(
                     path: path.to_path_buf(),
                     source: error,
                 })?;
+            let mut start = length;
             if let Some(meta) = parse_session_meta(first.trim()) {
-                if working_directory_matches(&meta.cwd, &root_string) {
+                let monitored = working_directory_matches(&meta.cwd, &root_string);
+                let fresh = metadata
+                    .modified()
+                    .ok()
+                    .and_then(|modified| modified.elapsed().ok())
+                    .is_some_and(|age| age <= FIRST_SIGHT_REPLAY_WINDOW);
+                if monitored && fresh {
+                    start = 0;
+                } else if monitored {
                     emit_session_started(context, cursor, path, &meta, events);
                 }
             }
-            cursor.offsets.insert(key.clone(), length);
-            return Ok(());
+            cursor.offsets.insert(key.clone(), start);
+            if start == length {
+                return Ok(());
+            }
+            start
         }
     };
 
@@ -403,7 +424,7 @@ fn parse_session_meta_value(payload: &serde_json::Value) -> Option<SessionMeta> 
 }
 
 fn working_directory_matches(cwd: &str, root: &str) -> bool {
-    cwd == root || cwd.starts_with(&format!("{root}/"))
+    crate::directory_within(cwd, Path::new(root))
 }
 
 fn emit_session_started(
@@ -530,7 +551,20 @@ fn session_for(path: &Path, cursor: &PollCursor) -> Option<SessionRef> {
 }
 
 /// Extracts changed paths from an `apply_patch` payload.
+///
+/// Codex can send the patch in two shapes: the patch text itself, or a small
+/// script that calls `tools.apply_patch` with the patch inside a JavaScript string
+/// literal. In the second shape the newlines are written as `\n` escapes, so the
+/// text is normalised before it is scanned. Only the scan copy is normalised;
+/// nothing is executed.
 pub fn patch_paths(patch: &str, root: &Path) -> Vec<PathBuf> {
+    let normalized;
+    let patch = if patch.contains("\\n") {
+        normalized = patch.replace("\\n", "\n");
+        normalized.as_str()
+    } else {
+        patch
+    };
     let mut paths = Vec::new();
     for line in patch.lines() {
         let trimmed = line.trim();
@@ -654,6 +688,98 @@ mod tests {
         assert!(
             matches!(&change.kind, AdapterEventKind::ChangesObserved { files, .. }
             if files.iter().any(|file| file.path() == Path::new("src/a.rs")))
+        );
+    }
+
+    /// A tool can report the same directory under a different spelling. On macOS
+    /// `/tmp/x` and `/private/tmp/x` are one directory, so a plain string prefix
+    /// made the adapter ignore a real session.
+    #[test]
+    fn a_symbolic_link_spelling_of_the_root_still_matches() {
+        let temp = tempfile::tempdir().expect("temp");
+        let root = temp.path().join("project");
+        std::fs::create_dir(&root).expect("project");
+        let linked = temp.path().join("link");
+        std::os::unix::fs::symlink(&root, &linked).expect("symlink");
+        assert!(crate::directory_within(
+            linked.to_string_lossy().as_ref(),
+            &root
+        ));
+        assert!(crate::directory_within(
+            root.join("src").to_string_lossy().as_ref(),
+            &root
+        ));
+        assert!(!crate::directory_within(
+            temp.path().join("other").to_string_lossy().as_ref(),
+            &root
+        ));
+        // A reported path through the link resolves back into the project.
+        let file = root.join("math.js");
+        std::fs::write(&file, b"x").expect("file");
+        let reported = linked.join("math.js");
+        assert_eq!(
+            crate::relative_to_root(reported.to_string_lossy().as_ref(), &root),
+            Some(PathBuf::from("math.js"))
+        );
+        assert_eq!(
+            crate::relative_to_root("/etc/passwd", &root),
+            None,
+            "a path outside the project stays refused"
+        );
+    }
+
+    /// A short run can start and finish between two polls. Reading the file from
+    /// its end on first sight would drop the whole run, so a file written within
+    /// the replay window is read from the start instead.
+    #[test]
+    fn a_short_run_first_seen_when_it_ended_is_still_read() {
+        let temp = tempfile::tempdir().expect("temp");
+        let root = temp.path().join("project");
+        std::fs::create_dir_all(root.join("src")).expect("project");
+        std::fs::write(root.join("src/lib.rs"), b"fn main() {}\n").expect("file");
+        let sessions = temp.path().join(".codex/sessions/2026/11/28");
+        std::fs::create_dir_all(&sessions).expect("sessions");
+        let file = sessions.join("rollout-short.jsonl");
+        let patch = format!(
+            "{{\"type\":\"response_item\",\"payload\":{{\"type\":\"custom_tool_call\",\
+              \"call_id\":\"c1\",\"name\":\"apply_patch\",\
+              \"input\":\"*** Begin Patch\\n*** Update File: {}\\n*** End Patch\"}}}}",
+            root.join("src/lib.rs").to_string_lossy()
+        );
+        let content = format!(
+            "{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"t1\",\"cwd\":\"{}\"}}}}\n{patch}\n",
+            root.to_string_lossy()
+        );
+        std::fs::write(&file, content).expect("writes");
+
+        let context = PollContext {
+            project: agentundo_core::ProjectId::new(1).expect("project"),
+            root: &root,
+            home: temp.path(),
+            now: Timestamp::now(),
+        };
+        let mut cursor = PollCursor::default();
+        let mut events = Vec::new();
+        poll_file(&file, &context, &mut cursor, &mut events).expect("polls");
+        assert!(
+            events.iter().any(|event| matches!(
+                &event.kind,
+                AdapterEventKind::ChangesObserved { files, .. }
+                    if files.iter().any(|file| file.path() == Path::new("src/lib.rs"))
+            )),
+            "the run that ended before the first poll is still observed"
+        );
+    }
+
+    /// A Codex `exec` bridge call carries the patch inside a JavaScript string
+    /// literal, so its newlines are escapes. Reading only real newlines found no
+    /// path and the whole run was invisible.
+    #[test]
+    fn a_patch_inside_a_bridge_script_is_still_read() {
+        let script = "const patch = \"*** Begin Patch\\n*** Update File: /work/project/src/a.rs\\n@@\\n-old\\n+new\\n*** End Patch\";\ntext(await tools.apply_patch(patch));\n";
+        assert_eq!(
+            patch_paths(script, Path::new("/work/project")),
+            vec![PathBuf::from("src/a.rs")]
         );
     }
 }

@@ -340,15 +340,45 @@ pub(crate) fn read_plist_version(app: &Path) -> Option<String> {
     Some(rest[start..end].trim().to_owned())
 }
 
+/// Reports whether a directory a tool worked in belongs to the project root.
+///
+/// A tool can report the same directory under a different spelling: on macOS a
+/// project registered as `/private/tmp/x` is reported by a tool started from
+/// `/tmp/x`. Both are the same directory, so a plain string prefix is not enough
+/// evidence to ignore the report.
+pub(crate) fn directory_within(cwd: &str, root: &Path) -> bool {
+    let cwd = Path::new(cwd.trim());
+    if cwd == root || cwd.starts_with(root) {
+        return true;
+    }
+    match (fs::canonicalize(cwd), fs::canonicalize(root)) {
+        (Ok(cwd), Ok(root)) => cwd == root || cwd.starts_with(&root),
+        _ => false,
+    }
+}
+
 /// Converts an absolute or relative reported path into a project-relative one.
 ///
 /// Returns `None` for a path outside the project or one containing `..`, so an
-/// adapter can never point the reader at an unregistered file.
+/// adapter can never point the reader at an unregistered file. A path reported
+/// through a symbolic link is resolved and then checked against the resolved
+/// root, so `/tmp/x` and `/private/tmp/x` are treated as the same place while a
+/// path outside the project is still refused.
 pub(crate) fn relative_to_root(path: &str, root: &Path) -> Option<PathBuf> {
     use std::path::Component;
     let path = Path::new(path.trim());
     let relative = if path.is_absolute() {
-        path.strip_prefix(root).ok()?.to_path_buf()
+        match path.strip_prefix(root) {
+            Ok(relative) => relative.to_path_buf(),
+            Err(_) => {
+                let resolved_path = fs::canonicalize(path).ok()?;
+                let resolved_root = fs::canonicalize(root).ok()?;
+                resolved_path
+                    .strip_prefix(&resolved_root)
+                    .ok()?
+                    .to_path_buf()
+            }
+        }
     } else {
         path.to_path_buf()
     };
