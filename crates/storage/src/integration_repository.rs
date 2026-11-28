@@ -380,6 +380,24 @@ impl SqliteIntegrationRepository {
         })
     }
 
+    /// Agent name recorded on a session when it was first seen.
+    ///
+    /// This is reported evidence from the adapter, not a guess: it is what the
+    /// session itself carried. A later poll has no in-memory cache, so it is the
+    /// only way to attribute a change that arrives after the session event.
+    pub fn session_agent_name(&self, session: SessionId) -> StorageResult<Option<String>> {
+        self.database.with_connection(|connection| {
+            Ok(connection
+                .query_row(
+                    "SELECT agent_name FROM sessions WHERE id = ?1",
+                    [session.get()],
+                    |row| row.get::<_, Option<String>>(0),
+                )
+                .optional()?
+                .flatten())
+        })
+    }
+
     /// Loads an agent by name inside a scope.
     pub fn agent(
         &self,

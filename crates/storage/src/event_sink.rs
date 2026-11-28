@@ -73,14 +73,28 @@ impl StorageEventSink {
             }
         }
 
-        // A restarted process has no cache. The recorded segment is trusted
-        // evidence, so the identity is reconstructed from it instead of guessed.
+        // A restarted process has no cache, and every poll builds a fresh sink.
+        // The session row is reported evidence: it keeps the agent name the
+        // adapter saw when the session started, so a change that arrives in a
+        // later poll is still attributed to the agent that made it.
         let integrations = self.storage.integrations();
         let tool = self.registered_tool()?;
         let Some(session_id) = integrations.session_by_ref(self.project, tool, scope, session)?
         else {
             return Ok(None);
         };
+        if let Some(name) = integrations.session_agent_name(session_id)? {
+            if let Some(agent) = integrations.agent(self.project, tool, scope, &name)? {
+                let mut identity = AgentIdentity::new(&agent.name, agent.kind)?;
+                if let Some(parent) = agent.parent {
+                    if let Some(parent) = integrations.agent_by_id(parent)? {
+                        identity = identity.with_parent(&parent.name)?;
+                    }
+                }
+                return Ok(Some(identity));
+            }
+        }
+        // Without a recorded name, the newest segment is the next best evidence.
         let Some(segment) = integrations.latest_segment(session_id)? else {
             return Ok(None);
         };
@@ -649,5 +663,103 @@ mod tests {
         let IngestOutcome::Recorded { .. } = outcome else {
             panic!("the first sight of b.rs must be recorded");
         };
+    }
+
+    /// Every poll builds a fresh sink, so the in-memory agent cache is empty by
+    /// the time a change is reported. The agent of the change must still come
+    /// from reported evidence, otherwise the operation, its segment and the whole
+    /// tree above the change set lose their identity.
+    #[test]
+    fn a_change_in_a_later_poll_keeps_the_agent_the_session_reported() {
+        let (temp, storage, project, descriptor) = project_fixture();
+        std::fs::write(project.root.join("src/a.rs"), b"fn main() {}\n").expect("writes");
+        let agent = AgentIdentity::new("build", AgentKind::Unknown).expect("agent");
+        let descriptor_for_first = descriptor.clone();
+
+        // First poll: the session is announced and remembered, then the sink goes
+        // away exactly as it does when a poll ends.
+        {
+            let sink = StorageEventSink::new(storage.clone(), &project, descriptor_for_first);
+            sink.submit(event(
+                project.id,
+                "ses-1",
+                AdapterEventKind::SessionStarted {
+                    agent: Some(agent.clone()),
+                    task_ref: None,
+                    parent: None,
+                },
+                at(1_000),
+            ))
+            .expect("session");
+        }
+
+        // Second poll: a new sink, a real change, and a model.
+        std::fs::write(project.root.join("src/a.rs"), b"fn main() {\n}\n").expect("writes");
+        let sink = StorageEventSink::new(storage.clone(), &project, descriptor);
+        let model = ModelContext::unknown()
+            .with_provider("evren")
+            .expect("provider")
+            .with_model("glm-5.3")
+            .expect("model");
+        let outcome = sink
+            .submit(event(
+                project.id,
+                "ses-1",
+                AdapterEventKind::ChangesObserved {
+                    operation: OperationObservation {
+                        kind: OperationKind::Agent,
+                        instruction: None,
+                        external_ref: Some("call_1".to_string()),
+                        dedup_key: Some("opencode:ses-1:msg_1:0".to_string()),
+                        model: model.clone(),
+                    },
+                    files: vec![ObservedFile::new("src/a.rs").expect("file")],
+                },
+                at(2_000),
+            ))
+            .expect("submits");
+        let IngestOutcome::Recorded { change_set } = outcome else {
+            panic!("a new revision must be recorded");
+        };
+
+        let integrations = storage.integrations();
+        let tool = integrations
+            .tool(&ToolKey::new("opencode").expect("key"))
+            .expect("tool")
+            .expect("registered");
+        let session = integrations
+            .session_by_ref(
+                project.id,
+                tool.id,
+                "",
+                &SessionRef::new("ses-1").expect("session"),
+            )
+            .expect("lookup")
+            .expect("session");
+        let segment = integrations
+            .latest_segment(session)
+            .expect("segment lookup")
+            .expect("a change with an agent creates a segment");
+        assert!(segment.agent.get() > 0);
+        assert_eq!(segment.provider.as_deref(), Some("evren"));
+        assert_eq!(segment.model.as_deref(), Some("glm-5.3"));
+        assert_eq!(segment.session, session);
+
+        // The change set is attributed to that agent and segment.
+        let attribution = integrations
+            .change_set_attribution(change_set)
+            .expect("attribution")
+            .expect("recorded");
+        assert_eq!(attribution.agent.as_deref(), Some("build"));
+        assert_eq!(attribution.execution_segment, Some(segment.id));
+        assert_eq!(attribution.provider.as_deref(), Some("evren"));
+        assert_eq!(attribution.model.as_deref(), Some("glm-5.3"));
+
+        let stored = integrations
+            .agent_by_id(segment.agent)
+            .expect("agent lookup")
+            .expect("agent exists");
+        assert_eq!(stored.name, "build");
+        let _ = temp;
     }
 }
