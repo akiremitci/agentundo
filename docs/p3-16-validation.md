@@ -216,3 +216,59 @@ Details in `docs/p3-16-security-report.md`.
   unusable at 1M change sets (5.8 s), and the activity page was 7× slower than
   necessary until a missing index was added. See `P316-2` and the performance
   report.
+
+## Appendix — how to reproduce
+
+Every command below runs against an isolated data directory. None of them reads
+or writes the user's real AgentUndo database.
+
+```text
+# Rust and UI quality gates
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cd ui && npx tsc --noEmit && npm test -- --run && npm run build
+
+# Real local model (never downloads, never uses a paid endpoint)
+AGENTUNDO_REAL_OLLAMA_MODEL=qwen3.8:27b \
+  cargo test -p agentundo-ai --test real_ollama -- --ignored --nocapture --test-threads=1
+
+# Real tool data (read-only)
+AGENTUNDO_REAL_HOME=$HOME AGENTUNDO_REAL_PROJECT_ROOT=<project> \
+  cargo test -p agentundo-integrations --test real_environment -- --ignored --nocapture --test-threads=1
+
+# Real filesystem safety
+cargo test -p agentundo-recovery --test filesystem_safety
+
+# Performance
+AGENTUNDO_BENCH_CHANGE_SETS=10000,100000,1000000 \
+  cargo test -p agentundo-storage --test benchmark -- --ignored --nocapture --test-threads=1
+cargo test -p agentundo-storage --test query_plan -- --ignored --nocapture
+
+# Packaged app, isolated data
+AGENTUNDO_DATA_DIR=<isolated>/data \
+  <bundle>/AgentUndo.app/Contents/MacOS/agentundo-app
+```
+
+The real suites are `#[ignore]`d on purpose: a plain `cargo test` never contacts
+a provider, never reads a tool's real data and never depends on the machine it
+runs on.
+
+### Evidence kept outside the repository
+
+Screenshots (`screencapture -x -o -l<windowid>`), the soak samples and the CLI
+run transcripts were written to a temporary directory, not committed, because
+they contain local paths. The numbers they produced are transcribed in this
+matrix, in `docs/p3-16-performance-report.md` and in
+`docs/release-readiness.md`; anyone re-running the commands above regenerates
+them.
+
+### Known limits of the evidence
+
+- The packaged click-through covered ten sections, the theme switch, project
+  registration, close-to-tray and restore. The session's screen locked during the
+  provider save, so the in-window AI flows are recorded as BLOCKED, not PASS.
+- The tray menu items are not reachable through the macOS accessibility tree, so
+  they could not be automated (`P316-7`).
+- No Windows or Linux machine and no independent reviewer were available
+  (`P316-4`, `P316-1`).
