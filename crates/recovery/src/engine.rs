@@ -1636,11 +1636,15 @@ impl RecoveryEngine {
             file.journal_expected = Some(stored.hash);
         }
 
+        // Every file of the plan gets a journal row, including the ones this
+        // apply will not touch. A conflict that is kept out of the write phase
+        // is part of the operation's outcome: the row records the intended
+        // action and the conflict, so the history and the tree can tell a
+        // complete undo from one that left files behind. Without the row a
+        // partially applied undo would look exactly like a complete one.
         let journal_actions: Vec<NewFileAction> = files
             .iter()
             .filter(|file| !file.is_idempotent)
-            .filter(|file| file.skip_reason.is_none())
-            .filter(|file| file.action != FileActionType::KeepCurrent)
             .map(|file| NewFileAction {
                 path: file.path.clone(),
                 action: match file.action {
@@ -1687,6 +1691,23 @@ impl RecoveryEngine {
         if !partial_selections.is_empty() {
             self.journal
                 .mark_partial(operation_id, &partial_selections)?;
+        }
+
+        // A file the plan will not write is journaled as a conflict with its
+        // exact reason, in the same operation record, before any byte changes.
+        for file in &files {
+            if file.is_idempotent {
+                continue;
+            }
+            let Some(reason) = &file.skip_reason else {
+                continue;
+            };
+            self.journal.mark_file_action_status(
+                operation_id,
+                &file.path,
+                RecoveryFileActionStatus::Conflict,
+                Some(reason),
+            )?;
         }
 
         self.journal

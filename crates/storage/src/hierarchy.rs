@@ -558,19 +558,34 @@ impl SqliteHierarchyRepository {
                     f.file_count, f.insertions, f.deletions, f.missing_line_stats,
                     f.created_at, f.created_at,
                     COALESCE(undone.redo_of, 0), COALESCE(undone.applied, 0),
-                    COALESCE(undone.partial, 0)
+                    COALESCE(undone.partial, 0), COALESCE(undone.left_behind, 0)
              FROM change_sets cs
              JOIN change_set_facts f ON f.change_set_id = cs.id
              LEFT JOIN tools t ON t.id = f.tool_id
              LEFT JOIN tool_instances ti ON ti.id = f.tool_instance_id
              LEFT JOIN agents ag ON ag.id = f.agent_id
              LEFT JOIN sessions s ON s.id = f.session_id
-             LEFT JOIN (SELECT target_change_set_id, COUNT(*) AS redo_of, 1 AS applied,
-                               MAX(partial) AS partial
-                        FROM recovery_operations
-                        WHERE kind = 'undo' AND status = 'applied'
-                          AND target_change_set_id IS NOT NULL
-                        GROUP BY target_change_set_id) undone
+             LEFT JOIN (SELECT undo.target_change_set_id,
+                               COUNT(*) AS redo_of,
+                               MAX(undo.all_applied) AS applied,
+                               MAX(undo.partial) AS partial,
+                               MAX(undo.left_behind) AS left_behind
+                        FROM (SELECT o.id,
+                                     o.target_change_set_id,
+                                     MAX(o.partial) AS partial,
+                                     CASE WHEN COUNT(a.id) = 0 THEN 1
+                                          ELSE MIN(CASE WHEN a.status = 'applied' THEN 1 ELSE 0 END)
+                                     END AS all_applied,
+                                     MAX(CASE WHEN a.status IN ('conflict', 'skipped',
+                                                                'failed', 'pending')
+                                              THEN 1 ELSE 0 END) AS left_behind
+                              FROM recovery_operations o
+                              LEFT JOIN recovery_file_actions a
+                                     ON a.recovery_operation_id = o.id
+                              WHERE o.kind = 'undo' AND o.status = 'applied'
+                                AND o.target_change_set_id IS NOT NULL
+                              GROUP BY o.id) undo
+                        GROUP BY undo.target_change_set_id) undone
                     ON undone.target_change_set_id = f.change_set_id
              {where_sql}
              ORDER BY cs.created_at DESC, cs.id DESC
@@ -1026,6 +1041,7 @@ fn map_change_set(row: &Row<'_>) -> rusqlite::Result<HierarchyNode> {
     let redo_of: i64 = row.get(27)?;
     let applied: i64 = row.get(28)?;
     let partial: i64 = row.get(29)?;
+    let left_behind: i64 = row.get(30)?;
     Ok(HierarchyNode {
         key: format!("change_set:{}", row.get::<_, i64>(0)?),
         level: HierarchyLevel::ChangeSets,
@@ -1055,9 +1071,9 @@ fn map_change_set(row: &Row<'_>) -> rusqlite::Result<HierarchyNode> {
         line_stats_complete: number(row, 24)? == 0,
         first_at: row.get(25)?,
         last_at: row.get(26)?,
-        undoable: applied == 0 || partial > 0,
-        redoable: applied > 0 && redo_of > 0,
-        partially_undone: partial > 0,
+        undoable: applied == 0 || partial > 0 || left_behind > 0,
+        redoable: redo_of > 0,
+        partially_undone: partial > 0 || left_behind > 0,
         unknown_attribution: false,
     })
 }
@@ -1107,7 +1123,12 @@ mod tests {
 
     use crate::data_dir::DataPaths;
     use crate::integration_repository::IngestRequest;
+    use crate::recovery_journal::{NewFileAction, NewRecoveryOperation};
     use crate::storage::Storage;
+    use crate::{
+        RecoveryFileActionKind, RecoveryFileActionStatus, RecoveryOperationKind,
+        RecoveryOperationStatus,
+    };
 
     fn fixture() -> (tempfile::TempDir, Storage, ProjectId) {
         let temp = tempfile::tempdir().expect("temp dir");
@@ -1998,5 +2019,149 @@ mod tests {
             )
             .expect("empty search");
         assert!(empty.nodes.is_empty());
+    }
+
+    /// A change set whose undo kept a conflicted file is not fully undone. The
+    /// tree must keep it undoable and flag it, otherwise the screen claims a
+    /// file was restored while its content is still the agent's.
+    #[test]
+    fn an_undo_that_left_a_conflicted_file_is_not_reported_as_complete() {
+        let (_temp, storage, project) = fixture();
+        let opencode = descriptor("opencode", "OpenCode");
+        let change_set = record(
+            &storage,
+            project,
+            &opencode,
+            "main",
+            "deepseek",
+            "s1",
+            "a.rs",
+            None,
+            Some(b"one\n"),
+            1_000,
+        );
+
+        let journal = storage.recovery_journal();
+        let operation = journal
+            .create_operation_with_actions(
+                NewRecoveryOperation {
+                    project_id: project,
+                    kind: RecoveryOperationKind::Undo,
+                    scope_json: "{\"file\":\"a.rs\"}".to_string(),
+                    fingerprint: "sha256:test".to_string(),
+                    target_change_set_id: Some(change_set),
+                    redo_of: None,
+                },
+                &[
+                    NewFileAction {
+                        path: "a.rs".to_string(),
+                        action: RecoveryFileActionKind::Restore,
+                        expected_current_hash: None,
+                        target_hash: None,
+                    },
+                    NewFileAction {
+                        path: "b.rs".to_string(),
+                        action: RecoveryFileActionKind::Restore,
+                        expected_current_hash: None,
+                        target_hash: None,
+                    },
+                ],
+            )
+            .expect("operation");
+        journal
+            .mark_file_action_status(operation, "a.rs", RecoveryFileActionStatus::Applied, None)
+            .expect("applied");
+        journal
+            .mark_file_action_status(
+                operation,
+                "b.rs",
+                RecoveryFileActionStatus::Conflict,
+                Some("b.rs: current content kept; file skipped"),
+            )
+            .expect("conflict");
+        journal
+            .mark_status(operation, RecoveryOperationStatus::Applied, None)
+            .expect("status");
+
+        let hierarchy = storage.hierarchy();
+        let tools = hierarchy
+            .children(
+                project,
+                &HierarchyParent::default(),
+                &HierarchyFilter::default(),
+                0,
+                50,
+            )
+            .expect("tools");
+        drop(tools);
+        let agents = hierarchy
+            .children(
+                project,
+                &HierarchyParent {
+                    level: Some(HierarchyLevel::Tools),
+                    tool: Some("opencode".to_string()),
+                    ..HierarchyParent::default()
+                },
+                &HierarchyFilter::default(),
+                0,
+                50,
+            )
+            .expect("agents");
+        let agent_id = agents.nodes.first().and_then(|node| node.agent_id);
+        let models = hierarchy
+            .children(
+                project,
+                &HierarchyParent {
+                    level: Some(HierarchyLevel::Agents),
+                    tool: Some("opencode".to_string()),
+                    agent_id,
+                    ..HierarchyParent::default()
+                },
+                &HierarchyFilter::default(),
+                0,
+                50,
+            )
+            .expect("models");
+        let segments = hierarchy
+            .children(
+                project,
+                &HierarchyParent {
+                    level: Some(HierarchyLevel::Models),
+                    tool: Some("opencode".to_string()),
+                    agent_id,
+                    provider: models.nodes[0].provider.clone(),
+                    model: models.nodes[0].model.clone(),
+                    ..HierarchyParent::default()
+                },
+                &HierarchyFilter::default(),
+                0,
+                50,
+            )
+            .expect("segments");
+        let leaf = hierarchy
+            .children(
+                project,
+                &HierarchyParent {
+                    level: Some(HierarchyLevel::Segments),
+                    tool: Some("opencode".to_string()),
+                    agent_id,
+                    provider: models.nodes[0].provider.clone(),
+                    model: models.nodes[0].model.clone(),
+                    segment_id: segments.nodes[0].segment_id,
+                    ..HierarchyParent::default()
+                },
+                &HierarchyFilter::default(),
+                0,
+                50,
+            )
+            .expect("leaves");
+        let node = leaf
+            .nodes
+            .iter()
+            .find(|node| node.change_set_id == Some(change_set.get()))
+            .expect("the change set");
+        assert!(node.partially_undone, "a kept file makes the undo partial");
+        assert!(node.undoable, "the change set stays undoable");
+        assert!(node.redoable, "the applied part stays redoable");
     }
 }

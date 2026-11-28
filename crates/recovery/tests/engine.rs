@@ -1177,11 +1177,28 @@ fn per_file_keep_current_skips_only_that_file() {
     assert_eq!(harness.read(&conflicted), b"manual edit");
     assert_eq!(harness.read("src/clean.txt"), b"clean-before");
 
-    // Only the applied file is journaled.
+    // The applied file and the kept file are both journaled: the kept one as a
+    // conflict, so the operation never looks like a complete undo.
     let history = harness.history();
     assert_eq!(history.len(), 1);
-    assert_eq!(history[0].file_actions.len(), 1);
-    assert_eq!(history[0].file_actions[0].path, "src/clean.txt");
+    assert_eq!(history[0].file_actions.len(), 2);
+    let clean = history[0]
+        .file_actions
+        .iter()
+        .find(|action| action.path == "src/clean.txt")
+        .expect("applied action is journaled");
+    assert_eq!(clean.status, RecoveryFileActionStatus::Applied);
+    let kept = history[0]
+        .file_actions
+        .iter()
+        .find(|action| action.path == conflicted)
+        .expect("kept action is journaled");
+    assert_eq!(kept.status, RecoveryFileActionStatus::Conflict);
+    assert!(kept
+        .conflict_reason
+        .as_deref()
+        .unwrap_or_default()
+        .contains("current content kept"));
 }
 
 #[test]
@@ -1970,8 +1987,19 @@ fn non_empty_overrides_disable_the_global_restore_anyway_fallback() {
 
     let history = harness.history();
     assert_eq!(history.len(), 1);
-    assert_eq!(history[0].file_actions.len(), 1);
-    assert_eq!(history[0].file_actions[0].path, "src/listed.txt");
+    assert_eq!(history[0].file_actions.len(), 2);
+    let listed = history[0]
+        .file_actions
+        .iter()
+        .find(|action| action.path == "src/listed.txt")
+        .expect("applied action is journaled");
+    assert_eq!(listed.status, RecoveryFileActionStatus::Applied);
+    let unlisted = history[0]
+        .file_actions
+        .iter()
+        .find(|action| action.path == "src/unlisted.txt")
+        .expect("kept action is journaled");
+    assert_eq!(unlisted.status, RecoveryFileActionStatus::Conflict);
 }
 
 /// Converts a core identifier to the `u64` used by selections and plans.

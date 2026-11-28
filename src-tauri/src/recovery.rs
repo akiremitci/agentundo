@@ -2806,10 +2806,30 @@ mod tests {
         // The unrivaled file keeps the content the user chose to keep.
         assert_eq!(fixture.read("src/b.rs"), b"b tampered\n".to_vec());
 
+        // Both files of the plan are journaled: a.rs as applied, b.rs as a
+        // conflict, so the history never reports a complete undo of the change
+        // set while b.rs still holds the user's content.
         let operations = fixture.journal_operations();
         assert_eq!(operations.len(), 1);
-        assert_eq!(operations[0].file_actions.len(), 1);
-        assert_eq!(operations[0].file_actions[0].path, "src/a.rs");
+        assert_eq!(operations[0].file_actions.len(), 2);
+        let applied = operations[0]
+            .file_actions
+            .iter()
+            .find(|action| action.path == "src/a.rs")
+            .expect("applied action");
+        assert_eq!(
+            applied.status,
+            agentundo_storage::RecoveryFileActionStatus::Applied
+        );
+        let kept = operations[0]
+            .file_actions
+            .iter()
+            .find(|action| action.path == "src/b.rs")
+            .expect("kept action");
+        assert_eq!(
+            kept.status,
+            agentundo_storage::RecoveryFileActionStatus::Conflict
+        );
         #[cfg(unix)]
         assert_eq!(fixture.mode("src/a.rs"), 0o600);
         assert!(fixture.temp_leftovers().is_empty());
