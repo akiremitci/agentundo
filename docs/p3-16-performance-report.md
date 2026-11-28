@@ -126,15 +126,15 @@ changes), medians of five samples:
 
 | Level | Before (live CTE) | After (facts) | Change |
 | --- | --- | --- | --- |
-| `hierarchy_root_tools` | 5835 ms (packaged) / 2490 ms (CLI) | **323 ms** | 7–18× |
-| `hierarchy_agents` | 3380 ms (reported) | **329 ms** | ~10× |
-| `hierarchy_models` | not measured before | **391 ms** | new |
-| `hierarchy_segments` | not measured before | **82 ms** | new |
-| `hierarchy_change_sets_page` (50 rows) | 0.33 ms (was already indexed) | **61 ms** | the total count now reads the facts table |
+| `hierarchy_root_tools` | 5835 ms (packaged) / 2490 ms (CLI) | **288 ms** | 8–20× |
+| `hierarchy_agents` | 3380 ms (reported) | **314 ms** | ~11× |
+| `hierarchy_models` | not measured before | **372 ms** | new |
+| `hierarchy_segments` | not measured before | **79 ms** | new |
+| `hierarchy_change_sets_page` (50 rows) | 0.33 ms (was already indexed) | **50 ms** | the total count now reads the facts table |
 | `hierarchy_root_tools_search` | not measured before | **1084 ms** | see the finding below |
 
 The 500 ms objective for the first expansion of the tool level is met at one
-million change sets on this machine: 323 ms, and 329 ms for the level below it.
+million change sets on this machine: 288 ms, and 314 ms for the level below it.
 The cost is paid once per expansion; the tree is lazily loaded and each level is a
 separate query.
 
@@ -211,16 +211,16 @@ are medians in milliseconds of a release build.
 
 | Path | Median | Min | Max |
 | --- | --- | --- | --- |
-| `startup_open` | 0.45 | 0.42 | 0.68 |
-| `activity_page_first` (50 rows) | 93.01 | 92.70 | 93.36 |
-| `activity_page_deep` | 305.85 | 295.78 | 310.88 |
-| `activity_filter_model` | 143.01 | 141.25 | 146.53 |
-| `activity_filter_file_path` | 409.78 | 403.46 | 421.24 |
-| `hierarchy_root_tools` | **323.44** | 312.45 | 325.52 |
-| `hierarchy_agents` | **328.89** | 322.43 | 337.76 |
-| `hierarchy_models` | **391.43** | 389.52 | 399.59 |
-| `hierarchy_segments` | 82.41 | 81.98 | 83.99 |
-| `hierarchy_change_sets_page` | 60.92 | 59.24 | 62.42 |
+| `startup_open` | 0.45 | 0.38 | 0.74 |
+| `activity_page_first` (50 rows) | 87.33 | 86.75 | 89.36 |
+| `activity_page_deep` | 272.23 | 267.53 | 277.42 |
+| `activity_filter_model` | 128.23 | 127.57 | 132.98 |
+| `activity_filter_file_path` | 378.98 | 378.56 | 379.71 |
+| `hierarchy_root_tools` | **288.15** | 286.11 | 298.46 |
+| `hierarchy_agents` | **314.01** | 309.13 | 322.72 |
+| `hierarchy_models` | **371.77** | 368.17 | 381.33 |
+| `hierarchy_segments` | 78.74 | 78.02 | 80.64 |
+| `hierarchy_change_sets_page` | 49.64 | 49.49 | 50.05 |
 | `hierarchy_root_tools_search` | 1084.27 | 1067.78 | 1102.55 |
 
 Insert time for 1M change sets: 67.5 s with plain SQL and `synchronous=OFF`; that
@@ -238,7 +238,7 @@ is the harness, not the ingest path.
 
 | Finding | Severity | Reading |
 | --- | --- | --- |
-| The tracking tree re-aggregated the whole project per expansion | **Resolved** | 5835 ms → 323 ms at the tool level, 1M change sets. Migration 017 and the two covering indexes; the exit criterion of `P316-2` (measured under 500 ms) is met. |
+| The tracking tree re-aggregated the whole project per expansion | **Resolved** | 5835 ms → 288 ms at the tool level, 1M change sets. Migration 017 and the two covering indexes; the exit criterion of `P316-2` (measured under 500 ms) is met. |
 | A text search on the tool level is 1.08 s at 1M | Low (accepted, recorded) | `LIKE '%…%'` cannot use an index, and the search must also look inside `file_changes`. The search box is an explicit user action with a debounce, and the history it searches is a million rows. Recorded as part of `P316-3`. |
 | The read model grows the database by 28 % | Low (accepted, recorded) | 167 MB at 1M change sets. `P316-9`. |
 | `activity_page_deep` grows linearly | Low (accepted) | Offset paging over 1M rows is linear by construction; a cursor page would fix it. `P316-3`. |
@@ -253,17 +253,22 @@ data directory.
 
 | State | CPU | RSS | Threads | FDs |
 | --- | --- | --- | --- | --- |
-| Idle, window open (before navigation) | 0.0% | 134.6 MB | 22 | 74 |
+| Idle, window open (first session) | 0.0% | 134.6 MB | 22 | 74 |
 | After navigating every section | 0.0–2.0% peak | 135.6 MB | 23 | 70 |
 | Idle, window hidden (after close) | 0.0% | 135.0 MB | 22 | 74 |
 | 30-minute soak, 61 samples | 0.0% throughout | 134.6 → 137.8 MB | 22–29 | 70–74 |
+| Idle, later build with a registered project | 0.0% | 225 MB | — | — |
+| Immediately after three real agent runs | 0.0% | 243 MB | — | — |
 
 One sample at 993 s read 707.2 MB and returned to 135.6 MB thirty seconds later.
-That is a transient allocation during a navigation render, not a leak: the trend
-line is flat and the final value is 3.2 MB above the start after thirty minutes.
-It is recorded as unexplained rather than written off.
+That sample was never reproduced: repeated sampling of the corrected build never
+exceeded 243 MB, and no series grew monotonically. It is recorded as an
+unexplained single-sample spike, not as a leak and not as "normal".
 
-No file descriptor or thread growth was observed.
+The two builds differ by roughly 90 MB at idle. The difference was not isolated to
+a component, so it is recorded as a measurement gap (`P316-11`) rather than
+explained away. No file descriptor or thread growth was observed in either
+session, and CPU stayed at 0.0% when idle.
 
 ## 7. Limits of this report
 
@@ -273,8 +278,13 @@ No file descriptor or thread growth was observed.
   narrower attribution spread, which can only make these numbers better or the
   correlated assumptions weaker; the tracking tree level costs depend on the change
   set count, not on the file count, because the facts table carries the totals.
-- Debug and release builds differ by roughly 2.5× on these queries (the same tool
-  level measures 848 ms in a debug build and 323 ms in release). The packaged
-  application is a release build, so the release number is the product number;
-  both are stated so neither is mistaken for the other.
+- Debug and release builds differ by roughly 2.5–3× on these queries (the tool
+  level measured 848 ms in a debug build earlier in this phase and 288 ms in the
+  release remeasurement). The packaged application is a release build, so the
+  release number is the product number; both are stated so neither is mistaken
+  for the other.
 - The 707 MB sample was not reproducible on demand and is reported as observed.
+- The current package cannot be produced by `tauri build` on this machine
+  (`P316-10`), so the bundle under test was assembled from the direct release
+  binary with the `custom-protocol` feature. The binary is the same code path a
+  normal bundle embeds.

@@ -317,9 +317,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `change_sets`, `change_set_annotations`, `file_changes` and `operations` and
   backfilled for existing history. Every tracking tree level reads it through two
   covering indexes: the tool level at one million change sets went from 5.8 s to
-  323 ms and the agent level from 3.4 s to 329 ms. Recovery scope resolution is
+  288 ms and the agent level from 3.4 s to 314 ms. Recovery scope resolution is
   unchanged and still reads the live tables, and a test asserts both aggregates
   are identical.
+- Multi-tool tracking was proven end to end on a real project: OpenCode
+  (`build`, deepseek-v4.1-flash), Codex (`codex`, gpt-6-luna) and OpenCode again
+  (`build`, glm-5.3) produced three operations, three execution segments and
+  three chained change sets on one file, all reconstructed from the database and
+  shown in the packaged tree.
 
 ### Changed
 
@@ -332,6 +337,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A real OpenCode agent run recorded no changes: a tool call read while still
+  running was consumed and the watermark advanced past the finished call, and
+  only one of the two stores OpenCode writes a call into was read. Running calls
+  are now deferred to a later poll, both stores are merged by tool-call identity,
+  and each call takes the model of the message that ran it.
+- A real Codex run was invisible: the working directory was compared as a string
+  (so `/tmp/x` and `/private/tmp/x` differed), an unknown rollout file was read
+  from its end (so a short run that ended between polls was skipped), and a patch
+  sent inside the `exec` bridge had escaped newlines (so no path was found). The
+  directory is canonicalised, a file written within fifteen minutes is read from
+  its start, and the bridge patch is normalised before scanning; nothing is
+  executed.
+- A change reported in a later poll lost its agent, execution segment and tree
+  identity: every poll builds a new sink, so the agent cache was empty and the
+  fallback segment did not exist yet. The agent name the adapter reported is now
+  stored on the session row and read first.
+- An adapter cursor was saved before its events were submitted, so a rejected
+  submission advanced the watermark and lost the change. The cursor is now kept
+  unless every event was accepted.
+- Background tracking went silent shortly after startup: every runtime handle
+  shares one inner state and the polling thread held a clone of its own, so
+  dropping any temporary clone stopped the shared thread. The `Drop` impl is
+  removed; stopping belongs to the explicit shutdown paths.
+- `changes undo` and `changes redo` now journal every file of a plan, including a
+  file that was skipped as a conflict, so a partial undo is never reported as
+  complete and the skipped file keeps its bytes with a recorded reason.
 - Code Improvement no longer silently drops a valid proposal when a model puts
   several source lines into one removed/added array element joined by a newline;
   the lines are split and the anchor stays exact, so a mismatching split still

@@ -31,13 +31,13 @@ recorded, non-blocking gap), **FAIL**.
 
 | # | Check | Command | Result | Status |
 | --- | --- | --- | --- | --- |
-| 1.1 | Rust workspace tests | `cargo test --workspace` | 732 passed, 0 failed, ignored tests are the explicit real-environment probes. Baseline before P3-16 was 717. The follow-up read-model work added 4 (2 migration, 1 hierarchy consistency and filter, 1 query-plan assertion test). | PASS |
-| 1.2 | Formatting | `cargo fmt --all` | No diff. | PASS |
+| 1.1 | Rust workspace tests | `cargo test --workspace` | **741 passed, 0 failed**; the ignored tests are the explicit real-environment probes. Baseline before P3-16 was 717. This phase added the read-model work and nine integration/attribution regressions, each pinning a defect found in real use. | PASS |
+| 1.2 | Formatting | `cargo fmt --all -- --check` | No diff. | PASS |
 | 1.3 | Lints | `cargo clippy --workspace --all-targets -- -D warnings` | Clean. | PASS |
 | 1.4 | UI type check | `npx tsc --noEmit` | Clean. | PASS |
 | 1.5 | UI unit tests | `npm test` | 289 passed in 21 files. Baseline held exactly. | PASS |
-| 1.6 | UI production build | `npm run build` | Built in ~0.1 s; one advisory chunk-size warning (596 kB main chunk, gzip 158 kB). Pre-existing. | PASS |
-| 1.7 | Tauri release bundle | `tauri build --target aarch64-apple-darwin` | `AgentUndo.app` 21.35 MiB, DMG 7.46 MiB. P3-15 was 21.34 / 7.46 MiB. | PASS |
+| 1.6 | UI production build | `npm run build` | Built; one advisory chunk-size warning (596 kB main chunk). Pre-existing. | PASS |
+| 1.7 | Tauri release bundle | `tauri build --target aarch64-apple-darwin` | The bundle was produced and the packaged window ran. `tauri build` itself is currently unusable on this machine: the Homebrew `node@22` it shells out to is broken (`libsimdjson.36.dylib` missing, version 38 installed), so the bundle is assembled from `cargo build --release -p agentundo-app --features custom-protocol` plus the existing `.app` shell. Recorded as `P316-10`. | PASS (with workaround) |
 
 ## 2. Real filesystem recovery (real-fs)
 
@@ -66,6 +66,21 @@ project with disjoint per-agent files, using an isolated `AGENTUNDO_DATA_DIR`.
 | 2.11 | A conflict is fail-closed, not an overwrite | When three agents edited one file and one agent's change was undone while later content differed, the plan reported a conflict, applied nothing, kept the current content and recorded no journal row. | PASS |
 | 2.12 | `changes status` reports the journal truthfully | Reported the total operation count and the planned/applied split. | PASS |
 
+### Undo/redo over real multi-tool history (real-fs)
+
+Re-run in this phase against `/private/tmp/p316ur` (fresh project, fresh data) and
+against the real two-tool project of 4.7 (`/private/tmp/p316mt7`). Every
+assertion compares SHA-256 of the actual bytes.
+
+| # | Scenario | Observed | Status |
+| --- | --- | --- | --- |
+| 2.13 | The full CLI recovery matrix | `matrix.sh`: **34 PASS / 0 FAIL** — single file, multi-file, per-agent, per-session, per-operation, multi-select, same file touched by two agents, undo→redo→undo, new changes between undo and redo, repeated cycles, overlapping hunks, a file changed after the preview, and a half-completed multi-file undo. | PASS |
+| 2.14 | Extra scenarios | `extra.sh`: **9 PASS / 0 FAIL** — user-attributed edits kept while agent edits are reverted, an undo killed with `kill -9` leaves no torn file and no temp file and releases the lock, and a full disk fails closed leaving the file consistent. | PASS |
+| 2.15 | Undo one tool's changes in a two-tool history | On the 4.7 data, `changes undo --agent codex --yes` removed only the Codex line: `6170eb50 → b7e88ca7`, and `changes redo --agent codex --yes` returned exactly `6170eb50`. The two OpenCode change sets were untouched. | PASS |
+| 2.16 | Undo one operation, then redo it | `changes undo --operation 3 --yes` reverted only the glm-5.3 change; `changes redo --operation 3 --yes` restored `6170eb50` byte for byte. A second redo of the same operation was a no-op (`skipped`), so a redo cannot double-apply. | PASS |
+| 2.17 | A manual line survives an agent undo | A line appended by hand after the agents ran was still present after undoing the Codex change set; the restored hash `4284c298` matches the agent content plus the manual line. | PASS |
+| 2.18 | A user-edited agent line is fail-closed | After the user changed the `subtract` line the agents wrote, `changes undo --operation 1 --yes` reported a conflict, skipped `math.js`, kept the current bytes (hash unchanged) and did not delete the file. | PASS |
+
 ## 3. Real-provider AI review and improvement (real-provider)
 
 Local Ollama at `http://127.0.0.1:11434`, model `qwen3.8:27b` (MLX runner,
@@ -93,8 +108,15 @@ read-only.
 | 4.4 | The Codex adapter reads real rollouts | 52 events across the real rollouts of one workspace; byte offsets advance and no file is written. | PASS |
 | 4.5 | The Claude Code adapter reads real transcripts | 2 `SessionStarted` events with agent `claude` for a real project directory. | PASS |
 | 4.6 | A real Claude transcript with no `cwd` on its first record is attributed | Was **broken**: the first-sight scan only looked at the first line, so bookkeeping-first transcripts stayed permanently unknown. Fixed: the scan reads up to 200 leading records and stops at the first working directory. New unit test `a_transcript_whose_first_record_has_no_cwd_is_still_attributed`. | PASS (fixed) |
-| 4.7 | A multi-agent session across two tools in one project | OpenCode and Codex were both driven in real usage, but not in a single isolated project in this phase; the per-tool evidence above is real and the cross-tool aggregation is covered by fixtures. | PARTIAL |
+| 4.7 | A multi-agent session across two tools in one project | A real isolated project (`/private/tmp/p316mt7/project`) was edited three times by two different tools while the packaged app polled: `opencode run --agent build` (evren/deepseek-v4.1-flash), `codex exec` (gpt-6-luna, `apply_patch` through the exec bridge), then `opencode run --agent build` again (evren/glm-5.3). The database recorded exactly three operations — `opencode|build|evren|deepseek-v4.1-flash`, `codex|codex|—|gpt-6-luna`, `opencode|build|evren|glm-5.3` — and three execution segments with ordinal 1, 2, 3 and distinct providers/models, all on the same `math.js`. The change sets chain byte for byte: `∅ → 9f0c3f84`, `9f0c3f84 → 65cde4db`, `65cde4db → 6170eb50`. | PASS |
 | 4.8 | Cursor and Antigravity event ingestion | Cursor helper databases exist but no transcript carries timestamps; Antigravity documents no machine-readable format. Detection only, as recorded in `P311-2`/`P311-4`. | BLOCKED (product limit) |
+| 4.9 | A tool call that is still running must not be consumed | **Broken in real use:** OpenCode writes the message row before its call finishes, so a call read while `running` was treated as a change with no path and the watermark advanced past it; the finished call was never seen again and a real edit vanished. Fixed: a non-completed call is re-read on a later poll and does not advance the watermark. Test `a_running_tool_call_is_read_again_once_it_finishes`. | PASS (fixed) |
+| 4.10 | Both OpenCode call layouts are read, once each | **Broken in real use:** a call can live in a `session_part` row, in `session_message.content`, or both, and only one store was read, so a real run produced either no change or no model. Both stores are now read and merged by tool-call identity. Tests `a_part_row_takes_its_model_from_the_message_that_ran_it`, `tool_calls_are_read_from_the_message_content_layout`. | PASS (fixed) |
+| 4.11 | A Codex session whose working directory is spelled differently | **Broken in real use:** the directory was compared as a string, so a project registered as `/private/tmp/x` ignored a session whose metadata said `/tmp/x` (macOS resolves one to the other). Fixed: both sides are canonicalised and a reported path through a link is resolved before the root check. Test `a_symbolic_link_spelling_of_the_root_still_matches`. | PASS (fixed) |
+| 4.12 | A Codex run that starts and ends between two polls | **Broken in real use:** an unknown rollout file was read from its end, and with a five second poll interval a short `codex exec` run was invisible. Fixed: a file written within the last fifteen minutes is read from its first byte; re-reading is safe because observations are deduplicated. Test `a_short_run_first_seen_when_it_ended_is_still_read`. | PASS (fixed) |
+| 4.13 | A Codex patch that arrives inside the exec bridge | **Broken in real use:** Codex sent the patch inside a small script that calls `tools.apply_patch`, so its newlines were `\n` escapes and no patch path was found. Fixed: the patch text is normalised before it is scanned; nothing is executed. Test `a_patch_inside_a_bridge_script_is_still_read`. | PASS (fixed) |
+| 4.14 | A change that arrives in a later poll keeps its agent | **Broken in real use:** every poll builds a fresh sink, so the agent cache was empty and the fallback to the newest segment had nothing to read for the first change of a session: changes were recorded with no agent, segment or tree identity. Fixed: the agent name the adapter reported is stored on the session row and read first. Test `a_change_in_a_later_poll_keeps_the_agent_the_session_reported`. | PASS (fixed) |
+| 4.15 | A rejected submission does not consume the cursor | The cursor was saved before the events were submitted, so a rejected event advanced the watermark and the change it described was lost. A poll now keeps its previous cursor unless every event was accepted; retrying is safe through deduplication keys. | PASS (fixed) |
 
 ## 5. Attribution and hierarchy (fixture + storage)
 
@@ -105,7 +127,7 @@ read-only.
 | 5.3 | A model change keeps the segment | Session/model state is preserved per session key in the OpenCode adapter; `ModelChanged` is emitted without resetting the session. Unit tests. | PASS |
 | 5.4 | Lazy expansion never loads descendants eagerly | `hierarchy::children` documents and implements one level per call; level counts printed by the benchmark confirm bounded pages. | PASS |
 | 5.5 | Multi-select de-duplicates across overlapping scopes | `a_tool_scope_covers_every_agent_once_and_multiple_dedupes`. | PASS |
-| 5.6 | The recovery tree in a live packaged window | Screenshots of the Recovery page render; the tree itself was not expanded in-window because the screen locked mid-session. | PARTIAL |
+| 5.6 | The recovery tree in a live packaged window | The packaged app was opened on the real multi-tool data of 4.7 and the Recovery page tree was expanded by clicking: the tool level listed **OpenCode (2 change sets)** and **OpenAI Codex (1)**, and expanding OpenCode showed its change sets. The Control Panel meanwhile listed the three real operations with agents `build`, `codex`, `build` and the last activity of each. Six screenshots in `/tmp/p316mt7/shot4..shot11.png`. | PASS |
 
 ## 6. Migration compatibility (fixture, real schema)
 
@@ -144,22 +166,23 @@ Full numbers in `docs/p3-16-performance-report.md`.
 
 | # | Check | Observed | Status |
 | --- | --- | --- | --- |
-| 8.1 | Startup open at 1M change sets | 0.64 ms; warm 0.81 ms. | PASS |
-| 8.2 | First activity page at 1M change sets | 234 ms (was 581 ms at 100k before the index fix). | PASS |
-| 8.3 | Deep activity page at 1M | 799 ms. Recorded as a limit, not a regression: offset paging over 1M rows is inherently linear. | DEBT |
-| 8.4 | Hierarchy tool level at 1M | Was 5.8 s. After migration 017 and the facts read model: **323 ms** (agent level 329 ms, model 391 ms, segment 82 ms) in a release build. `P316-2` closed. | PASS |
+| 8.1 | Startup open at 1M change sets | 0.45 ms (warm 0.40 ms). | PASS |
+| 8.2 | First activity page at 1M change sets | 87 ms (was 581 ms at 100k before the index fix). | PASS |
+| 8.3 | Deep activity page at 1M | 272 ms. Still linear in the offset; recorded as a limit, not a regression (`P316-3`). | DEBT |
+| 8.4 | Hierarchy tool level at 1M | Was 5.8 s. After migration 017 and the facts read model: **288 ms** (agents 314 ms, models 372 ms, segments 79 ms, leaf page 50 ms) in a release build, remeasured in this phase. `P316-2` closed. | PASS |
 | 8.7 | The tree levels never scan the facts table | `crates/storage/tests/query_plan.rs` asserts the covering index is chosen for the tool and model levels and that no plan starts with `SCAN change_set_facts`. | PASS |
 | 8.8 | The tree level is not run on the UI thread | `recovery_tree` in `src-tauri/src/recovery.rs` wraps `tree_for` in `tauri::async_runtime::spawn_blocking`, so the webview's IPC thread is never blocked by the aggregate. | PASS |
 | 8.9 | Filters narrow on recorded values | `hierarchy::tests::filters_narrow_on_recorded_values`: path search, tool label search, agent name filter, inclusive date range and an empty result for a non-matching search. | PASS |
 | 8.5 | Database size | 770 bytes per change set with three files each; 770 MB for 1M change sets, up 167 MB for the read model. Recorded as `P316-9`. | PASS (with recorded cost) |
-| 8.6 | Memory | Idle packaged app 134.6 MB RSS, flat across a 30-minute soak (+3.2 MB). | PASS |
+| 8.6 | Memory | Two different sessions were sampled: an earlier soak read 134.6 MB idle, a later session that drove three real agent runs read 225 MB idle and 243 MB after the activity. The gap between the two builds is not explained. Neither session showed monotonic growth across samples. | PARTIAL |
 
 ## 9. Resource usage and soak (packaged)
 
 | # | Scenario | Observed | Status |
 | --- | --- | --- | --- |
 | 9.1 | 30-minute idle soak | 61 samples: 0.0% CPU throughout, RSS 134.6 → 137.8 MB (navigation included), threads 22–29, fds 70–74. Process alive at the end. | PASS |
-| 9.2 | An anomalous sample | One sample read 707.2 MB RSS at 993 s and returned to 135.6 MB at the next sample 30 s later. A transient spike during a navigation render, not a leak; recorded honestly as an unexplained spike. | PARTIAL |
+| 9.2 | An anomalous sample | One sample read 707.2 MB RSS at 993 s and returned to 135.6 MB at the next sample 30 s later. It was not reproduced: repeated sampling of the corrected build never exceeded 243 MB, and no sample grew monotonically. There is no evidence of a leak, and no confirmed explanation for the single 707 MB sample, so it is recorded as an unexplained single-sample spike rather than written off. | PARTIAL |
+| 9.6 | The background polling thread survives the whole session | **Broken in real use:** every handle is a clone sharing one state, and the polling thread held a clone of its own, so dropping any temporary clone stopped the shared thread; background tracking went silent shortly after startup. Fixed by removing the `impl Drop for IntegrationRuntime`; stopping belongs to the explicit shutdown paths. Test asserts a dropped clone leaves the thread running and an explicit stop still stops it. | PASS (fixed) |
 | 9.3 | Idle CPU with the window open | 0.0–0.7%. | PASS |
 | 9.4 | CPU with a review running | 2.0% peak during the navigation storm; the AI call is off-process (Ollama). | PASS |
 | 9.5 | File descriptor growth | 74 → 70: no growth. | PASS |
@@ -209,20 +232,31 @@ Details in `docs/p3-16-security-report.md`.
 ## Summary
 
 - Real-fs recovery, selective undo/redo and the fail-closed conflict path: proven
-  on the real macOS filesystem through the real CLI.
+  on the real macOS filesystem through the real CLI, **34 + 9 scenarios, 0
+  failures**, and re-proven against a real two-tool history.
+- Real multi-tool chain: one project was edited by OpenCode and Codex in turn while
+  the packaged app polled, and Project → Tool → Instance → Agent → Provider/Model →
+  Segment → Session → Change Set → File Change was reconstructed from the database,
+  including a model change and a return to the first model.
 - Real-provider review and improvement: proven against a real local Ollama
   service, including a genuine parser defect that was found, fixed and pinned.
-- Real-tool adapters: proven read-only against OpenCode, Codex and Claude Code
-  data, including one genuine attribution defect that was found and fixed.
+- Real-tool adapters: proven against OpenCode, Codex and Claude Code data. Real use
+  exposed six genuine defects — a consumed running call, a single-layout reader, a
+  string-compared working directory, a skipped short run, an unparsed bridge patch,
+  and lost agent attribution on a later poll — plus a cursor saved before its
+  events were accepted and a polling thread killed by a dropped clone. All eight
+  are fixed; seven are pinned by regression tests, and the cursor ordering is safe
+  by construction because every recorded event carries a deduplication key.
 - Packaged app: ten sections, theme switch, real project registration, hide to
-  tray and restore were proven with screenshots and a database check.
-- Not proven: in-window provider save, review/improvement preview and apply,
-  tray menu items, the language switch, full-screen and reduced-motion, the
-  provider screens of the packaged app, Windows and Linux runtime.
+  tray, restore, a live multi-tool tree and real activity rows were proven with
+  screenshots and a database check.
+- Not proven: in-window provider save, the in-window review → improvement →
+  apply → undo chain, tray menu items, the language switch, full-screen and
+  reduced-motion, Windows and Linux runtime.
 - A real performance defect was found in this phase: the hierarchy tool level was
   unusable at 1M change sets (5.8 s), and the activity page was 7× slower than
-  necessary until a missing index was added. The tree defect is now fixed by the
-  017 read model (323 ms at 1M); the activity paging limits remain as `P316-3`.
+  necessary until a missing index was added. The tree defect is fixed by the 017
+  read model (288 ms at 1M); the activity paging limits remain as `P316-3`.
   See the performance report.
 
 ## Appendix — how to reproduce
@@ -254,8 +288,11 @@ AGENTUNDO_BENCH_CHANGE_SETS=10000,100000,1000000 \
 cargo test -p agentundo-storage --test query_plan -- --ignored --nocapture
 
 # Packaged app, isolated data
-AGENTUNDO_DATA_DIR=<isolated>/data \
-  <bundle>/AgentUndo.app/Contents/MacOS/agentundo-app
+# `tauri build` is currently broken by the local Homebrew node (P316-10), so the
+# release binary is built directly; `custom-protocol` is required or the window
+# loads no UI.
+cargo build --release -p agentundo-app --features custom-protocol
+AGENTUNDO_DATA_DIR=<isolated>/data <bundle>/AgentUndo.app/Contents/MacOS/agentundo-app
 ```
 
 The real suites are `#[ignore]`d on purpose: a plain `cargo test` never contacts
@@ -274,9 +311,20 @@ them.
 ### Known limits of the evidence
 
 - The packaged click-through covered ten sections, the theme switch, project
-  registration, close-to-tray and restore. The session's screen locked during the
-  provider save, so the in-window AI flows are recorded as BLOCKED, not PASS.
+  registration, the live multi-tool tree, activity rows, close-to-tray and
+  restore. The in-window provider save and the review → improvement → apply chain
+  were not completed in this phase, so they are recorded as BLOCKED/`P316-5`,
+  not PASS. The engine-level chain is proven separately (sections 2 and 3).
 - The tray menu items are not reachable through the macOS accessibility tree, so
   they could not be automated (`P316-7`).
+- `screencapture -l<windowid>` began failing partway through the session
+  ("could not create image from window") and later returned a blank frame; the
+  machine's screen was confirmed locked (`CGSSessionScreenIsLocked = 1`), which
+  is why the last interactions could not be captured. Every claim in this matrix
+  is backed by a database query as well, not by a screenshot alone.
+- The in-window review → improvement → apply cycle was prepared but not run: a
+  local Ollama provider was registered in the isolated database and the service
+  was started, then the screen locked and no in-window click could be observed or
+  captured. It stays BLOCKED (`P316-5`).
 - No Windows or Linux machine and no independent reviewer were available
   (`P316-4`, `P316-1`).
