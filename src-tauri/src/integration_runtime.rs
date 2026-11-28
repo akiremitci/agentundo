@@ -459,17 +459,24 @@ impl IntegrationRuntime {
                 };
 
                 let integrations = self.storage.integrations();
-                if let Ok(tool) = integrations.ensure_tool(&descriptor, Timestamp::now()) {
-                    let _ = integrations.save_adapter_cursor(
-                        project_id,
-                        tool,
-                        &cursor,
-                        Timestamp::now(),
-                    );
-                }
+                let tool_record = integrations.ensure_tool(&descriptor, Timestamp::now()).ok();
+                // The cursor is the adapter's watermark: saving it is the point
+                // where a poll is declared consumed. A failed submission must
+                // therefore keep the previous cursor, otherwise the change it
+                // describes is gone for good. Retrying is safe because every
+                // recorded event carries a deduplication key.
+                let mut consumed = true;
                 match result {
                     Ok(events) => {
                         if events.is_empty() {
+                            if let Some(tool) = tool_record {
+                                let _ = integrations.save_adapter_cursor(
+                                    project_id,
+                                    tool,
+                                    &cursor,
+                                    Timestamp::now(),
+                                );
+                            }
                             continue;
                         }
                         let sink = StorageEventSink::new(
@@ -523,6 +530,7 @@ impl IntegrationRuntime {
                                     }
                                 }
                                 Err(error) => {
+                                    consumed = false;
                                     self.notify(IntegrationLiveEvent {
                                         kind: "adapter.error".to_string(),
                                         tool: tool.to_string(),
@@ -536,6 +544,16 @@ impl IntegrationRuntime {
                                         message: Some(error.to_string()),
                                     });
                                 }
+                            }
+                        }
+                        if consumed {
+                            if let Some(tool) = tool_record {
+                                let _ = integrations.save_adapter_cursor(
+                                    project_id,
+                                    tool,
+                                    &cursor,
+                                    Timestamp::now(),
+                                );
                             }
                         }
                     }
