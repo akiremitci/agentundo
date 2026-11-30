@@ -1,0 +1,196 @@
+/**
+ * Copyright (c) 2026 Ahmet Kiremitci.
+ * Licensed under the Apache License, Version 2.0.
+ *
+ * File: projects.css
+ * Author: Ahmet Kiremitci
+ * Description: Projects screen styles
+ */
+
+/* ---------- Projects screen ---------- */
+
+.projects-list {
+    display: flex;
+    flex-direction: column;
+    gap: var(--au-space-2);
+    margin: 0;
+    padding: 0;
+    list-style: none;
+}
+
+.projects-list__item {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--au-space-2);
+    padding: var(--au-space-2) var(--au-space-3);
+    background-color: var(--au-surface-muted);
+    border-radius: var(--au-radius-sm);
+}
+
+/*
+ * The selected row is marked with an inset ring rather than a border so that
+ * selecting it does not shift the layout by a pixel.
+ */
+.projects-list__item--selected {
+    background-color: var(--au-accent-soft);
+    box-shadow: inset 0 0 0 1px var(--au-accent-soft-border);
+}
+
+/* Row selection is a real button, so Enter and Space work without extra code. */
+.projects-list__select {
+    display: flex;
+    flex: 1 1 16rem;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--au-space-3);
+    min-width: 0;
+    padding: var(--au-space-1) var(--au-space-2);
+    background-color: transparent;
+    border: 1px solid transparent;
+    border-radius: var(--au-radius-sm);
+    text-align: left;
+    cursor: pointer;
+}
+
+.projects-list__select:hover {
+    background-color: var(--au-surface);
+}
+
+.projects-list__item--selected .projects-list__select:hover {
+    background-color: var(--au-accent-soft);
+}
+
+.projects-list__identity {
+    display: flex;
+    flex-direction: column;
+    gap: var(--au-space-1);
+    min-width: 0;
+}
+
+.projects-list__name {
+    font-size: var(--au-text-sm);
+    font-weight: 600;
+    word-break: break-word;
+}
+
+.projects-list__root {
+    color: var(--au-text-subtle);
+}
+
+.projects-list__meta {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--au-space-3);
+    font-size: var(--au-text-sm);
+}
+
+.recovery-badge--selected {
+    background-color: var(--au-accent-soft);
+    border-color: var(--au-accent-soft-border);
+    color: var(--au-accent-text);
+}
+
+.projects-detail__section {
+    display: flex;
+    flex-direction: column;
+    gap: var(--au-space-3);
+}
+
+/* A held lock is a warning, not a failure: loud enough to be read at a glance. */
+.projects-detail__warning {
+    display: flex;
+    flex-direction: column;
+    gap: var(--au-space-1);
+    padding: var(--au-space-3);
+    background-color: var(--au-danger-bg);
+    border: 1px solid var(--au-danger-text);
+    border-radius: var(--au-radius-md);
+    color: var(--au-danger-text);
+    font-size: var(--au-text-sm);
+}
+
+.projects-detail__warning .recovery-panel__hint {
+    color: inherit;
+}
+
+.projects-detail__latest {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--au-space-2);
+    font-size: var(--au-text-sm);
+}
+
+.projects-history {
+    display: flex;
+    flex-direction: column;
+    gap: var(--au-space-1);
+    margin: 0;
+    padding: 0;
+    list-style: none;
+}
+
+.projects-history li {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--au-space-3);
+    padding: var(--au-space-2) var(--au-space-3);
+    background-color: var(--au-surface-muted);
+    border-radius: var(--au-radius-sm);
+    font-size: var(--au-text-sm);
+}
+
+.projects-history__time {
+    margin-left: auto;
+    color: var(--au-text-subtle);
+    font-size: var(--au-text-xs);
+}
+
+/* Inline field error: red, but never the loud banner used for load failures. */
+.recovery-field__error {
+    color: var(--au-danger-text);
+    font-size: var(--au-text-sm);
+}
+
+.projects-dialog-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 10;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: var(--au-space-4);
+    background-color: rgb(0 0 0 / 45%);
+}
+
+.projects-dialog {
+    display: flex;
+    flex-direction: column;
+    gap: var(--au-space-4);
+    width: min(34rem, 100%);
+    padding: var(--au-space-5);
+    background-color: var(--au-surface);
+    border: 1px solid var(--au-border-strong);
+    border-radius: var(--au-radius-lg);
+    box-shadow: var(--au-shadow-md);
+}
+
+.projects-dialog__lead {
+    margin-top: var(--au-space-2);
+    font-size: var(--au-text-sm);
+}
+
+.projects-dialog__root {
+    margin-top: var(--au-space-2);
+    color: var(--au-text-subtle);
+}
+
+.projects-dialog__actions {
+    justify-content: flex-end;
+}
+

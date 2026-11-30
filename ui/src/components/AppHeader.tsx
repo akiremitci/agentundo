@@ -4,27 +4,33 @@
  *
  * File: AppHeader.tsx
  * Author: Ahmet Kiremitci
- * Description: Top bar with the active section title and global controls
+ * Description: Top bar with the active section context and global controls
  */
 
 import { useLocation } from 'react-router-dom';
 
 import { useI18n } from '../i18n';
-import { findActiveSection } from '../sections';
+import { findActiveSection, findSectionGroup } from '../sections';
 import { LanguageSwitcher } from './LanguageSwitcher';
 import { ThemeToggle } from './ThemeToggle';
 
-/** Renders the active section title plus the theme and language controls. */
+/**
+ * Renders the active section context plus the language and theme controls.
+ *
+ * The title here is deliberately not a heading: each screen owns its single
+ * level-1 heading, and the header only states where the user is.
+ */
 export function AppHeader() {
     const { t } = useI18n();
     const location = useLocation();
     const section = findActiveSection(location.pathname);
+    const group = findSectionGroup(section.id);
 
     return (
         <header className="app-header">
-            <div>
-                <div className="app-header__title">{t(section.titleKey)}</div>
-                <div className="app-header__subtitle">{t('footer.phase')}</div>
+            <div className="app-header__titles">
+                <span className="app-header__eyebrow">{t(group.labelKey)}</span>
+                <span className="app-header__title">{t(section.titleKey)}</span>
             </div>
             <div className="app-header__controls">
                 <LanguageSwitcher />

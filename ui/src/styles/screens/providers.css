@@ -1,0 +1,14 @@
+/**
+ * Copyright (c) 2026 Ahmet Kiremitci.
+ * Licensed under the Apache License, Version 2.0.
+ *
+ * File: providers.css
+ * Author: Ahmet Kiremitci
+ * Description: AI providers screen styles
+ */
+
+/*
+ * The provider screen currently renders with the shared review/provider block in
+ * review.css, which is loaded before this file. Provider-specific rules that are
+ * introduced later belong here so the shared block stays untouched.
+ */

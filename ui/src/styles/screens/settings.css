@@ -1,0 +1,229 @@
+/**
+ * Copyright (c) 2026 Ahmet Kiremitci.
+ * Licensed under the Apache License, Version 2.0.
+ *
+ * File: settings.css
+ * Author: Ahmet Kiremitci
+ * Description: Settings screen and tool integration styles
+ */
+
+/* ---------- Settings ---------- */
+
+.settings {
+    display: flex;
+    flex-direction: column;
+    gap: var(--au-space-5);
+    max-width: 72rem;
+    padding-bottom: var(--au-space-7);
+}
+
+.settings__header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: var(--au-space-3);
+}
+
+.settings__identity {
+    display: flex;
+    flex-direction: column;
+    gap: var(--au-space-2);
+}
+
+.settings__grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(19rem, 1fr));
+    gap: var(--au-space-5);
+    align-items: start;
+}
+
+/* Preferences are ordinary recovery panels; only the grouping differs. */
+.settings-card {
+    min-width: 0;
+}
+
+.settings-card--wide {
+    grid-column: 1 / -1;
+}
+
+.settings-choice {
+    display: flex;
+    flex-direction: column;
+    gap: var(--au-space-2);
+    margin: 0;
+    padding: 0;
+    border: 0;
+    min-width: 0;
+}
+
+.settings-choice legend {
+    padding: 0;
+    color: var(--au-text-subtle);
+    font-size: var(--au-text-xs);
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+}
+
+.settings-segmented {
+    display: inline-flex;
+    align-self: flex-start;
+    padding: 2px;
+    background-color: var(--au-surface-muted);
+    border: 1px solid var(--au-border);
+    border-radius: var(--au-radius-pill);
+}
+
+.settings-segmented__option {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--au-space-2);
+    padding: var(--au-space-1) var(--au-space-4);
+    border-radius: var(--au-radius-pill);
+    color: var(--au-text-muted);
+    font-size: var(--au-text-sm);
+    cursor: pointer;
+}
+
+.settings-segmented__option input {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+}
+
+.settings-segmented__option--active {
+    background-color: var(--au-surface);
+    border: 1px solid var(--au-accent-soft-border);
+    color: var(--au-accent-text);
+    font-weight: 600;
+}
+
+.settings-segmented__option:focus-within {
+    outline: 2px solid var(--au-focus-ring);
+    outline-offset: 2px;
+}
+
+.settings-policy {
+    display: flex;
+    flex-direction: column;
+    gap: var(--au-space-2);
+    margin: 0;
+    padding-left: var(--au-space-5);
+    color: var(--au-text-muted);
+    font-size: var(--au-text-sm);
+}
+
+.settings-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--au-space-2);
+    margin: var(--au-space-3) 0;
+}
+
+.settings-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--au-space-2);
+    margin-top: var(--au-space-2);
+    color: var(--au-text);
+    font-size: var(--au-text-sm);
+    cursor: pointer;
+}
+
+.settings-toggle input {
+    width: 1rem;
+    height: 1rem;
+    accent-color: var(--au-accent);
+}
+
+.settings-toggle:focus-within {
+    outline: 2px solid var(--au-focus-ring);
+    outline-offset: 2px;
+    border-radius: var(--au-radius-sm);
+}
+
+
+/* ---------- Tool integrations ---------- */
+
+.integration-list {
+    display: flex;
+    flex-direction: column;
+    gap: var(--au-space-4);
+    margin: var(--au-space-4) 0 0;
+    padding: 0;
+    list-style: none;
+}
+
+.integration-card {
+    padding: var(--au-space-4);
+    border: 1px solid var(--au-border);
+    border-radius: var(--au-radius-md);
+    background: var(--au-surface-raised);
+}
+
+.integration-card__head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: var(--au-space-3);
+}
+
+.integration-card__title {
+    margin: 0;
+    font-size: var(--au-text-base);
+    color: var(--au-text);
+}
+
+.integration-card__meta {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--au-space-3);
+    margin-top: var(--au-space-2);
+}
+
+.integration-card__detail {
+    color: var(--au-text-dim);
+    font-size: var(--au-text-sm);
+}
+
+.integration-card__details {
+    margin-top: var(--au-space-3);
+}
+
+.integration-card__details > summary {
+    cursor: pointer;
+    color: var(--au-text);
+    font-size: var(--au-text-sm);
+}
+
+.integration-capabilities {
+    display: grid;
+    gap: var(--au-space-1);
+    margin: var(--au-space-2) 0 0;
+    padding: 0;
+    list-style: none;
+}
+
+.integration-capabilities li {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--au-space-2);
+    font-size: var(--au-text-sm);
+}
+
+.integration-events {
+    display: flex;
+    flex-direction: column;
+    gap: var(--au-space-1);
+    margin: var(--au-space-2) 0 0;
+    padding: 0;
+    list-style: none;
+    font-size: var(--au-text-sm);
+}
+
