@@ -17,9 +17,11 @@
   },
   "dependencies": {
     "@tauri-apps/api": "^2.12.4",
+    "prism-react-renderer": "^2.4.1",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
-    "react-router-dom": "^7.18.5"
+    "react-router-dom": "^7.18.5",
+    "recharts": "^3.11.3"
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2.12.0",
