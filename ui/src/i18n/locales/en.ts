@@ -9,8 +9,10 @@
 
 import { activity } from './en/activity';
 import { app } from './en/app';
+import { charts } from './en/charts';
 import { common } from './en/common';
 import { dashboard } from './en/dashboard';
+import { diff } from './en/diff';
 import { footer } from './en/footer';
 import { improvement } from './en/improvement';
 import { live } from './en/live';
@@ -23,6 +25,7 @@ import { sections } from './en/sections';
 import { settings } from './en/settings';
 import { shell } from './en/shell';
 import { standards } from './en/standards';
+import { status } from './en/status';
 
 /**
  * English is the canonical dictionary: every locale must provide the same keys,
@@ -45,6 +48,9 @@ export const en = {
     providers,
     footer,
     shell,
+    charts,
+    diff,
+    status,
 };
 
 /** Canonical translation shape shared by every locale. */
