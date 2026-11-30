@@ -71,6 +71,7 @@ export function Modal({
     const titleId = useId();
     const descriptionId = useId();
     const dialogRef = useRef<HTMLDivElement>(null);
+    const backdropRef = useRef<HTMLDivElement>(null);
 
     useEffect(() => {
         if (!open) {
@@ -84,7 +85,27 @@ export function Modal({
             (focusable[0] ?? node).focus();
         }
 
+        // The portal is the last child of `body`, so every other child is
+        // background content. Marking those elements inert removes them from
+        // the accessibility tree and the tab order while the dialog is open,
+        // which is what `aria-modal` promises. The previous state is restored
+        // on close, so a caller's own inert regions stay untouched.
+        const backdrop = backdropRef.current;
+        const background = Array.from(document.body.children).filter(
+            (element) => element !== backdrop,
+        );
+        const previouslyInert = background.map((element) => element.hasAttribute('inert'));
+        for (const element of background) {
+            element.setAttribute('inert', '');
+        }
+
         return () => {
+            background.forEach((element, index) => {
+                if (!previouslyInert[index]) {
+                    element.removeAttribute('inert');
+                }
+            });
+            // Focus returns only after the background is interactive again.
             previous?.focus();
         };
     }, [open]);
@@ -127,6 +148,7 @@ export function Modal({
 
     return createPortal(
         <div
+            ref={backdropRef}
             className="au-modal-backdrop"
             onMouseDown={(event) => {
                 if (event.target === event.currentTarget) {
