@@ -45,11 +45,17 @@ export interface TabsProps {
 export function Tabs({ items, value, onChange, label, className }: TabsProps) {
     const listRef = useRef<HTMLDivElement>(null);
 
-    function focusAt(index: number) {
+    /** Enabled tabs in DOM order, which is the order the keyboard walks. */
+    function enabledTabs(): HTMLButtonElement[] {
         const tabs = listRef.current?.querySelectorAll<HTMLButtonElement>(
             '[role="tab"]:not(:disabled)',
         );
-        if (!tabs || tabs.length === 0) {
+        return tabs ? Array.from(tabs) : [];
+    }
+
+    function focusAt(index: number) {
+        const tabs = enabledTabs();
+        if (tabs.length === 0) {
             return;
         }
         const next = ((index % tabs.length) + tabs.length) % tabs.length;
@@ -57,22 +63,32 @@ export function Tabs({ items, value, onChange, label, className }: TabsProps) {
     }
 
     function handleKeyDown(event: KeyboardEvent<HTMLDivElement>) {
-        const enabled = items.filter((item) => !item.disabled);
-        const current = enabled.findIndex((item) => item.id === value);
-
-        if (event.key === 'ArrowRight') {
-            event.preventDefault();
-            focusAt(current + 1);
-        } else if (event.key === 'ArrowLeft') {
-            event.preventDefault();
-            focusAt(current - 1);
-        } else if (event.key === 'Home') {
+        if (event.key === 'Home') {
             event.preventDefault();
             focusAt(0);
-        } else if (event.key === 'End') {
-            event.preventDefault();
-            focusAt(enabled.length - 1);
+            return;
         }
+
+        if (event.key === 'End') {
+            event.preventDefault();
+            focusAt(enabledTabs().length - 1);
+            return;
+        }
+
+        if (event.key !== 'ArrowRight' && event.key !== 'ArrowLeft') {
+            return;
+        }
+
+        // Navigation is relative to the focused tab, not to the selected one:
+        // with manual activation the two differ, and using the selection would
+        // make repeated presses stick on the same neighbour.
+        const enabled = items.filter((item) => !item.disabled);
+        const focused = enabledTabs().indexOf(document.activeElement as HTMLButtonElement);
+        const selected = enabled.findIndex((item) => item.id === value);
+        const base = focused >= 0 ? focused : Math.max(selected, 0);
+
+        event.preventDefault();
+        focusAt(event.key === 'ArrowRight' ? base + 1 : base - 1);
     }
 
     return (
