@@ -1,0 +1,211 @@
+/**
+ * Copyright (c) 2026 Ahmet Kiremitci.
+ * Licensed under the Apache License, Version 2.0.
+ *
+ * File: activity.css
+ * Author: Ahmet Kiremitci
+ * Description: Activity history screen styles
+ */
+
+/* ---------- Activity history screen ---------- */
+
+.activity {
+    display: flex;
+    flex-direction: column;
+    gap: var(--au-space-5);
+    max-width: 72rem;
+    padding-bottom: var(--au-space-7);
+}
+
+.activity-range {
+    color: var(--au-text-subtle);
+    font-size: var(--au-text-sm);
+    font-variant-numeric: tabular-nums;
+}
+
+.activity-list {
+    display: flex;
+    flex-direction: column;
+    gap: var(--au-space-2);
+    margin: 0;
+    padding: 0;
+    list-style: none;
+}
+
+.activity-list__item {
+    background-color: var(--au-surface-muted);
+    border-radius: var(--au-radius-sm);
+}
+
+/* Selected entry: inset ring, so selecting never shifts the layout. */
+.activity-list__item--selected {
+    background-color: var(--au-accent-soft);
+    box-shadow: inset 0 0 0 1px var(--au-accent-soft-border);
+}
+
+.activity-list__select {
+    display: flex;
+    width: 100%;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--au-space-3);
+    padding: var(--au-space-2) var(--au-space-3);
+    background-color: transparent;
+    border: 1px solid transparent;
+    border-radius: var(--au-radius-sm);
+    text-align: left;
+    cursor: pointer;
+}
+
+.activity-list__select:hover {
+    background-color: var(--au-surface);
+}
+
+.activity-list__item--selected .activity-list__select:hover {
+    background-color: var(--au-accent-soft);
+}
+
+.activity-list__identity {
+    display: flex;
+    flex-direction: column;
+    gap: var(--au-space-1);
+    min-width: 0;
+}
+
+.activity-list__headline {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: var(--au-space-3);
+    font-size: var(--au-text-sm);
+}
+
+.activity-list__headline time {
+    color: var(--au-text-muted);
+    font-variant-numeric: tabular-nums;
+}
+
+.activity-list__project {
+    font-weight: 600;
+    word-break: break-word;
+}
+
+.activity-list__agent {
+    color: var(--au-text-muted);
+}
+
+.activity-list__ids {
+    color: var(--au-text-subtle);
+    font-size: var(--au-text-xs);
+    word-break: break-word;
+}
+
+/* Recorded provider, model and task: a secondary line that stays quiet when the
+   operation was recorded without tracking. */
+.activity-list__tracking {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--au-space-3);
+    color: var(--au-text-muted);
+    font-size: var(--au-text-xs);
+    word-break: break-word;
+}
+
+.activity-list__tracking-part {
+    overflow-wrap: anywhere;
+}
+
+.activity-list__counts {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--au-space-2);
+}
+
+/*
+ * Count badges stay readable without relying on colour alone: the sign is part
+ * of the text, and the full label is announced by the screen reader span.
+ */
+.activity-count {
+    border-color: transparent;
+    font-variant-numeric: tabular-nums;
+}
+
+.activity-count--created {
+    background-color: var(--au-success-bg);
+    color: var(--au-success-text);
+}
+
+.activity-count--modified {
+    background-color: var(--au-accent-soft);
+    border-color: var(--au-accent-soft-border);
+    color: var(--au-accent-text);
+}
+
+.activity-count--deleted {
+    background-color: var(--au-danger-bg);
+    color: var(--au-danger-text);
+}
+
+.activity-detail__files {
+    display: flex;
+    flex-direction: column;
+    gap: var(--au-space-3);
+}
+
+.activity-files {
+    display: flex;
+    flex-direction: column;
+    gap: var(--au-space-1);
+    margin: 0;
+    padding: 0;
+    list-style: none;
+}
+
+.activity-files__item {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--au-space-3);
+    padding: var(--au-space-2) var(--au-space-3);
+    background-color: var(--au-surface-muted);
+    border-radius: var(--au-radius-sm);
+    font-size: var(--au-text-sm);
+}
+
+.activity-files__path {
+    flex: 1 1 14rem;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.activity-files__kind {
+    border-color: transparent;
+}
+
+.activity-files__kind--created {
+    background-color: var(--au-success-bg);
+    color: var(--au-success-text);
+}
+
+.activity-files__kind--modified {
+    background-color: var(--au-accent-soft);
+    border-color: var(--au-accent-soft-border);
+    color: var(--au-accent-text);
+}
+
+.activity-files__kind--deleted {
+    background-color: var(--au-danger-bg);
+    color: var(--au-danger-text);
+}
+
+.activity-files__state {
+    margin-left: auto;
+    color: var(--au-text-subtle);
+    font-size: var(--au-text-xs);
+    white-space: nowrap;
+}
+

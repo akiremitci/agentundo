@@ -1,0 +1,417 @@
+/**
+ * Copyright (c) 2026 Ahmet Kiremitci.
+ * Licensed under the Apache License, Version 2.0.
+ *
+ * File: shell.css
+ * Author: Ahmet Kiremitci
+ * Description: Application shell, sidebar, header and responsive layout rules
+ */
+
+/*
+ * The shell is a two-column grid: a fixed-width rail and a flexible content
+ * column with `minmax(0, 1fr)`, so long tables and diffs can never force the
+ * window into a horizontal scroll. The rail animates its own width; the grid
+ * column follows it automatically and the content reclaims the freed space.
+ */
+.app-shell {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    height: 100%;
+    min-height: 100%;
+    overflow: hidden;
+    background-color: var(--au-bg);
+}
+
+.app-main {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    height: 100%;
+}
+
+/* ---------- Sidebar ---------- */
+
+.app-sidebar {
+    display: flex;
+    flex-direction: column;
+    gap: var(--au-space-4);
+    width: var(--au-sidebar-width);
+    padding: var(--au-space-3);
+    background-color: var(--au-surface);
+    border-right: 1px solid var(--au-border);
+    overflow-x: hidden;
+    overflow-y: auto;
+    transition: width var(--au-duration-base) var(--au-ease-standard);
+}
+
+.app-sidebar[data-collapsed='true'] {
+    width: var(--au-sidebar-width-collapsed);
+    padding-inline: var(--au-space-2);
+}
+
+/* Brand: the real application mark, never a typographic substitute. */
+.app-brand {
+    display: flex;
+    align-items: center;
+    gap: var(--au-space-3);
+    padding: var(--au-space-1) var(--au-space-2) var(--au-space-3);
+    border-bottom: 1px solid var(--au-divider);
+}
+
+.app-brand__logo {
+    flex: 0 0 auto;
+    width: var(--au-brand-mark-size);
+    height: var(--au-brand-mark-size);
+    border-radius: var(--au-radius);
+    image-rendering: auto;
+}
+
+.app-brand__text {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    min-width: 0;
+    opacity: 1;
+    transition: opacity var(--au-duration-fast) var(--au-ease-standard);
+}
+
+.app-brand__name {
+    color: var(--au-text);
+    font-size: var(--au-text-base);
+    font-weight: var(--au-weight-semibold);
+    letter-spacing: var(--au-tracking-tight);
+    white-space: nowrap;
+}
+
+.app-brand__slogan {
+    display: -webkit-box;
+    overflow: hidden;
+    color: var(--au-text-subtle);
+    font-size: var(--au-text-2xs);
+    line-height: 1.3;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+}
+
+.app-sidebar[data-collapsed='true'] .app-brand {
+    justify-content: center;
+    padding-inline: 0;
+}
+
+.app-sidebar[data-collapsed='true'] .app-brand__text {
+    width: 0;
+    overflow: hidden;
+    opacity: 0;
+}
+
+/* Navigation groups: captions only exist while the rail is expanded. */
+.app-nav {
+    display: flex;
+    flex-direction: column;
+    gap: var(--au-space-4);
+    min-height: 0;
+}
+
+.app-nav__group {
+    display: flex;
+    flex-direction: column;
+    gap: var(--au-space-1);
+}
+
+.app-nav__caption {
+    max-height: 1.5rem;
+    margin-bottom: var(--au-space-1);
+    padding: 0 var(--au-space-2);
+    overflow: hidden;
+    color: var(--au-text-subtle);
+    font-size: var(--au-text-2xs);
+    font-weight: var(--au-weight-semibold);
+    letter-spacing: var(--au-tracking-wider);
+    text-transform: uppercase;
+    white-space: nowrap;
+    transition:
+        max-height var(--au-duration-base) var(--au-ease-standard),
+        margin-bottom var(--au-duration-base) var(--au-ease-standard),
+        opacity var(--au-duration-fast) var(--au-ease-standard);
+}
+
+.app-sidebar[data-collapsed='true'] .app-nav__caption {
+    max-height: 0;
+    margin-bottom: 0;
+    opacity: 0;
+}
+
+.app-nav__list {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+}
+
+.app-nav__tooltip {
+    display: block;
+}
+
+.app-nav__link {
+    position: relative;
+    display: flex;
+    align-items: center;
+    gap: var(--au-space-3);
+    min-height: var(--au-nav-item-height);
+    padding: var(--au-space-1) var(--au-space-2);
+    overflow: hidden;
+    border-radius: var(--au-radius-md);
+    color: var(--au-text-muted);
+    font-size: var(--au-text-sm);
+    text-decoration: none;
+    white-space: nowrap;
+    transition: var(--au-transition-colors);
+}
+
+/* The active indicator is a 2px bar, not a filled block: orange stays a signal. */
+.app-nav__link::before {
+    position: absolute;
+    top: 8px;
+    bottom: 8px;
+    left: 0;
+    width: 2px;
+    border-radius: var(--au-radius-pill);
+    background-color: transparent;
+    content: '';
+    transition: background-color var(--au-duration-fast) var(--au-ease-standard);
+}
+
+.app-nav__link:hover {
+    background-color: var(--au-hover-bg);
+    color: var(--au-text);
+}
+
+.app-nav__link--active {
+    background-color: var(--au-selected-bg);
+    color: var(--au-accent-text);
+    font-weight: var(--au-weight-medium);
+}
+
+.app-nav__link--active::before {
+    background-color: var(--au-accent);
+}
+
+.app-nav__icon {
+    display: inline-flex;
+    flex: 0 0 auto;
+    color: var(--au-text-subtle);
+    transition: var(--au-transition-colors);
+}
+
+.app-nav__link:hover .app-nav__icon {
+    color: var(--au-text);
+}
+
+.app-nav__link--active .app-nav__icon,
+.app-nav__link--active:hover .app-nav__icon {
+    color: var(--au-accent);
+}
+
+/*
+ * The label wrapper clips the text while the rail narrows; the inner span fades
+ * and slides. The text is faded, never removed, so the link keeps its accessible
+ * name when the rail is collapsed.
+ */
+.app-nav__text {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+}
+
+.app-nav__text-inner {
+    display: block;
+    opacity: 1;
+    white-space: nowrap;
+    transform: translateX(0);
+    transition:
+        opacity var(--au-duration-fast) var(--au-ease-standard),
+        transform var(--au-duration-base) var(--au-ease-standard);
+}
+
+.app-sidebar[data-collapsed='true'] .app-nav__link {
+    justify-content: center;
+    gap: 0;
+    padding-inline: 0;
+}
+
+.app-sidebar[data-collapsed='true'] .app-nav__link::before {
+    display: none;
+}
+
+.app-sidebar[data-collapsed='true'] .app-nav__text {
+    flex: 0 0 0;
+}
+
+.app-sidebar[data-collapsed='true'] .app-nav__text-inner {
+    opacity: 0;
+    transform: translateX(-6px);
+}
+
+/* Footer: collapse control plus one quiet, local-only tagline. */
+.app-sidebar__footer {
+    display: flex;
+    flex-direction: column;
+    gap: var(--au-space-2);
+    margin-top: auto;
+    padding-top: var(--au-space-3);
+    border-top: 1px solid var(--au-divider);
+}
+
+.app-sidebar__footer .au-tooltip {
+    display: block;
+}
+
+.app-sidebar__tagline {
+    padding: 0 var(--au-space-1);
+    color: var(--au-text-subtle);
+    font-size: var(--au-text-2xs);
+    line-height: 1.35;
+}
+
+.app-sidebar[data-collapsed='true'] .app-sidebar__footer {
+    align-items: center;
+}
+
+/* The rail is too narrow for a version pill; the expanded rail shows it. */
+.app-sidebar[data-collapsed='true'] .app-version {
+    display: none;
+}
+
+/* ---------- Header ---------- */
+
+.app-header {
+    position: relative;
+    z-index: var(--au-z-header);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--au-space-4);
+    min-height: var(--au-header-height);
+    padding: 0 var(--au-space-6);
+    background-color: var(--au-surface);
+    border-bottom: 1px solid var(--au-border);
+}
+
+.app-header__titles {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    min-width: 0;
+}
+
+.app-header__eyebrow {
+    color: var(--au-text-subtle);
+    font-size: var(--au-text-2xs);
+    font-weight: var(--au-weight-semibold);
+    letter-spacing: var(--au-tracking-wider);
+    text-transform: uppercase;
+}
+
+.app-header__title {
+    overflow: hidden;
+    color: var(--au-text);
+    font-size: var(--au-text-base);
+    font-weight: var(--au-weight-semibold);
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.app-header__controls {
+    display: flex;
+    flex: 0 0 auto;
+    align-items: center;
+    gap: var(--au-space-2);
+}
+
+.app-version {
+    padding: 2px var(--au-space-2);
+    border: 1px solid var(--au-border);
+    border-radius: var(--au-radius-pill);
+    background-color: var(--au-surface-muted);
+    color: var(--au-text-subtle);
+    font-family: var(--au-font-mono);
+    font-size: var(--au-text-2xs);
+    line-height: 1.5;
+    white-space: nowrap;
+}
+
+/* Language control: globe inside the select, label kept for screen readers. */
+.app-lang {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+}
+
+.app-lang__icon {
+    position: absolute;
+    left: 8px;
+    color: var(--au-text-subtle);
+    pointer-events: none;
+}
+
+.app-lang .au-select {
+    min-height: 28px;
+    padding-top: 0;
+    padding-bottom: 0;
+    padding-left: 28px;
+    font-size: var(--au-text-xs);
+}
+
+/* ---------- Content ---------- */
+
+.app-content {
+    flex: 1;
+    min-height: 0;
+    padding: var(--au-content-padding);
+    overflow-y: auto;
+}
+
+.app-content__inner {
+    width: 100%;
+    max-width: var(--au-content-max);
+    margin-inline: auto;
+}
+
+/* ---------- Responsive shell ---------- */
+
+@media (max-width: 1100px) {
+    .app-content {
+        padding: var(--au-space-5);
+    }
+
+    .app-header {
+        padding-inline: var(--au-space-5);
+    }
+}
+
+@media (max-width: 900px) {
+    .app-content {
+        padding: var(--au-content-padding-compact);
+    }
+
+    .app-header {
+        padding-inline: var(--au-content-padding-compact);
+        gap: var(--au-space-3);
+    }
+}
+
+@media (max-width: 720px) {
+    .app-content {
+        padding: var(--au-space-4);
+    }
+
+    .app-header {
+        padding-inline: var(--au-space-4);
+    }
+
+    .app-version {
+        display: none;
+    }
+}

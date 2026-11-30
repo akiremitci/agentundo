@@ -4,17 +4,68 @@
  *
  * File: tokens.css
  * Author: Ahmet Kiremitci
- * Description: Design tokens for the white, gray and light orange AgentUndo theme
+ * Description: Design tokens for the AgentUndo desktop interface
  */
 
 /*
- * Color policy: neutral whites and grays plus one light orange accent family.
- * Purple, neon and saturated accents are intentionally excluded so the desktop
- * chrome stays calm next to the user's source code.
+ * ── Colour policy ───────────────────────────────────────────────────────────
+ *
+ * AgentUndo is a safety tool that sits next to the user's source code, so the
+ * chrome is a quiet anthracite/graphite stage and orange is a signal, not a
+ * decoration. Orange is rationed on purpose:
+ *
+ *   allowed    the logo mark, the active navigation indicator, one primary
+ *              button per view, the focus ring, the selected row or file, and
+ *              a single highlighted figure on a screen.
+ *   forbidden  page backgrounds, large panels, body text, table zebra striping,
+ *              every badge at once, and any purely ornamental accent.
+ *
+ * The reason is hierarchy: when only one thing on a screen is orange, the eye
+ * finds the current state or the next action immediately. A surface painted in
+ * brand colour destroys that signal and competes with the code itself.
+ *
+ * Feedback colours (success, warning, danger, info) are muted so they never
+ * shout louder than the content. Colour is never the only carrier of meaning:
+ * a badge, dot or diff row always has text that says the same thing.
+ *
+ * ── Theme policy ────────────────────────────────────────────────────────────
+ *
+ * The light theme is designed on its own, not derived by inverting the dark
+ * one: warm off-white paper surfaces, graphite text and the same rationed
+ * orange. Both themes expose the same token names, so no component knows which
+ * theme is active.
  */
+
 :root {
     color-scheme: light;
 
+    /* ── Brand ramp ─────────────────────────────────────────────────────────
+     * The orange family is the only saturated colour in the product. The
+     * legacy `--au-accent-*` names alias this ramp so existing styles keep
+     * working unchanged. */
+    --au-orange-50: #fff7ee;
+    --au-orange-100: #ffe9d4;
+    --au-orange-200: #ffd1a8;
+    --au-orange-300: #ffb375;
+    --au-orange-400: #fb9a45;
+    --au-orange-500: #f68b2c;
+    --au-orange-600: #e0731a;
+    --au-orange-700: #bd5b0f;
+    --au-orange-800: #96470b;
+    --au-orange-900: #6f3508;
+
+    --au-accent-50: var(--au-orange-50);
+    --au-accent-100: var(--au-orange-100);
+    --au-accent-200: var(--au-orange-200);
+    --au-accent-300: var(--au-orange-300);
+    --au-accent-400: var(--au-orange-400);
+    --au-accent-500: var(--au-orange-500);
+    --au-accent-600: var(--au-orange-600);
+    --au-accent-700: var(--au-orange-700);
+
+    /* ── Fixed neutral reference scale ──────────────────────────────────────
+     * Used by the existing screen stylesheets. It is intentionally the same in
+     * both themes; theme-aware surfaces come from the semantic layer below. */
     --au-white: #ffffff;
     --au-gray-50: #fafafa;
     --au-gray-100: #f4f4f5;
@@ -27,61 +78,141 @@
     --au-gray-800: #303035;
     --au-gray-900: #1e1e21;
 
-    --au-accent-50: #fff8f0;
-    --au-accent-100: #ffedda;
-    --au-accent-200: #ffdbb8;
-    --au-accent-300: #ffc38c;
-    --au-accent-400: #ffa65c;
-    --au-accent-500: #f68b2c;
-    --au-accent-600: #db7115;
-    --au-accent-700: #b2570a;
+    /* ── Theme-aware neutral ramp ───────────────────────────────────────────
+     * 0 is the lowest surface, 950 the strongest text. Dark overrides this. */
+    --au-neutral-0: #ffffff;
+    --au-neutral-25: #fbfbfa;
+    --au-neutral-50: #f6f6f4;
+    --au-neutral-100: #f0f0ed;
+    --au-neutral-200: #e4e4df;
+    --au-neutral-300: #d1d1ca;
+    --au-neutral-400: #aeaea6;
+    --au-neutral-500: #87877f;
+    --au-neutral-600: #5f5f59;
+    --au-neutral-700: #43433e;
+    --au-neutral-800: #2a2a27;
+    --au-neutral-900: #181816;
+    --au-neutral-950: #0f0f0e;
 
-    /* Semantic surfaces and text */
-    --au-bg: var(--au-gray-50);
-    --au-surface: var(--au-white);
-    --au-surface-muted: var(--au-gray-100);
-    --au-surface-raised: var(--au-white);
-    --au-border: var(--au-gray-200);
-    --au-border-strong: var(--au-gray-300);
-    --au-text: var(--au-gray-900);
-    --au-text-muted: var(--au-gray-600);
-    --au-text-subtle: var(--au-gray-500);
+    /* ── Surfaces ───────────────────────────────────────────────────────────
+     * bg < sunken < surface < raised < overlay, in visual depth order. */
+    --au-bg: #f4f4f1;
+    --au-surface: var(--au-neutral-0);
+    --au-surface-muted: #f1f1ee;
+    --au-surface-raised: var(--au-neutral-0);
+    --au-surface-sunken: #ecece8;
+    --au-surface-overlay: var(--au-neutral-0);
 
-    /* Accent usage */
-    --au-accent: var(--au-accent-500);
-    --au-accent-hover: var(--au-accent-600);
-    --au-accent-text: var(--au-accent-700);
-    --au-accent-soft: var(--au-accent-50);
-    --au-accent-soft-border: var(--au-accent-200);
-    --au-on-accent: var(--au-white);
-    --au-focus-ring: rgb(246 139 44 / 45%);
+    /* ── Borders ────────────────────────────────────────────────────────────
+     * subtle = barely visible, default = ordinary separation, strong = an
+     * interactive edge, divider = a hairline inside one surface. */
+    --au-border-subtle: #ecece7;
+    --au-border: #e2e2dc;
+    --au-border-strong: #cdcdc6;
+    --au-divider: #e7e7e2;
 
-    /* Semantic feedback and diff colours. Kept low-saturation so the recovery
-       screen stays calm next to the user's source code. */
-    --au-success-bg: #eaf7ee;
+    /* ── Text ───────────────────────────────────────────────────────────────*/
+    --au-text: #1a1a18;
+    --au-text-muted: #5c5c56;
+    --au-text-subtle: #85857d;
+    --au-text-dim: #a0a098;
+    --au-text-inverse: #f7f7f5;
+
+    /* ── Accent mapping ─────────────────────────────────────────────────────*/
+    --au-accent: var(--au-orange-500);
+    --au-accent-hover: var(--au-orange-600);
+    --au-accent-active: var(--au-orange-700);
+    --au-accent-text: var(--au-orange-700);
+    --au-accent-soft: var(--au-orange-50);
+    --au-accent-soft-border: var(--au-orange-200);
+    --au-on-accent: #ffffff;
+    --au-accent-contrast: var(--au-on-accent);
+
+    /* ── Feedback ───────────────────────────────────────────────────────────
+     * Each state exposes a text, a soft background, a border, a stronger
+     * surface for diff rows and a solid fill for filled badges. */
     --au-success-text: #1f6b3a;
-    --au-danger-bg: #fdecea;
-    --au-danger-text: #9b2c2c;
-    --au-diff-add-bg: var(--au-success-bg);
-    --au-diff-add-text: var(--au-success-text);
-    --au-diff-remove-bg: var(--au-danger-bg);
-    --au-diff-remove-text: var(--au-danger-text);
+    --au-success-bg: #eaf7ee;
+    --au-success-border: #bfe4cb;
+    --au-success-surface: #d8f0e0;
+    --au-success-solid: #2f8a52;
 
-    /* Typography */
+    --au-danger-text: #9b2c2c;
+    --au-danger-bg: #fdecea;
+    --au-danger-soft-bg: #fdf3f2;
+    --au-danger-border: #f3c6c2;
+    --au-danger-surface: #f8d9d6;
+    --au-danger-solid: #c0392b;
+
+    --au-warning-text: #8a5a00;
+    --au-warning-soft-bg: #fff7e6;
+    --au-warning-border: #f0d9a8;
+    --au-warning-surface: #fdeecb;
+    --au-warning-solid: #b7791f;
+
+    --au-info-text: #1f5b8a;
+    --au-info-soft-bg: #eaf4fb;
+    --au-info-border: #c3ddf0;
+    --au-info-surface: #d6e9f6;
+    --au-info-solid: #2c7bb6;
+
+    /* ── Diff colours ───────────────────────────────────────────────────────*/
+    --au-diff-add-bg: #e6f5ea;
+    --au-diff-add-text: #1f6b3a;
+    --au-diff-remove-bg: #fbe7e5;
+    --au-diff-remove-text: #9b2c2c;
+
+    /* ── Interaction states ─────────────────────────────────────────────────
+     * Components read these instead of inventing their own hover colours. */
+    --au-hover-bg: rgb(24 24 22 / 4%);
+    --au-active-bg: rgb(24 24 22 / 7%);
+    --au-selected-bg: var(--au-accent-soft);
+    --au-selected-border: var(--au-accent-soft-border);
+    --au-disabled-fg: #a0a098;
+    --au-disabled-bg: #f1f1ee;
+    --au-disabled-border: #e2e2dc;
+    --au-backdrop: rgb(16 16 18 / 45%);
+    --au-focus-ring: rgb(246 139 44 / 45%);
+    --au-focus-ring-width: 2px;
+    --au-focus-ring-offset: 2px;
+
+    /* ── Typography ─────────────────────────────────────────────────────────
+     * One sans family for the interface, one mono family for identifiers,
+     * paths, diffs and versions. The mono size runs slightly smaller because
+     * monospaced glyphs look larger at the same nominal size. */
     --au-font-sans:
         'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial,
         sans-serif;
     --au-font-mono: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace;
+
+    --au-text-2xs: 0.6875rem;
     --au-text-xs: 0.75rem;
     --au-text-sm: 0.8125rem;
     --au-text-base: 0.9375rem;
+    --au-text-md: 1rem;
     --au-text-lg: 1.0625rem;
     --au-text-xl: 1.5rem;
     --au-text-2xl: 1.875rem;
-    --au-leading-tight: 1.25;
-    --au-leading-normal: 1.55;
+    --au-text-3xl: 2.25rem;
 
-    /* Spacing scale */
+    --au-leading-tight: 1.25;
+    --au-leading-snug: 1.4;
+    --au-leading-normal: 1.55;
+    --au-leading-relaxed: 1.7;
+
+    --au-tracking-tight: -0.01em;
+    --au-tracking-normal: 0;
+    --au-tracking-wide: 0.04em;
+    --au-tracking-wider: 0.08em;
+
+    --au-weight-regular: 400;
+    --au-weight-medium: 500;
+    --au-weight-semibold: 600;
+    --au-weight-bold: 700;
+
+    /* ── Spacing ────────────────────────────────────────────────────────────*/
+    --au-space-0: 0;
+    --au-space-px: 1px;
     --au-space-1: 0.25rem;
     --au-space-2: 0.5rem;
     --au-space-3: 0.75rem;
@@ -89,46 +220,175 @@
     --au-space-5: 1.5rem;
     --au-space-6: 2rem;
     --au-space-7: 3rem;
+    --au-space-8: 4rem;
+    --au-space-9: 6rem;
 
-    /* Shape and depth */
+    /* ── Shape ──────────────────────────────────────────────────────────────*/
+    --au-radius-xs: 3px;
     --au-radius-sm: 4px;
+    --au-radius: 6px;
     --au-radius-md: 8px;
     --au-radius-lg: 12px;
+    --au-radius-xl: 16px;
     --au-radius-pill: 999px;
+
+    /* ── Elevation ──────────────────────────────────────────────────────────
+     * Light theme shadows stay low-contrast; dark theme raises the alpha so a
+     * lifted surface is still readable on a dark stage. */
     --au-shadow-sm: 0 1px 2px rgb(30 30 33 / 6%);
     --au-shadow-md: 0 6px 18px rgb(30 30 33 / 8%);
+    --au-shadow-lg: 0 16px 40px rgb(30 30 33 / 12%);
+    --au-shadow-overlay: 0 24px 60px rgb(16 16 18 / 22%);
 
-    /* Fixed shell metrics */
-    --au-sidebar-width: 15.5rem;
-    --au-header-height: 3.75rem;
+    /* ── Motion ─────────────────────────────────────────────────────────────
+     * 180 ms is the default for state changes; 240 ms for larger movements
+     * such as the sidebar. Reduced motion neutralises all of them below. */
+    --au-duration-instant: 80ms;
+    --au-duration-fast: 120ms;
+    --au-duration-base: 180ms;
+    --au-duration-slow: 240ms;
+    --au-ease-standard: cubic-bezier(0.2, 0, 0, 1);
+    --au-ease-emphasized: cubic-bezier(0.2, 0.9, 0.1, 1);
+    --au-ease-exit: cubic-bezier(0.4, 0, 1, 1);
+    --au-transition-colors:
+        color var(--au-duration-fast) var(--au-ease-standard),
+        background-color var(--au-duration-fast) var(--au-ease-standard),
+        border-color var(--au-duration-fast) var(--au-ease-standard),
+        box-shadow var(--au-duration-fast) var(--au-ease-standard);
+    --au-transition-transform: transform var(--au-duration-base) var(--au-ease-standard);
+
+    /* ── Layout metrics ─────────────────────────────────────────────────────*/
+    --au-sidebar-width: 224px;
+    --au-sidebar-width-collapsed: 62px;
+    --au-header-height: 60px;
+    --au-content-max: 1440px;
+    --au-content-padding: var(--au-space-6);
+    --au-content-padding-compact: 1.25rem;
+    --au-brand-mark-size: 26px;
+    --au-nav-item-height: 34px;
+
+    /* ── Stacking order ─────────────────────────────────────────────────────*/
+    --au-z-base: 0;
+    --au-z-sticky: 10;
+    --au-z-header: 20;
+    --au-z-sidebar: 30;
+    --au-z-tooltip: 60;
+    --au-z-overlay: 70;
+    --au-z-modal: 80;
 }
 
 [data-theme='dark'] {
     color-scheme: dark;
 
-    --au-bg: #131315;
-    --au-surface: #1b1b1e;
-    --au-surface-muted: #232326;
-    --au-surface-raised: #202023;
-    --au-border: #2e2e33;
-    --au-border-strong: #3a3a40;
-    --au-text: #ececee;
-    --au-text-muted: #a5a5ad;
-    --au-text-subtle: #85858d;
+    /* Anthracite stage: a neutral, very slightly cool graphite. */
+    --au-neutral-0: #0b0b0d;
+    --au-neutral-25: #0e0e10;
+    --au-neutral-50: #121214;
+    --au-neutral-100: #17171a;
+    --au-neutral-200: #1d1d21;
+    --au-neutral-300: #26262c;
+    --au-neutral-400: #34343c;
+    --au-neutral-500: #4a4a54;
+    --au-neutral-600: #6d6d78;
+    --au-neutral-700: #9a9aa5;
+    --au-neutral-800: #c4c4cd;
+    --au-neutral-900: #e6e6ec;
+    --au-neutral-950: #f5f5f8;
 
-    --au-accent: var(--au-accent-400);
-    --au-accent-hover: var(--au-accent-300);
-    --au-accent-text: var(--au-accent-300);
+    --au-bg: #0f0f11;
+    --au-surface: #161619;
+    --au-surface-muted: #1d1d21;
+    --au-surface-raised: #1b1b1f;
+    --au-surface-sunken: #0b0b0d;
+    --au-surface-overlay: #202025;
+
+    --au-border-subtle: #232329;
+    --au-border: #2a2a31;
+    --au-border-strong: #3a3a44;
+    --au-divider: #26262c;
+
+    --au-text: #e8e8ee;
+    --au-text-muted: #a2a2ae;
+    --au-text-subtle: #7d7d89;
+    --au-text-dim: #62626d;
+    --au-text-inverse: #141416;
+
+    --au-accent: var(--au-orange-400);
+    --au-accent-hover: var(--au-orange-300);
+    --au-accent-active: var(--au-orange-200);
+    --au-accent-text: var(--au-orange-300);
     --au-accent-soft: rgb(246 139 44 / 12%);
-    --au-accent-soft-border: rgb(246 139 44 / 30%);
-    --au-on-accent: #241505;
-    --au-focus-ring: rgb(255 166 92 / 55%);
+    --au-accent-soft-border: rgb(246 139 44 / 28%);
+    --au-on-accent: #1c1206;
+    --au-accent-contrast: var(--au-on-accent);
 
-    --au-success-bg: #16281c;
     --au-success-text: #8fd6a5;
-    --au-danger-bg: #2e1a1a;
+    --au-success-bg: #14241a;
+    --au-success-border: #245034;
+    --au-success-surface: #1b3a26;
+    --au-success-solid: #3f9d63;
+
     --au-danger-text: #f0a3a3;
+    --au-danger-bg: #2a1616;
+    --au-danger-soft-bg: #221414;
+    --au-danger-border: #5a2a2a;
+    --au-danger-surface: #3a1c1c;
+    --au-danger-solid: #c25555;
+
+    --au-warning-text: #e8c07a;
+    --au-warning-soft-bg: #2a2113;
+    --au-warning-border: #57431c;
+    --au-warning-surface: #3a2d16;
+    --au-warning-solid: #c99a3e;
+
+    --au-info-text: #8fc4ea;
+    --au-info-soft-bg: #13202c;
+    --au-info-border: #24435c;
+    --au-info-surface: #17303f;
+    --au-info-solid: #4f93c4;
+
+    --au-diff-add-bg: #17281d;
+    --au-diff-add-text: #8fd6a5;
+    --au-diff-remove-bg: #2a1717;
+    --au-diff-remove-text: #f0a3a3;
+
+    --au-hover-bg: rgb(255 255 255 / 6%);
+    --au-active-bg: rgb(255 255 255 / 10%);
+    --au-selected-bg: var(--au-accent-soft);
+    --au-selected-border: var(--au-accent-soft-border);
+    --au-disabled-fg: #62626d;
+    --au-disabled-bg: #1b1b1f;
+    --au-disabled-border: #2a2a31;
+    --au-backdrop: rgb(4 4 6 / 65%);
+    --au-focus-ring: rgb(255 179 117 / 55%);
 
     --au-shadow-sm: 0 1px 2px rgb(0 0 0 / 40%);
     --au-shadow-md: 0 6px 18px rgb(0 0 0 / 45%);
+    --au-shadow-lg: 0 16px 40px rgb(0 0 0 / 50%);
+    --au-shadow-overlay: 0 24px 60px rgb(0 0 0 / 60%);
+}
+
+/*
+ * Reduced motion: every duration collapses to zero and animations are cut to
+ * a single, effectively invisible frame. Components keep their state change,
+ * they simply stop moving.
+ */
+@media (prefers-reduced-motion: reduce) {
+    :root {
+        --au-duration-instant: 0ms;
+        --au-duration-fast: 0ms;
+        --au-duration-base: 0ms;
+        --au-duration-slow: 0ms;
+        --au-transition-colors: none;
+        --au-transition-transform: none;
+    }
+
+    *,
+    *::before,
+    *::after {
+        animation-duration: 0.01ms !important;
+        animation-iteration-count: 1 !important;
+        transition-duration: 0.01ms !important;
+        scroll-behavior: auto !important;
+    }
 }

@@ -1,0 +1,206 @@
+/**
+ * Copyright (c) 2026 Ahmet Kiremitci.
+ * Licensed under the Apache License, Version 2.0.
+ *
+ * File: base.css
+ * Author: Ahmet Kiremitci
+ * Description: Reset, document defaults, scrollbars and shared page scaffold
+ */
+
+*,
+*::before,
+*::after {
+    box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+    height: 100%;
+}
+
+body {
+    margin: 0;
+    background-color: var(--au-bg);
+    color: var(--au-text);
+    font-family: var(--au-font-sans);
+    font-size: var(--au-text-base);
+    line-height: var(--au-leading-normal);
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+}
+
+h1,
+h2,
+h3,
+h4 {
+    margin: 0;
+    font-weight: var(--au-weight-semibold);
+    line-height: var(--au-leading-tight);
+    letter-spacing: var(--au-tracking-tight);
+}
+
+p {
+    margin: 0;
+}
+
+ul,
+ol {
+    margin: 0;
+    padding: 0;
+}
+
+button,
+select,
+input,
+textarea {
+    font: inherit;
+    color: inherit;
+}
+
+a {
+    color: inherit;
+}
+
+img {
+    max-width: 100%;
+    height: auto;
+}
+
+svg {
+    display: block;
+}
+
+:focus-visible {
+    outline: var(--au-focus-ring-width) solid var(--au-focus-ring);
+    outline-offset: var(--au-focus-ring-offset);
+}
+
+::selection {
+    background-color: var(--au-accent-soft);
+    color: var(--au-text);
+}
+
+/*
+ * Scrollbars are themed so the desktop shell does not fall back to the
+ * operating system's bright default inside a dark window.
+ */
+* {
+    scrollbar-width: thin;
+    scrollbar-color: var(--au-border-strong) transparent;
+}
+
+::-webkit-scrollbar {
+    width: 10px;
+    height: 10px;
+}
+
+::-webkit-scrollbar-track {
+    background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+    background-color: var(--au-border-strong);
+    background-clip: content-box;
+    border: 2px solid transparent;
+    border-radius: var(--au-radius-pill);
+}
+
+::-webkit-scrollbar-thumb:hover {
+    background-color: var(--au-text-dim);
+}
+
+/* ---------- Shared page scaffold (used by all ten screens) ---------- */
+.section {
+    display: flex;
+    flex-direction: column;
+    gap: var(--au-space-4);
+    max-width: 52rem;
+}
+
+.section__eyebrow {
+    display: inline-flex;
+    align-self: flex-start;
+    padding: 2px var(--au-space-2);
+    background-color: var(--au-accent-soft);
+    border: 1px solid var(--au-accent-soft-border);
+    border-radius: var(--au-radius-pill);
+    color: var(--au-accent-text);
+    font-size: var(--au-text-xs);
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+}
+
+.section__title {
+    font-size: var(--au-text-2xl);
+}
+
+.section__description {
+    color: var(--au-text-muted);
+    font-size: var(--au-text-lg);
+}
+
+.section__card {
+    display: flex;
+    flex-direction: column;
+    gap: var(--au-space-2);
+    padding: var(--au-space-4) var(--au-space-5);
+    background-color: var(--au-surface);
+    border: 1px solid var(--au-border);
+    border-left: 3px solid var(--au-accent);
+    border-radius: var(--au-radius-md);
+    box-shadow: var(--au-shadow-sm);
+}
+
+.section__card-title {
+    font-size: var(--au-text-base);
+    font-weight: 600;
+}
+
+.section__card-body {
+    color: var(--au-text-muted);
+    font-size: var(--au-text-sm);
+}
+
+.section__meta {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--au-space-4);
+    margin: 0;
+    color: var(--au-text-subtle);
+    font-size: var(--au-text-xs);
+}
+
+.section__meta div {
+    display: flex;
+    align-items: baseline;
+    gap: var(--au-space-1);
+}
+
+.section__meta dt {
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+}
+
+.section__meta dd {
+    margin: 0;
+}
+
+.section__meta-value {
+    color: var(--au-text);
+    font-family: var(--au-font-mono);
+}
+
+.sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    margin: -1px;
+    padding: 0;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+    border: 0;
+}
