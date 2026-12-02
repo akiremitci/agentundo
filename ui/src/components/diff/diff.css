@@ -1,0 +1,455 @@
+/**
+ * Copyright (c) 2026 Ahmet Kiremitci.
+ * Licensed under the Apache License, Version 2.0.
+ *
+ * File: diff.css
+ * Author: Ahmet Kiremitci
+ * Description: Stylesheet of the diff viewer component, built only from design tokens
+ */
+
+/*
+ * ── Syntax palette ──────────────────────────────────────────────────────────
+ * The Prism theme in `prismTheme.ts` references these variables, and every one
+ * of them resolves to a token from `tokens.css`. Light and dark mode therefore
+ * share a single theme object: switching the theme only re-resolves the same
+ * variables. The palette deliberately avoids the rationed brand accent, because
+ * syntax colour is content and orange must stay reserved for chrome state.
+ */
+.au-diff-view {
+    --au-diff-syntax-text: var(--au-text);
+    --au-diff-syntax-comment: var(--au-text-subtle);
+    --au-diff-syntax-punctuation: var(--au-text-dim);
+    --au-diff-syntax-keyword: var(--au-warning-text);
+    --au-diff-syntax-string: var(--au-success-text);
+    --au-diff-syntax-number: var(--au-danger-text);
+    --au-diff-syntax-function: var(--au-info-text);
+    --au-diff-syntax-variable: var(--au-text-muted);
+    --au-diff-syntax-inserted: var(--au-success-text);
+
+    display: flex;
+    flex-direction: column;
+    gap: var(--au-space-3);
+    min-width: 0;
+    max-width: 100%;
+    font-size: var(--au-text-sm);
+}
+
+/* ── Conflict banner ────────────────────────────────────────────────────────
+ * Presentation only: it explains why a plan may be blocked, it never mutates
+ * anything, so it stays a labelled note instead of a dialog. */
+.au-diff-conflict {
+    display: flex;
+    gap: var(--au-space-3);
+    align-items: flex-start;
+    padding: var(--au-space-3);
+    border: 1px solid var(--au-danger-border);
+    border-radius: var(--au-radius-md);
+    background-color: var(--au-danger-soft-bg);
+}
+
+.au-diff-conflict__icon {
+    flex: none;
+    margin-top: 1px;
+    color: var(--au-danger-text);
+}
+
+.au-diff-conflict__body {
+    min-width: 0;
+}
+
+.au-diff-conflict__title {
+    margin: 0;
+    color: var(--au-danger-text);
+    font-size: var(--au-text-sm);
+    font-weight: var(--au-weight-semibold);
+}
+
+.au-diff-conflict__reason {
+    margin: var(--au-space-1) 0 0;
+    color: var(--au-text-muted);
+    font-size: var(--au-text-xs);
+    overflow-wrap: anywhere;
+}
+
+/* ── Toolbar ────────────────────────────────────────────────────────────────*/
+.au-diff-view__toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--au-space-3);
+    align-items: center;
+    justify-content: space-between;
+    padding: var(--au-space-2) var(--au-space-3);
+    border: 1px solid var(--au-border);
+    border-radius: var(--au-radius-md);
+    background-color: var(--au-surface);
+}
+
+.au-diff-view__toolbar-start {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--au-space-4);
+    align-items: center;
+}
+
+.au-diff-view__modes {
+    display: inline-flex;
+    border: 1px solid var(--au-border);
+    border-radius: var(--au-radius);
+    overflow: hidden;
+    background-color: var(--au-surface-muted);
+}
+
+.au-diff-view__mode {
+    appearance: none;
+    border: 0;
+    background-color: transparent;
+    color: var(--au-text-muted);
+    font: inherit;
+    font-size: var(--au-text-xs);
+    font-weight: var(--au-weight-medium);
+    padding: var(--au-space-1) var(--au-space-3);
+    cursor: pointer;
+    transition: var(--au-transition-colors);
+}
+
+.au-diff-view__mode + .au-diff-view__mode {
+    border-left: 1px solid var(--au-border);
+}
+
+.au-diff-view__mode:hover:not(:disabled) {
+    background-color: var(--au-hover-bg);
+    color: var(--au-text);
+}
+
+.au-diff-view__mode--active {
+    background-color: var(--au-surface);
+    color: var(--au-text);
+    box-shadow: inset 0 -2px 0 0 var(--au-accent);
+}
+
+.au-diff-view__mode:disabled {
+    color: var(--au-disabled-fg);
+    cursor: default;
+}
+
+.au-diff-view__select-all {
+    display: inline-flex;
+    gap: var(--au-space-2);
+    align-items: center;
+    color: var(--au-text-muted);
+    font-size: var(--au-text-xs);
+    cursor: pointer;
+    user-select: none;
+}
+
+.au-diff-view__select-all input {
+    width: 14px;
+    height: 14px;
+    margin: 0;
+    accent-color: var(--au-accent);
+    cursor: pointer;
+}
+
+.au-diff-view__select-all input:disabled {
+    cursor: default;
+}
+
+/* ── Preview-state chip ─────────────────────────────────────────────────────
+ * A status note, not an action: it says what the diff currently shows and it
+ * never writes anything back. */
+.au-diff-view__preview {
+    display: inline-flex;
+    gap: var(--au-space-1);
+    align-items: center;
+    margin: 0;
+    padding: var(--au-space-1) var(--au-space-3);
+    border: 1px solid var(--au-border);
+    border-radius: var(--au-radius-pill);
+    background-color: var(--au-surface-muted);
+    color: var(--au-text-muted);
+    font-size: var(--au-text-xs);
+}
+
+.au-diff-view__preview-label {
+    font-weight: var(--au-weight-semibold);
+}
+
+.au-diff-view__preview--after {
+    border-color: var(--au-info-border);
+    background-color: var(--au-info-soft-bg);
+    color: var(--au-info-text);
+}
+
+.au-diff-view__preview--dry-run {
+    border-color: var(--au-warning-border);
+    background-color: var(--au-warning-soft-bg);
+    color: var(--au-warning-text);
+}
+
+/* ── Scroll region ───────────────────────────────────────────────────────────
+ * Long lines scroll horizontally inside this pane and nowhere else: the pane
+ * is the only overflow container in the component, so the page never gains a
+ * horizontal scrollbar. */
+.au-diff-view__scroll {
+    min-width: 0;
+    max-width: 100%;
+    overflow-x: auto;
+    overscroll-behavior-x: contain;
+}
+
+.au-diff-view__empty {
+    padding: var(--au-space-6) var(--au-space-4);
+    border: 1px dashed var(--au-border);
+    border-radius: var(--au-radius-md);
+    background-color: var(--au-surface-muted);
+    text-align: center;
+}
+
+.au-diff-view__empty-title {
+    margin: 0;
+    color: var(--au-text);
+    font-size: var(--au-text-sm);
+    font-weight: var(--au-weight-semibold);
+}
+
+.au-diff-view__empty-body {
+    margin: var(--au-space-2) 0 0;
+    color: var(--au-text-muted);
+    font-size: var(--au-text-xs);
+}
+
+/* ── File block ──────────────────────────────────────────────────────────────
+ * `min-width: max-content` lets the file box grow with its widest line, so the
+ * row backgrounds and borders keep covering the content while the pane scrolls
+ * horizontally; nothing is ever clipped. */
+.au-diff-file {
+    min-width: max-content;
+    border: 1px solid var(--au-border);
+    border-radius: var(--au-radius-md);
+    background-color: var(--au-surface);
+}
+
+.au-diff-file + .au-diff-file {
+    margin-top: var(--au-space-4);
+}
+
+.au-diff-file__header {
+    display: flex;
+    gap: var(--au-space-3);
+    align-items: center;
+    justify-content: space-between;
+    padding: var(--au-space-2) var(--au-space-3);
+    border-bottom: 1px solid var(--au-border);
+    background-color: var(--au-surface-muted);
+    border-radius: var(--au-radius-md) var(--au-radius-md) 0 0;
+}
+
+.au-diff-file__path {
+    min-width: 0;
+    color: var(--au-text);
+    font-family: var(--au-font-mono);
+    font-size: var(--au-text-xs);
+    overflow-wrap: anywhere;
+}
+
+.au-diff-file__status {
+    flex: none;
+}
+
+.au-diff-file__meta {
+    margin: 0;
+    padding: var(--au-space-2) var(--au-space-3);
+    border-bottom: 1px solid var(--au-border);
+    background-color: var(--au-surface-sunken);
+    color: var(--au-text-muted);
+    font-family: var(--au-font-mono);
+    font-size: var(--au-text-xs);
+}
+
+.au-diff-file__empty {
+    margin: 0;
+    padding: var(--au-space-4);
+    color: var(--au-text-muted);
+    font-size: var(--au-text-sm);
+}
+
+/* ── Diff table ──────────────────────────────────────────────────────────────
+ * Native table layout is what keeps the gutter columns aligned across every
+ * hunk and row: the browser sizes each column once for the whole file, and the
+ * table expands past `width: 100%` when a line is longer than the pane, which
+ * is exactly the behaviour the horizontal scroll needs. */
+.au-diff-table {
+    width: 100%;
+    border-collapse: separate;
+    border-spacing: 0;
+    table-layout: auto;
+    font-size: var(--au-text-sm);
+}
+
+.au-diff-table > tbody > tr > th,
+.au-diff-table > tbody > tr > td {
+    padding: 0;
+    vertical-align: top;
+}
+
+.au-diff-hunk-row {
+    background-color: var(--au-surface-muted);
+}
+
+.au-diff-hunk-row[data-selected='true'] {
+    background-color: var(--au-selected-bg);
+}
+
+.au-diff-hunk-header {
+    padding: var(--au-space-1) var(--au-space-3);
+    border-top: 1px solid var(--au-border);
+    border-bottom: 1px solid var(--au-border);
+    font-weight: var(--au-weight-regular);
+    text-align: left;
+}
+
+.au-diff-hunk-select {
+    display: flex;
+    gap: var(--au-space-2);
+    align-items: center;
+    color: var(--au-text-muted);
+    font-family: var(--au-font-mono);
+    font-size: var(--au-text-xs);
+    font-weight: var(--au-weight-regular);
+}
+
+.au-diff-hunk-checkbox {
+    width: 14px;
+    height: 14px;
+    margin: 0;
+    flex: none;
+    accent-color: var(--au-accent);
+    cursor: pointer;
+}
+
+.au-diff-hunk-checkbox:disabled {
+    cursor: default;
+}
+
+.au-diff-hunk-title {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+/* ── Rows and cells ─────────────────────────────────────────────────────────*/
+.au-diff-row--add > th,
+.au-diff-row--add > td,
+.au-diff-cell--add {
+    background-color: var(--au-diff-add-bg);
+}
+
+.au-diff-row--remove > th,
+.au-diff-row--remove > td,
+.au-diff-cell--remove {
+    background-color: var(--au-diff-remove-bg);
+}
+
+.au-diff-cell--blank {
+    background-color: var(--au-surface-sunken);
+}
+
+.au-diff-cell--meta {
+    background-color: var(--au-surface-muted);
+    color: var(--au-text-muted);
+}
+
+.au-diff-cell--context {
+    background-color: transparent;
+}
+
+.au-diff-row--meta > td,
+.au-diff-row--header > td {
+    background-color: var(--au-surface-muted);
+}
+
+.au-diff-gutter {
+    width: 1%;
+    padding: var(--au-space-px) var(--au-space-2);
+    border-right: 1px solid var(--au-divider);
+    color: var(--au-text-dim);
+    font-family: var(--au-font-mono);
+    font-size: var(--au-text-xs);
+    line-height: var(--au-leading-normal);
+    text-align: right;
+    white-space: nowrap;
+    user-select: none;
+}
+
+.au-diff-gutter--new {
+    border-right: 0;
+}
+
+/* Side-by-side: one strong divider marks where the old side ends. */
+.au-diff-table[data-diff-table='split'] .au-diff-gutter--new {
+    border-left: 1px solid var(--au-border);
+}
+
+.au-diff-cell--add.au-diff-gutter,
+.au-diff-cell--add.au-diff-sign {
+    color: var(--au-diff-add-text);
+}
+
+.au-diff-cell--remove.au-diff-gutter,
+.au-diff-cell--remove.au-diff-sign {
+    color: var(--au-diff-remove-text);
+}
+
+.au-diff-sign {
+    width: 1%;
+    padding: var(--au-space-px) var(--au-space-1);
+    color: var(--au-text-dim);
+    font-family: var(--au-font-mono);
+    font-size: var(--au-text-xs);
+    line-height: var(--au-leading-normal);
+    text-align: center;
+    white-space: pre;
+    user-select: none;
+}
+
+.au-diff-cell {
+    padding: 0;
+    vertical-align: top;
+}
+
+.au-diff-code {
+    display: block;
+    margin: 0;
+    padding: var(--au-space-px) var(--au-space-3) var(--au-space-px) var(--au-space-2);
+    color: var(--au-diff-syntax-text);
+    font-family: var(--au-font-mono);
+    font-size: var(--au-text-sm);
+    font-weight: var(--au-weight-regular);
+    line-height: var(--au-leading-normal);
+    /* No wrapping: a wrapped line would desynchronise its gutters, so long
+     * lines scroll horizontally inside the pane instead. */
+    white-space: pre;
+    tab-size: 4;
+    -moz-tab-size: 4;
+}
+
+/* Header and meta rows carry no syntax: they read as annotations. */
+.au-diff-row--meta > td > .au-diff-code,
+.au-diff-row--header > td > .au-diff-code {
+    color: var(--au-text-muted);
+    font-style: italic;
+}
+
+/* ── Whitespace markers ─────────────────────────────────────────────────────
+ * Tabs keep their real character (so `tab-size` computes true tab stops) and
+ * trailing spaces keep their real spaces; both simply gain a quiet marker. */
+.au-diff-ws--tab {
+    background-color: var(--au-surface-sunken);
+}
+
+.au-diff-ws--trailing {
+    background-color: var(--au-hover-bg);
+    text-decoration: underline dotted var(--au-text-dim);
+    text-decoration-thickness: 1px;
+    text-underline-offset: 3px;
+}
