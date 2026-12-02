@@ -1,0 +1,321 @@
+/*
+ * Copyright (c) 2026 Ahmet Kiremitci.
+ * Licensed under the Apache License, Version 2.0.
+ *
+ * File: status.css
+ * Author: Ahmet Kiremitci
+ * Description: Styles for the shared status and observation state components
+ */
+
+/*
+ * Every value here comes from `tokens.css`: no raw colour, radius or font size
+ * is allowed in this file (a test enforces that). The unknown state is styled
+ * on purpose as the odd one out — dashed outline, no fill, muted text — so
+ * "we do not know" never reads like "everything is fine".
+ */
+
+/* ---------- StatusPill ---------- */
+
+.au-status-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--au-space-1);
+    border: 1px solid transparent;
+    border-radius: var(--au-radius-pill);
+    font-weight: var(--au-weight-medium);
+    line-height: var(--au-leading-snug);
+    white-space: nowrap;
+    transition: var(--au-transition-colors);
+}
+
+.au-status-pill--sm {
+    padding: 1px var(--au-space-2);
+    font-size: var(--au-text-2xs);
+}
+
+.au-status-pill--md {
+    padding: 2px var(--au-space-3);
+    font-size: var(--au-text-xs);
+}
+
+.au-status-pill__icon {
+    display: inline-flex;
+    flex: 0 0 auto;
+    align-items: center;
+    line-height: 0;
+}
+
+.au-status-pill__label {
+    min-width: 0;
+}
+
+.au-status-pill--neutral {
+    background-color: var(--au-surface-muted);
+    border-color: var(--au-border);
+    color: var(--au-text-muted);
+}
+
+.au-status-pill--success {
+    background-color: var(--au-success-bg);
+    border-color: var(--au-success-border);
+    color: var(--au-success-text);
+}
+
+.au-status-pill--warning {
+    background-color: var(--au-warning-soft-bg);
+    border-color: var(--au-warning-border);
+    color: var(--au-warning-text);
+}
+
+.au-status-pill--danger {
+    background-color: var(--au-danger-bg);
+    border-color: var(--au-danger-border);
+    color: var(--au-danger-text);
+}
+
+.au-status-pill--info {
+    background-color: var(--au-info-soft-bg);
+    border-color: var(--au-info-border);
+    color: var(--au-info-text);
+}
+
+/* Unknown: dashed, unfilled and muted, deliberately unlike every real state. */
+.au-status-pill--unknown {
+    background-color: transparent;
+    border-style: dashed;
+    border-color: var(--au-border-strong);
+    color: var(--au-text-subtle);
+}
+
+/* Restrained live pulse: opacity only, never a size or colour change. */
+.au-status-pill--pulse {
+    animation: au-status-pill-pulse 2s var(--au-ease-standard) infinite;
+}
+
+@keyframes au-status-pill-pulse {
+    0%,
+    100% {
+        opacity: 1;
+    }
+
+    50% {
+        opacity: 0.5;
+    }
+}
+
+/* ---------- ConnectionState ---------- */
+
+.au-connection {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--au-space-2);
+    color: var(--au-text-muted);
+    font-size: var(--au-text-xs);
+    transition: var(--au-transition-colors);
+}
+
+.au-connection__icon {
+    display: inline-flex;
+    flex: 0 0 auto;
+    align-items: center;
+    padding: 2px;
+    border-radius: var(--au-radius-pill);
+    background-color: var(--au-surface-muted);
+    line-height: 0;
+}
+
+.au-connection__label {
+    min-width: 0;
+}
+
+.au-connection--connected {
+    color: var(--au-success-text);
+}
+
+.au-connection--connected .au-connection__icon {
+    background-color: var(--au-success-bg);
+}
+
+.au-connection--connecting {
+    color: var(--au-info-text);
+}
+
+.au-connection--connecting .au-connection__icon {
+    background-color: var(--au-info-soft-bg);
+}
+
+.au-connection--disconnected {
+    color: var(--au-danger-text);
+}
+
+.au-connection--disconnected .au-connection__icon {
+    background-color: var(--au-danger-bg);
+}
+
+.au-connection--degraded {
+    color: var(--au-warning-text);
+}
+
+.au-connection--degraded .au-connection__icon {
+    background-color: var(--au-warning-soft-bg);
+}
+
+.au-connection--unknown {
+    color: var(--au-text-subtle);
+}
+
+.au-connection--pulse .au-connection__label {
+    animation: au-status-pill-pulse 2s var(--au-ease-standard) infinite;
+}
+
+.au-connection__icon--spin {
+    animation: au-status-spin 1.2s linear infinite;
+}
+
+@keyframes au-status-spin {
+    to {
+        transform: rotate(360deg);
+    }
+}
+
+/* ---------- LastObserved ---------- */
+
+.au-last-observed {
+    display: inline-flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: var(--au-space-2);
+    color: var(--au-text-muted);
+    font-size: var(--au-text-xs);
+}
+
+.au-last-observed__label {
+    color: var(--au-text-subtle);
+}
+
+.au-last-observed__time {
+    color: var(--au-text-muted);
+    font-variant-numeric: tabular-nums;
+    transition: var(--au-transition-colors);
+}
+
+.au-last-observed__absolute {
+    color: var(--au-text-dim);
+    font-variant-numeric: tabular-nums;
+}
+
+/* The unknown state pairs the label with a dashed pill, never a fake time. */
+.au-last-observed--unknown .au-last-observed__label {
+    color: var(--au-text-subtle);
+}
+
+/* ---------- StaleIndicator ---------- */
+
+.au-stale {
+    transition: var(--au-transition-colors);
+}
+
+/* Fresh marker: quiet on purpose, so it never outranks real content. */
+.au-stale--fresh {
+    background-color: transparent;
+    border-color: var(--au-border-subtle);
+    color: var(--au-text-dim);
+}
+
+.au-stale--stale {
+    background-color: var(--au-warning-soft-bg);
+    border-color: var(--au-warning-border);
+    color: var(--au-warning-text);
+}
+
+.au-stale--unknown {
+    background-color: transparent;
+    border-style: dashed;
+    border-color: var(--au-border-strong);
+    color: var(--au-text-subtle);
+}
+
+/* ---------- HealthBar ---------- */
+
+.au-health {
+    display: flex;
+    flex-direction: column;
+    gap: var(--au-space-1);
+    min-width: 0;
+}
+
+.au-health__head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: var(--au-space-2);
+    font-size: var(--au-text-xs);
+}
+
+.au-health__label {
+    color: var(--au-text-muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.au-health__value {
+    color: var(--au-text);
+    font-variant-numeric: tabular-nums;
+    font-weight: var(--au-weight-medium);
+}
+
+.au-health__track {
+    position: relative;
+    height: var(--au-space-2);
+    overflow: hidden;
+    background-color: var(--au-surface-sunken);
+    border: 1px solid var(--au-border-subtle);
+    border-radius: var(--au-radius-pill);
+    transition: var(--au-transition-colors);
+}
+
+.au-health__fill {
+    height: 100%;
+    border-radius: var(--au-radius-pill);
+    transition: width var(--au-duration-base) var(--au-ease-standard);
+}
+
+.au-health--success .au-health__fill {
+    background-color: var(--au-success-solid);
+}
+
+.au-health--warning .au-health__fill {
+    background-color: var(--au-warning-solid);
+}
+
+.au-health--danger .au-health__fill {
+    background-color: var(--au-danger-solid);
+}
+
+.au-health--neutral .au-health__fill {
+    background-color: var(--au-neutral-500);
+}
+
+/* Not measurable: empty, dashed, and explicitly labelled as unknown. */
+.au-health__track--unknown {
+    background-color: transparent;
+    border-style: dashed;
+    border-color: var(--au-border-strong);
+}
+
+/*
+ * Reduced motion: the live pulse and the connecting spinner stop entirely and
+ * the bar width snaps. State changes still render; they simply stop moving.
+ */
+@media (prefers-reduced-motion: reduce) {
+    .au-status-pill--pulse,
+    .au-connection--pulse .au-connection__label,
+    .au-connection__icon--spin {
+        animation: none;
+    }
+
+    .au-health__fill {
+        transition: none;
+    }
+}
