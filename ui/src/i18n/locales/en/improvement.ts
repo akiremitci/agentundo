@@ -174,6 +174,7 @@ export const improvement = {
         failed: 'Failed',
         cancelled: 'Cancelled',
         interrupted: 'Interrupted',
+        unknown: 'Unknown',
     },
     proposalStatus: {
         open: 'Open',

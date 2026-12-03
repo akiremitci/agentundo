@@ -43,16 +43,14 @@ import {
     DEFAULT_IMPROVEMENT_CATEGORIES,
     IMPROVEMENT_CATEGORIES,
     improvementCategoryLabelKey,
-    improvementDiffRows,
-    improvementProgressPercent,
     improvementStatusLabelKey,
-    isApplicable,
     isTerminalStatus,
     mergeImprovementEvent,
     proposalStatusLabelKey,
     riskLabelKey,
     toApplySelections,
 } from './improvementModel';
+import { ImprovementDiffPanel, ImprovementStatusBar } from '../components/improvement';
 
 /** Event emitted by the desktop shell while an improvement runs. */
 const IMPROVEMENT_EVENT = 'agentundo://improvement-event';
@@ -107,21 +105,6 @@ function prefillFromState(state: unknown): ImprovementPrefill | null {
         }
     }
     return { projectId, mode, findingIds, reviewId, scope };
-}
-
-/** Diff block used by proposals and applications. */
-function DiffBlock({ text }: { readonly text: string }) {
-    const rows = improvementDiffRows(text);
-    return (
-        <pre className="review-diff">
-            {rows.map((row, index) => (
-                <span key={index} className={`review-diff__row review-diff__row--${row.kind}`}>
-                    {row.text}
-                    {'\n'}
-                </span>
-            ))}
-        </pre>
-    );
 }
 
 /**
@@ -528,18 +511,6 @@ export function CodeImprovementPage() {
         }
     };
 
-    const toggleHunk = (proposal: ImprovementProposalDto, index: number) => {
-        setHunkSelection((current) => {
-            const all = current[proposal.id] ?? proposal.hunks.map((_, position) => position);
-            const next = all.includes(index)
-                ? all.filter((entry) => entry !== index)
-                : [...all, index].sort((a, b) => a - b);
-            return { ...current, [proposal.id]: next };
-        });
-        setApplyPreview(null);
-        setApplyConfirmed(false);
-    };
-
     const applyRequest = useMemo<ImprovementApplyRequestDto | null>(() => {
         if (detail === null) {
             return null;
@@ -674,6 +645,14 @@ export function CodeImprovementPage() {
         providerEnabled &&
         (!approvalNeeded || chargeAccepted) &&
         !starting;
+
+    const proposalDiffSources = selectedProposal === null
+        ? []
+        : [{ path: selectedProposal.path, diffText: selectedProposal.diffText }];
+
+    const applyPreviewSources = applyPreview === null
+        ? []
+        : applyPreview.files.map((file) => ({ path: file.path, diffText: file.diffText }));
 
     return (
         <div className="review">
@@ -1105,6 +1084,16 @@ export function CodeImprovementPage() {
                                 <span>{startError}</span>
                             </div>
                         ) : null}
+                        {running !== null && (
+                            <ImprovementStatusBar
+                                status={running.status}
+                                batchIndex={running.batchIndex}
+                                batchTotal={running.batchTotal}
+                                proposals={running.proposals}
+                                message={running.message}
+                                onCancel={() => void handleCancel()}
+                            />
+                        )}
                     </>
                 )}
             </section>
@@ -1186,31 +1175,10 @@ export function CodeImprovementPage() {
                                 </p>
                             ) : null}
                             <h4>{t('improvement.hunksTitle')}</h4>
-                            <ul className="review-files">
-                                {selectedProposal.hunks.map((_hunk, index) => {
-                                    const all =
-                                        hunkSelection[selectedProposal.id] ??
-                                        selectedProposal.hunks.map((_, position) => position);
-                                    return (
-                                        <li key={index}>
-                                            <label className="review-check">
-                                                <input
-                                                    type="checkbox"
-                                                    checked={all.includes(index)}
-                                                    disabled={!isApplicable(selectedProposal)}
-                                                    onChange={() =>
-                                                        toggleHunk(selectedProposal, index)
-                                                    }
-                                                />
-                                                <span>
-                                                    {`${t('improvement.hunkLabel')} ${index + 1}`}
-                                                </span>
-                                            </label>
-                                        </li>
-                                    );
-                                })}
-                            </ul>
-                            <DiffBlock text={selectedProposal.diffText} />
+                            <ImprovementDiffPanel
+                                sources={proposalDiffSources}
+                                language={undefined}
+                            />
                             <div className="review-actions">
                                 <button
                                     type="button"
@@ -1270,15 +1238,7 @@ export function CodeImprovementPage() {
                         <div className="review-finding-detail">
                             <h3>{t('improvement.applyPreviewTitle')}</h3>
                             <p>{t('improvement.applyPreviewHint')}</p>
-                            {applyPreview.files.map((file) => (
-                                <div key={file.path}>
-                                    <h4>{file.path}</h4>
-                                    <p className="review-files__meta">
-                                        {`${file.baseHash} → ${file.targetHash}`}
-                                    </p>
-                                    <DiffBlock text={file.diffText} />
-                                </div>
-                            ))}
+                            <ImprovementDiffPanel sources={applyPreviewSources} language={undefined} />
                             <div className="review-consent">
                                 <label className="review-check">
                                     <input
@@ -1383,7 +1343,10 @@ export function CodeImprovementPage() {
                                         {file.conflictReason !== null ? (
                                             <p className="review-error">{file.conflictReason}</p>
                                         ) : null}
-                                        <DiffBlock text={file.diffPreview} />
+                                        <ImprovementDiffPanel
+                                            sources={[{ path: file.path, diffText: file.diffPreview }]}
+                                            language={undefined}
+                                        />
                                     </div>
                                 ))
                             )}
@@ -1413,53 +1376,6 @@ export function CodeImprovementPage() {
                             </div>
                         </div>
                     )}
-                </section>
-            ) : null}
-
-            {running !== null ? (
-                <section className="review-panel">
-                    <div className="review-panel__head">
-                        <h2 className="review-panel__title">{t('improvement.running')}</h2>
-                        <span className="review-badge">
-                            {t(improvementStatusLabelKey(running.status))}
-                        </span>
-                    </div>
-                    <p className="review-panel__hint">
-                        {`${t('improvement.batchProgress')} ${running.batchIndex + 1}/${Math.max(
-                            1,
-                            running.batchTotal,
-                        )}`}
-                    </p>
-                    <div className="review-severity">
-                        <div className="review-severity__row">
-                            <span className="review-severity__label">
-                                {t('improvement.progress')}
-                            </span>
-                            <span className="review-severity__track" aria-hidden="true">
-                                <span
-                                    className="review-severity__bar"
-                                    style={{
-                                        width: `${improvementProgressPercent(
-                                            running.batchIndex,
-                                            running.batchTotal,
-                                        )}%`,
-                                    }}
-                                />
-                            </span>
-                            <span className="review-severity__value">
-                                {`${improvementProgressPercent(
-                                    running.batchIndex,
-                                    running.batchTotal,
-                                )}%`}
-                            </span>
-                        </div>
-                    </div>
-                    <p className="review-note">
-                        {`${t('improvement.proposalsSoFar')} ${running.proposals}`}
-                    </p>
-                    {running.message !== null ? (
-                        <p className="review-note">{running.message}</p>
-                    ) : null}
                 </section>
             ) : null}
 

@@ -27,11 +27,9 @@ import {
     categoryLabelKey,
     categoryOptions,
     DEFAULT_SCOPE,
-    diffRows,
     EMPTY_FINDING_FILTERS,
     FINDING_STATUSES,
     findingStatusLabelKey,
-    findingTargetsHunk,
     filterFindings,
     formatReviewTime,
     hasActiveFilters,
@@ -44,23 +42,22 @@ import {
     REVIEW_SCOPE_KINDS,
     reviewFileKey,
     reviewPrefillFromState,
-    reviewProgressPercent,
     reviewStatusLabelKey,
     scopeOption,
     SEVERITY_ORDER,
     severityLabelKey,
     sortFindings,
     toScopeRequest,
-    totalFindings,
     type FindingFilters,
     type ReviewScopeSelection,
 } from './aiReviewModel';
+import { ReviewDiffPanel, ReviewFindingRow, ReviewHistory, ReviewRunState } from '../components/review';
 
 /** Event emitted by the desktop shell while a review runs. */
 const REVIEW_EVENT = 'agentundo://review-event';
 
 /** Default selected categories: the broad review plus the two safety ones. */
-const DEFAULT_CATEGORIES: readonly string[] = ['general', 'security', 'bugs'];
+const DEFAULT_CATEGORIES_FOR_SCREEN: readonly string[] = ['general', 'security', 'bugs'];
 
 function messageOf(cause: unknown): string {
     return cause instanceof Error ? cause.message : String(cause);
@@ -104,109 +101,6 @@ function SeverityBars({
     );
 }
 
-/** One finding row of the list. */
-function FindingRow({
-    finding,
-    selected,
-    onSelect,
-}: {
-    readonly finding: AiReviewFindingDto;
-    readonly selected: boolean;
-    readonly onSelect: () => void;
-}) {
-    const { t } = useI18n();
-    return (
-        <li>
-            <button
-                type="button"
-                className={selected ? 'review-finding review-finding--selected' : 'review-finding'}
-                data-severity={finding.severity}
-                aria-current={selected ? 'true' : undefined}
-                onClick={onSelect}
-            >
-                <span className={`review-badge review-badge--${finding.severity}`}>
-                    {t(severityLabelKey(finding.severity))}
-                </span>
-                <span className="review-finding__body">
-                    <span className="review-finding__title">{finding.title}</span>
-                    <span className="review-finding__meta">
-                        {finding.path ?? t('review.detailTitle')}
-                        {finding.lineStart !== null ? ` · ${t('review.lines').replace('{start}', String(finding.lineStart)).replace('{end}', String(finding.lineEnd ?? finding.lineStart))}` : ''}
-                    </span>
-                </span>
-                <span className="review-finding__status">
-                    {t(findingStatusLabelKey(finding.status))}
-                </span>
-            </button>
-        </li>
-    );
-}
-
-/** Diff panel of the selected finding or file. */
-function DiffPanel({
-    diff,
-    loading,
-    error,
-    finding,
-    onRetry,
-}: {
-    readonly diff: AiReviewFileDiffDto | null;
-    readonly loading: boolean;
-    readonly error: string | null;
-    readonly finding: AiReviewFindingDto | null;
-    readonly onRetry: () => void;
-}) {
-    const { t } = useI18n();
-    const rows = useMemo(() => (diff === null ? [] : diffRows(diff.hunks)), [diff]);
-    return (
-        <section className="review-panel review-diff" aria-label={t('review.diffTitle')}>
-            <div className="review-panel__head">
-                <h3 className="review-panel__title">{t('review.diffTitle')}</h3>
-                <span className="review-panel__hint">{t('review.diffHint')}</span>
-            </div>
-            {diff !== null && (
-                <p className="review-diff__path">
-                    {diff.path} · <span>{diff.language}</span>
-                </p>
-            )}
-            {loading ? (
-                <p className="review-note">{t('review.diffLoading')}</p>
-            ) : error !== null ? (
-                <div className="review-empty">
-                    <p>{t('review.diffError')}</p>
-                    <p className="review-error">{error}</p>
-                    <button type="button" className="review-button" onClick={onRetry}>
-                        {t('review.retry')}
-                    </button>
-                </div>
-            ) : diff === null ? (
-                <p className="review-note">{t('review.selectFindingHint')}</p>
-            ) : rows.length === 0 ? (
-                <p className="review-note">{t('review.noHunks')}</p>
-            ) : (
-                <ol className="review-diff__rows">
-                    {rows.map((row) => {
-                        const highlighted =
-                            finding !== null &&
-                            diff !== null &&
-                            findingTargetsHunk(finding, diff.changeSetId, row.hunkIndex);
-                        return (
-                            <li
-                                key={row.key}
-                                className={`review-diff__row review-diff__row--${row.kind}${highlighted ? ' review-diff__row--target' : ''}`}
-                            >
-                                <span className="review-diff__line">{row.oldLine ?? ''}</span>
-                                <span className="review-diff__line">{row.newLine ?? ''}</span>
-                                <code>{row.text}</code>
-                            </li>
-                        );
-                    })}
-                </ol>
-            )}
-        </section>
-    );
-}
-
 export function AiReviewPage() {
     const { t, locale } = useI18n();
     const location = useLocation();
@@ -221,7 +115,7 @@ export function AiReviewPage() {
     const [providers, setProviders] = useState<Awaited<ReturnType<typeof ipc.providerList>>>([]);
     const [providerId, setProviderId] = useState(0);
     const [model, setModel] = useState('');
-    const [categories, setCategories] = useState<readonly string[]>(DEFAULT_CATEGORIES);
+    const [categories, setCategories] = useState<readonly string[]>(DEFAULT_CATEGORIES_FOR_SCREEN);
     const [scope, setScope] = useState<ReviewScopeSelection>(
         prefill.current?.scope ?? DEFAULT_SCOPE,
     );
@@ -610,13 +504,6 @@ export function AiReviewPage() {
         () => categoryOptions(detail?.findings ?? []),
         [detail],
     );
-    const progress = running === null
-        ? 0
-        : reviewProgressPercent(
-              running.batchIndex,
-              running.batchTotal,
-              ['completed', 'failed', 'cancelled', 'interrupted'].includes(running.status),
-          );
 
     return (
         <section className="review" aria-labelledby="review-title">
@@ -968,84 +855,28 @@ export function AiReviewPage() {
                                             {t('review.startError')}: {startError}
                                         </p>
                                     )}
+                                    {running !== null && (
+                                        <ReviewRunState
+                                            status={running.status}
+                                            batchIndex={running.batchIndex}
+                                            batchTotal={running.batchTotal}
+                                            findings={running.findings}
+                                            message={running.message}
+                                            onCancel={() => void handleCancel()}
+                                        />
+                                    )}
                                 </>
-                            )}
-                            {running !== null && (
-                                <div className="review-progress">
-                                    <div className="review-progress__head">
-                                        <span>{t('review.running')}</span>
-                                        <span>{progress}%</span>
-                                    </div>
-                                    <span className="review-progress__track" aria-hidden="true">
-                                        <span className="review-progress__bar" style={{ width: `${progress}%` }} />
-                                    </span>
-                                    <p className="review-note">
-                                        {t('review.batchProgress')
-                                            .replace('{index}', String(Math.min(running.batchIndex + 1, running.batchTotal)))
-                                            .replace('{total}', String(running.batchTotal))}
-                                        {' · '}
-                                        {t('review.findingsSoFar').replace('{count}', String(running.findings))}
-                                        {' · '}
-                                        {t(reviewStatusLabelKey(running.status))}
-                                    </p>
-                                    <p className="review-note">{t('review.cancelHint')}</p>
-                                </div>
                             )}
                         </section>
                     </div>
 
                     <div className="review-workspace">
-                        <section className="review-panel review-history" aria-label={t('review.historyTitle')}>
-                            <div className="review-panel__head">
-                                <h2 className="review-panel__title">{t('review.historyTitle')}</h2>
-                                <span className="review-panel__hint">{t('review.historyHint')}</span>
-                            </div>
-                            {history.length === 0 ? (
-                                <p className="review-note">{t('review.noHistoryRows')}</p>
-                            ) : (
-                                <ul className="review-history__list">
-                                    {history.map((review) => (
-                                        <li key={review.id}>
-                                            <button
-                                                type="button"
-                                                className={
-                                                    selectedReviewId === review.id
-                                                        ? 'review-history__row review-history__row--selected'
-                                                        : 'review-history__row'
-                                                }
-                                                onClick={() => void openReview(review.id)}
-                                            >
-                                                <span className="review-history__when">
-                                                    {formatReviewTime(review.startedAt, locale)}
-                                                </span>
-                                                <span className="review-history__model">
-                                                    {review.actualModel ?? review.model}
-                                                    {review.actualModel !== null && review.actualModel !== review.model
-                                                        ? ` (${review.model})`
-                                                        : ''}
-                                                </span>
-                                                <span className="review-history__count">
-                                                    {totalFindings(review.severityCounts)}
-                                                </span>
-                                                <span className={`review-badge review-badge--run-${review.status}`}>
-                                                    {t(reviewStatusLabelKey(review.status))}
-                                                </span>
-                                                {review.stale && (
-                                                    <span className="review-badge review-badge--stale" title={t('review.staleHint')}>
-                                                        {t('review.stale')}
-                                                    </span>
-                                                )}
-                                                {review.partial && (
-                                                    <span className="review-badge review-badge--partial" title={t('review.partialHint')}>
-                                                        {t('review.partial')}
-                                                    </span>
-                                                )}
-                                            </button>
-                                        </li>
-                                    ))}
-                                </ul>
-                            )}
-                        </section>
+                        <ReviewHistory
+                            history={history}
+                            selectedId={selectedReviewId}
+                            onSelect={openReview}
+                            locale={locale}
+                        />
 
                         <section className="review-panel review-findings" aria-label={t('review.findingsTitle')}>
                             <div className="review-panel__head">
@@ -1161,7 +992,7 @@ export function AiReviewPage() {
                                     ) : (
                                         <ul className="review-findings__list">
                                             {visibleFindings.map((finding) => (
-                                                <FindingRow
+                                                <ReviewFindingRow
                                                     key={finding.id}
                                                     finding={finding}
                                                     selected={finding.id === selectedFindingId}
@@ -1306,7 +1137,7 @@ export function AiReviewPage() {
                                     {t('improvement.improveFinding')}
                                 </Link>
                             </section>
-                            <DiffPanel
+                            <ReviewDiffPanel
                                 diff={diff}
                                 loading={diffLoading}
                                 error={diffError}

@@ -192,7 +192,7 @@
 .review-button--primary {
     background: var(--au-accent);
     border-color: var(--au-accent);
-    color: var(--au-accent-contrast, #fff);
+    color: var(--au-accent-contrast);
 }
 
 .review-button--ghost {
@@ -200,7 +200,7 @@
 }
 
 .review-error {
-    color: var(--au-danger-text, #c0392b);
+    color: var(--au-danger-text);
     font-size: var(--au-text-xs);
     overflow-wrap: anywhere;
 }
@@ -324,18 +324,18 @@
 }
 
 .review-badge--critical {
-    background: var(--au-danger-surface, #7a1f1f);
-    border-color: var(--au-danger-border, #c0392b);
-    color: var(--au-danger-text, #fff);
+    background: var(--au-danger-surface);
+    border-color: var(--au-danger-border);
+    color: var(--au-danger-text);
 }
 
 .review-badge--high {
-    background: color-mix(in srgb, var(--au-danger-surface, #7a1f1f) 55%, transparent);
-    border-color: var(--au-danger-border, #c0392b);
+    background: color-mix(in srgb, var(--au-danger-surface) 55%, transparent);
+    border-color: var(--au-danger-border);
 }
 
 .review-badge--medium {
-    border-color: var(--au-warning-border, #b7791f);
+    border-color: var(--au-warning-border);
 }
 
 .review-badge--low,
@@ -349,7 +349,7 @@
 
 .review-badge--run-failed,
 .review-badge--run-interrupted {
-    border-color: var(--au-danger-border, #c0392b);
+    border-color: var(--au-danger-border);
 }
 
 .review-badge--stale,
@@ -388,11 +388,11 @@
 }
 
 .review-severity__row[data-severity='critical'] .review-severity__bar {
-    background: var(--au-danger-border, #c0392b);
+    background: var(--au-danger-border);
 }
 
 .review-severity__row[data-severity='high'] .review-severity__bar {
-    background: var(--au-warning-border, #b7791f);
+    background: var(--au-warning-border);
 }
 
 .review-severity__value {
@@ -428,7 +428,7 @@
 .review-finding[data-severity='critical'],
 .review-finding[data-severity='high'] {
     border-left-width: 4px;
-    border-left-color: var(--au-danger-border, #c0392b);
+    border-left-color: var(--au-danger-border);
 }
 
 .review-finding__body {
@@ -540,7 +540,7 @@
 }
 
 .review-detail__title--urgent {
-    color: var(--au-danger-text, #c0392b);
+    color: var(--au-danger-text);
 }
 
 .review-detail__meta {
@@ -604,11 +604,11 @@
 }
 
 .review-diff__row--added {
-    background: color-mix(in srgb, var(--au-success-surface, #1f4d2b) 35%, transparent);
+    background: color-mix(in srgb, var(--au-success-surface) 35%, transparent);
 }
 
 .review-diff__row--removed {
-    background: color-mix(in srgb, var(--au-danger-surface, #7a1f1f) 35%, transparent);
+    background: color-mix(in srgb, var(--au-danger-surface) 35%, transparent);
 }
 
 .review-diff__row--target {

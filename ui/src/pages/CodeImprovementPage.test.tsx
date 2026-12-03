@@ -425,6 +425,7 @@ describe('CodeImprovementPage', () => {
         expect(
             await screen.findByText(/Nothing was written: the file or the selection changed/),
         ).toBeInTheDocument();
+        expect(ipcMock.improvementApply).toHaveBeenCalled();
     });
 
     it('plans and applies an undo through the recovery contract', async () => {
@@ -467,11 +468,77 @@ describe('CodeImprovementPage', () => {
             await screen.findByRole('radio', { name: 'Review finding improvement' }),
         ).toBeChecked();
         await waitFor(() => {
-            // The checked finding row proves the preselection survived the load.
             const checkbox = screen.getByRole('checkbox', {
                 name: /Integer overflow/,
             }) as HTMLInputElement;
             expect(checkbox.checked).toBe(true);
         });
+    });
+
+    it('shows running, completed and failed improvement states in history', async () => {
+        ipcMock.improvementHistory.mockResolvedValue([
+            { ...SESSION, id: 8, status: 'running' },
+            { ...SESSION, id: 9, status: 'completed' },
+            { ...SESSION, id: 10, status: 'failed' },
+        ]);
+        renderPage();
+
+        await screen.findByText('Running');
+        await screen.findByText('Completed');
+        await screen.findByText('Failed');
+    });
+
+    it('cancels a running improvement', async () => {
+        const user = userEvent.setup();
+        renderPage();
+
+        await user.click(await screen.findByRole('button', { name: 'Preview improvement' }));
+        await user.click(await screen.findByLabelText('I reviewed this preview.'));
+        await user.click(screen.getByRole('button', { name: 'Start improvement' }));
+
+        await user.click(screen.getAllByRole('button', { name: 'Cancel improvement' })[0]!);
+        await waitFor(() => expect(ipcMock.improvementCancel).toHaveBeenCalledWith(7));
+    });
+
+    it('shows an empty state when an improvement has no proposals', async () => {
+        ipcMock.improvementHistory.mockResolvedValue([SESSION]);
+        ipcMock.improvementDetail.mockResolvedValue({
+            ...DETAIL,
+            proposals: [],
+        });
+        renderPage();
+
+        await screen.findByText('This improvement produced no proposal in the selected categories.');
+    });
+
+    it('renders improvement strings in Turkish when the locale is Turkish', async () => {
+        const user = userEvent.setup();
+        render(
+            <I18nProvider initialLocale="tr">
+                <MemoryRouter initialEntries={[{ pathname: '/improvement' }]}>
+                    <CodeImprovementPage />
+                </MemoryRouter>
+            </I18nProvider>,
+        );
+
+        await user.click(await screen.findByRole('button', { name: 'İyileştirmeyi ön izle' }));
+        expect(screen.getByText('Ön izleme')).toBeInTheDocument();
+        await user.click(await screen.findByLabelText('Bu ön izlemeyi inceledim.'));
+        expect(screen.getByRole('button', { name: 'İyileştirmeyi başlat' })).toBeEnabled();
+    });
+
+    it('keeps the apply button disabled until the apply preview is confirmed', async () => {
+        ipcMock.improvementHistory.mockResolvedValue([SESSION]);
+        ipcMock.improvementDetail.mockResolvedValue(DETAIL);
+        const user = userEvent.setup();
+        renderPage();
+
+        await screen.findByRole('button', { name: /Use a constant/ });
+        await user.click(screen.getByRole('button', { name: 'Preview application' }));
+
+        const apply = screen.getByRole('button', { name: 'Apply selected proposals' });
+        expect(apply).toBeDisabled();
+        await user.click(screen.getByLabelText('I reviewed these exact diffs.'));
+        expect(apply).toBeEnabled();
     });
 });

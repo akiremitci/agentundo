@@ -12,3 +12,297 @@
  * in review.css, which is loaded before this file. Improvement-specific rules
  * that are introduced later belong here.
  */
+
+/* Improvement screen specific rules */
+
+.improvement,
+.improvement .review-hero {
+    display: flex;
+    flex-direction: column;
+    gap: var(--au-space-5);
+}
+
+.improvement-hero {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: var(--au-space-4);
+    padding: var(--au-space-6);
+    border: 1px solid var(--au-border);
+    border-radius: var(--au-radius-lg);
+    background: var(--au-surface);
+}
+
+.improvement-panel {
+    display: flex;
+    flex-direction: column;
+    gap: var(--au-space-3);
+    min-width: 0;
+    padding: var(--au-space-4);
+    border: 1px solid var(--au-border);
+    border-radius: var(--au-radius-lg);
+    background: var(--au-surface);
+}
+
+.improvement-panel__head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: var(--au-space-2);
+}
+
+.improvement-panel__title {
+    margin: 0;
+    font-size: var(--au-text-sm);
+    letter-spacing: 0.02em;
+}
+
+.improvement-panel__hint,
+.improvement-note {
+    margin: 0;
+    color: var(--au-text-muted);
+    font-size: var(--au-text-xs);
+}
+
+.improvement-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--au-space-2);
+    align-items: center;
+}
+
+.improvement-button {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: var(--au-space-1);
+    padding: var(--au-space-2) var(--au-space-3);
+    border: 1px solid var(--au-border-strong);
+    border-radius: var(--au-radius-sm);
+    background: var(--au-surface);
+    color: var(--au-text);
+    font-size: var(--au-text-sm);
+    text-decoration: none;
+    cursor: pointer;
+}
+
+.improvement-button:hover:not(:disabled) {
+    border-color: var(--au-accent);
+}
+
+.improvement-button:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+}
+
+.improvement-button--primary {
+    background: var(--au-accent);
+    border-color: var(--au-accent);
+    color: var(--au-accent-contrast);
+}
+
+.improvement-button--ghost {
+    background: transparent;
+}
+
+.improvement-error {
+    color: var(--au-danger-text);
+    font-size: var(--au-text-xs);
+    overflow-wrap: anywhere;
+}
+
+.improvement-error-banner {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--au-space-2);
+    padding: var(--au-space-3);
+    border: 1px solid var(--au-danger-border, var(--au-border-strong));
+    border-radius: var(--au-radius-md);
+    background: var(--au-danger-surface, var(--au-surface));
+    font-size: var(--au-text-sm);
+}
+
+.improvement-empty,
+.improvement-empty-state {
+    display: flex;
+    flex-direction: column;
+    gap: var(--au-space-2);
+    align-items: flex-start;
+    padding: var(--au-space-4);
+    border: 1px dashed var(--au-border-strong);
+    border-radius: var(--au-radius-lg);
+    background: var(--au-surface);
+}
+
+.improvement-empty p,
+.improvement-empty-state p {
+    margin: 0;
+    color: var(--au-text-muted);
+    font-size: var(--au-text-sm);
+}
+
+.improvement-empty-state h2 {
+    margin: 0;
+}
+
+.improvement-facts {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(10rem, 1fr));
+    gap: var(--au-space-3);
+    margin: 0;
+}
+
+.improvement-facts > div {
+    display: flex;
+    flex-direction: column;
+    gap: 0.15rem;
+}
+
+.improvement-facts dt {
+    color: var(--au-text-muted);
+    font-size: var(--au-text-xs);
+}
+
+.improvement-facts dd {
+    margin: 0;
+    font-size: var(--au-text-sm);
+    overflow-wrap: anywhere;
+}
+
+.improvement-lists {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr));
+    gap: var(--au-space-4);
+}
+
+.improvement-files,
+.improvement-warnings,
+.improvement-findings__list,
+.improvement-history__list {
+    display: flex;
+    flex-direction: column;
+    gap: var(--au-space-1);
+    margin: 0;
+    padding: 0;
+    list-style: none;
+}
+
+.improvement-files li,
+.improvement-warnings li {
+    display: flex;
+    flex-direction: column;
+    gap: 0.1rem;
+    padding: var(--au-space-2);
+    border: 1px solid var(--au-border);
+    border-radius: var(--au-radius-sm);
+    font-size: var(--au-text-xs);
+}
+
+.improvement-files__path {
+    font-family: var(--au-font-mono, monospace);
+    overflow-wrap: anywhere;
+}
+
+.improvement-files__meta,
+.improvement-warnings span {
+    color: var(--au-text-muted);
+}
+
+.improvement-badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 0.1rem var(--au-space-2);
+    border-radius: 999px;
+    border: 1px solid var(--au-border-strong);
+    font-size: 0.68rem;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    white-space: nowrap;
+}
+
+.improvement-badge--critical {
+    background: var(--au-danger-surface);
+    border-color: var(--au-danger-border);
+    color: var(--au-danger-text);
+}
+
+.improvement-badge--high {
+    background: color-mix(in srgb, var(--au-danger-surface) 55%, transparent);
+    border-color: var(--au-danger-border);
+}
+
+.improvement-badge--medium {
+    border-color: var(--au-warning-border);
+}
+
+.improvement-badge--low,
+.improvement-badge--info {
+    color: var(--au-text-muted);
+}
+
+.improvement-severity {
+    display: flex;
+    flex-direction: column;
+    gap: var(--au-space-1);
+    min-width: 12rem;
+    flex: 1 1 12rem;
+}
+
+.improvement-severity__row {
+    display: grid;
+    grid-template-columns: 5.5rem 1fr 2rem;
+    align-items: center;
+    gap: var(--au-space-2);
+    font-size: var(--au-text-xs);
+}
+
+.improvement-severity__track {
+    height: 0.45rem;
+    border-radius: 999px;
+    background: var(--au-border);
+    overflow: hidden;
+}
+
+.improvement-severity__bar {
+    display: block;
+    height: 100%;
+    background: var(--au-accent);
+}
+
+.improvement-severity__row[data-severity='critical'] .improvement-severity__bar {
+    background: var(--au-danger-border);
+}
+
+.improvement-severity__row[data-severity='high'] .improvement-severity__bar {
+    background: var(--au-warning-border);
+}
+
+.improvement-severity__value {
+    text-align: right;
+}
+
+@media (max-width: 1100px) {
+    .improvement-controls,
+    .improvement-workspace,
+    .improvement-detail {
+        grid-template-columns: 1fr;
+    }
+}
+
+@media (max-width: 720px) {
+    .improvement-form,
+    .improvement-filters,
+    .improvement-status-form {
+        flex-direction: column;
+        align-items: stretch;
+    }
+
+    .improvement-history__row {
+        grid-template-columns: 1fr 1fr;
+    }
+}

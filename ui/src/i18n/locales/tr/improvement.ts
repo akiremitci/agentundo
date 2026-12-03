@@ -174,6 +174,7 @@ export const improvement = {
         failed: 'Başarısız',
         cancelled: 'İptal edildi',
         interrupted: 'Kesildi',
+        unknown: 'Bilinmiyor',
     },
     proposalStatus: {
         open: 'Açık',
