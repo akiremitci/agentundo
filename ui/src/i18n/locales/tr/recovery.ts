@@ -189,4 +189,5 @@ export const recovery = {
     hunkUnsafe: 'Bu hunk güvenle uygulanamıyor.',
     hunksDirty: 'Seçim değişti. Uygulamadan önce yeniden önizleyin.',
     hunksPreview: 'Seçimi önizle',
+    breadcrumbLabel: 'Geri yükleme kapsam gezinti yolu',
 };
