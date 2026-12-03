@@ -15,6 +15,7 @@ export const providers = {
         'API anahtarları işletim sistemi anahtarlığında tutulur ve veritabanına asla yazılmaz.',
     empty:
         'Henüz sağlayıcı yapılandırılmadı. Yerel bir Ollama uç noktası veya uyumlu bir API ekleyin.',
+    emptyTitle: 'Sağlayıcı yapılandırılmadı',
     addTitle: 'Sağlayıcı',
     addHint:
         'Ücretsiz veya yerel bir model kullanın. Ücretli sağlayıcıya onayınız olmadan bağlanılmaz.',
@@ -59,4 +60,20 @@ export const providers = {
     retry: 'Yeniden dene',
     freeNote:
         'Bir modeli yalnız ücret almadığından eminseniz ücretsiz işaretleyin. Doğrulanmamış model, inceleme başlamadan önce açık onay ister.',
+    availabilityUnknown: 'Kullanılabilirlik doğrulanmadı',
+    availabilityHint:
+        'AgentUndo arka planda sağlayıcı uç noktalarını yoklamaz. Bağlantı durumu, bir inceleme veya model yenilemesi doğrulayana kadar bilinmez.',
+    statusLabel: 'Durum',
+    endpointLabel: 'Uç nokta',
+    modelsCount: '{count} model',
+    localBadge: 'Yerel',
+    externalBadge: 'Harici',
+    keyRequired: 'API anahtarı gerekli',
+    keyNotRequired: 'API anahtarı yok',
+    providerDetails: 'Sağlayıcı ayrıntıları',
+    configurationTitle: 'Yapılandırma',
+    configurationHint: 'Sağlayıcı kimliği, uç noktası ve varsayılan model.',
+    securityTitle: 'Erişim ve güvenlik',
+    securityHint: 'API anahtarları yalnız yazılır ve işletim sistemi anahtarlığında saklanır.',
+    modelListLabel: 'Model listesi',
 };

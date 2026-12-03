@@ -9,6 +9,8 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 
+import { StatusPill } from '../components/status';
+import { Button, Card, PageHeader } from '../components/ui';
 import { LOCALE_LABELS, useI18n } from '../i18n';
 import type { Locale, TranslationKey } from '../i18n/types';
 import { ipc, isTauriRuntime } from '../ipc/client';
@@ -21,6 +23,7 @@ import type {
     StorageInfoDto,
 } from '../ipc/types';
 import { useTheme, type Theme } from '../theme/ThemeProvider';
+import '../styles/screens/settings.css';
 
 /** Themes offered by the segmented control, in display order. */
 const THEMES: readonly Theme[] = ['light', 'dark'];
@@ -320,589 +323,521 @@ export function SettingsPage() {
     const tauriVersion = reportedTauriVersion(versionInfo);
 
     return (
-        <section className="settings" aria-labelledby="settings-title">
-            <div className="settings__header">
-                <div className="settings__identity">
-                    <span className="section__eyebrow">{t('settings.eyebrow')}</span>
-                    <h1 className="section__title" id="settings-title">
-                        {t('sections.settings.title')}
-                    </h1>
-                </div>
-                <button
-                    type="button"
-                    className="recovery-button"
-                    disabled={refreshing}
-                    aria-busy={refreshing}
-                    onClick={() => void handleRefresh()}
-                >
-                    {refreshing ? t('settings.refreshing') : t('settings.refresh')}
-                </button>
-            </div>
-            <p className="section__description">{t('sections.settings.description')}</p>
+        <section className="settings-page" aria-labelledby="settings-title">
+            <PageHeader
+                eyebrow={t('settings.eyebrow')}
+                title={t('sections.settings.title')}
+                description={t('sections.settings.description')}
+                id="settings-title"
+                actions={
+                    <Button
+                        variant="secondary"
+                        disabled={refreshing}
+                        loading={refreshing}
+                        onClick={() => void handleRefresh()}
+                    >
+                        {refreshing ? t('settings.refreshing') : t('settings.refresh')}
+                    </Button>
+                }
+            />
 
             {!isTauriRuntime() && (
-                <p className="recovery-note" role="note">
+                <p className="settings-note" role="note">
                     {t('settings.browserPreviewNote')}
                 </p>
             )}
 
-            <div className="settings__grid">
-                <section
-                    className="recovery-panel settings-card"
-                    aria-labelledby="settings-theme-title"
-                >
-                    <h2 className="recovery-panel__title" id="settings-theme-title">
-                        {t('settings.themeTitle')}
-                    </h2>
-                    {/* The segmented control edits the same theme context the
-                        header toggle reads, so both stay in sync by design. */}
-                    <fieldset className="settings-choice">
-                        <legend>{t('settings.themeLegend')}</legend>
-                        <div className="settings-segmented">
-                            {THEMES.map((value) => (
-                                <label
-                                    key={value}
-                                    className={`settings-segmented__option${
-                                        theme === value
-                                            ? ' settings-segmented__option--active'
-                                            : ''
-                                    }`}
-                                >
-                                    <input
-                                        type="radio"
-                                        name="settings-theme"
-                                        value={value}
-                                        checked={theme === value}
-                                        onChange={() => setTheme(value)}
-                                    />
-                                    <span>
-                                        {value === 'light'
-                                            ? t('common.themeLight')
-                                            : t('common.themeDark')}
-                                    </span>
-                                </label>
-                            ))}
-                        </div>
-                    </fieldset>
-                    <p className="recovery-panel__hint">{t('settings.themeHint')}</p>
-                </section>
-
-                <section
-                    className="recovery-panel settings-card"
-                    aria-labelledby="settings-language-title"
-                >
-                    <h2 className="recovery-panel__title" id="settings-language-title">
-                        {t('settings.languageTitle')}
-                    </h2>
-                    {/* Besides the header switcher, the locale is the one the
-                        i18n provider persists; no extra storage key is added. */}
-                    <fieldset className="settings-choice">
-                        <legend>{t('settings.languageLegend')}</legend>
-                        <div className="settings-segmented">
-                            {localeOptions.map((option) => (
-                                <label
-                                    key={option}
-                                    className={`settings-segmented__option${
-                                        locale === option
-                                            ? ' settings-segmented__option--active'
-                                            : ''
-                                    }`}
-                                >
-                                    <input
-                                        type="radio"
-                                        name="settings-language"
-                                        value={option}
-                                        checked={locale === option}
-                                        onChange={() => handleLocale(option)}
-                                    />
-                                    <span>{LOCALE_LABELS[option]}</span>
-                                </label>
-                            ))}
-                        </div>
-                    </fieldset>
-                    <p className="recovery-panel__hint">{t('settings.languageHint')}</p>
-                </section>
-
-                <section
-                    className="recovery-panel settings-card"
-                    aria-labelledby="settings-monitor-title"
-                >
-                    <h2 className="recovery-panel__title" id="settings-monitor-title">
-                        {t('settings.monitorTitle')}
-                    </h2>
-                    <p className="recovery-panel__hint">{t('settings.monitorHint')}</p>
-
-                    {monitorError !== null ? (
-                        <div className="recovery-alert" role="alert">
-                            <div>
-                                <strong>{t('settings.monitorErrorTitle')}</strong>
-                                <p>{monitorError}</p>
-                            </div>
-                            <button
-                                type="button"
-                                className="recovery-button recovery-button--ghost"
-                                onClick={() => void loadMonitor()}
-                            >
-                                {t('settings.retry')}
-                            </button>
-                        </div>
-                    ) : monitor === null ? (
-                        <p className="recovery-empty" role="status">
-                            {t('settings.monitorLoading')}
-                        </p>
-                    ) : (
-                        <>
-                            <dl className="recovery-meta">
-                                <div>
-                                    <dt>{t('settings.monitorState')}</dt>
-                                    <dd>
-                                        <span
-                                            className={`recovery-badge ${
-                                                monitor.state === 'active'
-                                                    ? 'recovery-badge--applied'
-                                                    : 'recovery-badge--keep-current'
-                                            }`}
-                                            role="status"
-                                        >
-                                            {monitor.state === 'active'
-                                                ? t('settings.monitorActive')
-                                                : t('settings.monitorPaused')}
+            <div className="settings-page__grid">
+                <section aria-label={t('settings.themeTitle')}>
+                    <Card as="div" title={t('settings.themeTitle')}>
+                        <fieldset className="settings-choice">
+                            <legend>{t('settings.themeLegend')}</legend>
+                            <div className="settings-segmented">
+                                {THEMES.map((value) => (
+                                    <label
+                                        key={value}
+                                        className={`settings-segmented__option${
+                                            theme === value
+                                                ? ' settings-segmented__option--active'
+                                                : ''
+                                        }`}
+                                    >
+                                        <input
+                                            type="radio"
+                                            name="settings-theme"
+                                            value={value}
+                                            checked={theme === value}
+                                            onChange={() => setTheme(value)}
+                                        />
+                                        <span>
+                                            {value === 'light'
+                                                ? t('common.themeLight')
+                                                : t('common.themeDark')}
                                         </span>
-                                    </dd>
+                                    </label>
+                                ))}
+                            </div>
+                        </fieldset>
+                        <p className="settings-note" style={{ marginTop: 'var(--au-space-3)' }}>
+                            {t('settings.themeHint')}
+                        </p>
+                    </Card>
+                </section>
+
+                <section aria-label={t('settings.languageTitle')}>
+                    <Card as="div" title={t('settings.languageTitle')}>
+                        <fieldset className="settings-choice">
+                            <legend>{t('settings.languageLegend')}</legend>
+                            <div className="settings-segmented">
+                                {localeOptions.map((option) => (
+                                    <label
+                                        key={option}
+                                        className={`settings-segmented__option${
+                                            locale === option
+                                                ? ' settings-segmented__option--active'
+                                                : ''
+                                        }`}
+                                    >
+                                        <input
+                                            type="radio"
+                                            name="settings-language"
+                                            value={option}
+                                            checked={locale === option}
+                                            onChange={() => handleLocale(option)}
+                                        />
+                                        <span>{LOCALE_LABELS[option]}</span>
+                                    </label>
+                                ))}
+                            </div>
+                        </fieldset>
+                        <p className="settings-note" style={{ marginTop: 'var(--au-space-3)' }}>
+                            {t('settings.languageHint')}
+                        </p>
+                    </Card>
+                </section>
+
+                <section aria-label={t('settings.monitorTitle')}>
+                    <Card as="div" title={t('settings.monitorTitle')}>
+                        <p className="settings-note">{t('settings.monitorHint')}</p>
+
+                        {monitorError !== null ? (
+                            <div className="settings-alert" role="alert">
+                                <div className="settings-alert__body">
+                                    <p className="settings-alert__title">{t('settings.monitorErrorTitle')}</p>
+                                    <p className="settings-alert__message">{monitorError}</p>
                                 </div>
-                                <div>
-                                    <dt>{t('settings.monitorWatcher')}</dt>
-                                    <dd>
-                                        {monitor.watcherEnabled
-                                            ? t('settings.monitorOn')
-                                            : t('settings.monitorOff')}
-                                    </dd>
-                                </div>
-                                {monitor.watcherRunning && (
+                                <Button variant="ghost" size="sm" onClick={() => void loadMonitor()}>
+                                    {t('settings.retry')}
+                                </Button>
+                            </div>
+                        ) : monitor === null ? (
+                            <p className="settings-note" role="status">
+                                {t('settings.monitorLoading')}
+                            </p>
+                        ) : (
+                            <>
+                                <dl className="settings-meta">
                                     <div>
-                                        <dt>{t('settings.monitorWatchedProjects')}</dt>
-                                        <dd>{monitor.watchedProjects}</dd>
-                                    </div>
-                                )}
-                                {monitor.lastRecordedAt !== null && (
-                                    <div>
-                                        <dt>{t('settings.monitorLastRecorded')}</dt>
-                                        <dd className="recovery-mono">
-                                            {monitor.lastRecordedAt}
+                                        <dt>{t('settings.monitorState')}</dt>
+                                        <dd>
+                                            <StatusPill
+                                                variant={monitor.state === 'active' ? 'success' : 'neutral'}
+                                                role="status"
+                                                label={monitor.state === 'active'
+                                                    ? t('settings.monitorActive')
+                                                    : t('settings.monitorPaused')}
+                                            />
                                         </dd>
                                     </div>
-                                )}
-                            </dl>
-
-                            {monitor.lastError !== null && (
-                                <div className="recovery-alert" role="alert">
                                     <div>
-                                        <strong>{t('settings.monitorWatcherErrorTitle')}</strong>
-                                        <p>{monitor.lastError}</p>
+                                        <dt>{t('settings.monitorWatcher')}</dt>
+                                        <dd>
+                                            {monitor.watcherEnabled
+                                                ? t('settings.monitorOn')
+                                                : t('settings.monitorOff')}
+                                        </dd>
                                     </div>
+                                    {monitor.watcherRunning && (
+                                        <div>
+                                            <dt>{t('settings.monitorWatchedProjects')}</dt>
+                                            <dd>{monitor.watchedProjects}</dd>
+                                        </div>
+                                    )}
+                                    {monitor.lastRecordedAt !== null && (
+                                        <div>
+                                            <dt>{t('settings.monitorLastRecorded')}</dt>
+                                            <dd className="settings-meta__mono">
+                                                {monitor.lastRecordedAt}
+                                            </dd>
+                                        </div>
+                                    )}
+                                </dl>
+
+                                {monitor.lastError !== null && (
+                                    <div className="settings-alert" role="alert">
+                                        <div className="settings-alert__body">
+                                            <p className="settings-alert__title">{t('settings.monitorWatcherErrorTitle')}</p>
+                                            <p className="settings-alert__message">{monitor.lastError}</p>
+                                        </div>
+                                    </div>
+                                )}
+
+                                <div className="settings-actions">
+                                    <Button
+                                        variant="secondary"
+                                        loading={monitorBusy}
+                                        disabled={monitorBusy}
+                                        onClick={() => void handlePause(monitor.state === 'active')}
+                                    >
+                                        {monitor.state === 'active'
+                                            ? t('settings.monitorPause')
+                                            : t('settings.monitorResume')}
+                                    </Button>
                                 </div>
-                            )}
 
-                            <div className="settings-actions">
-                                <button
-                                    type="button"
-                                    className="recovery-button"
-                                    disabled={monitorBusy}
-                                    aria-busy={monitorBusy}
-                                    onClick={() => void handlePause(monitor.state === 'active')}
-                                >
-                                    {monitor.state === 'active'
-                                        ? t('settings.monitorPause')
-                                        : t('settings.monitorResume')}
-                                </button>
-                            </div>
-
-                            <label className="settings-toggle">
-                                <input
-                                    type="checkbox"
-                                    checked={monitor.watcherEnabled}
-                                    disabled={monitorBusy}
-                                    onChange={(event) =>
-                                        void handleWatcher(event.target.checked)
-                                    }
-                                />
-                                <span>{t('settings.watcherLabel')}</span>
-                            </label>
-                            <p className="recovery-panel__hint">{t('settings.watcherHint')}</p>
-                            <p className="recovery-panel__hint">{t('settings.pauseHint')}</p>
-                        </>
-                    )}
+                                <label className="settings-toggle">
+                                    <input
+                                        type="checkbox"
+                                        checked={monitor.watcherEnabled}
+                                        disabled={monitorBusy}
+                                        onChange={(event) =>
+                                            void handleWatcher(event.target.checked)
+                                        }
+                                    />
+                                    <span>{t('settings.watcherLabel')}</span>
+                                </label>
+                                <p className="settings-note">{t('settings.watcherHint')}</p>
+                                <p className="settings-note">{t('settings.pauseHint')}</p>
+                            </>
+                        )}
+                    </Card>
                 </section>
 
                 <section
-                    className="recovery-panel settings-card settings-card--wide"
-                    aria-labelledby="settings-integrations-title"
+                    className="settings-card--wide"
+                    aria-label={t('settings.integrationsTitle')}
                 >
-                    <h2 className="recovery-panel__title" id="settings-integrations-title">
-                        {t('settings.integrationsTitle')}
-                    </h2>
-                    <p className="recovery-panel__hint">{t('settings.integrationsHint')}</p>
+                    <Card as="div" title={t('settings.integrationsTitle')}>
+                        <p className="settings-note">{t('settings.integrationsHint')}</p>
 
-                    {integrationError !== null && (
-                        <div className="recovery-alert" role="alert">
-                            <div>
-                                <strong>{t('settings.integrationsErrorTitle')}</strong>
-                                <p>{integrationError}</p>
+                        {integrationError !== null && (
+                            <div className="settings-alert" role="alert">
+                                <div className="settings-alert__body">
+                                    <p className="settings-alert__title">{t('settings.integrationsErrorTitle')}</p>
+                                    <p className="settings-alert__message">{integrationError}</p>
+                                </div>
+                                <Button variant="ghost" size="sm" onClick={() => void loadIntegrations()}>
+                                    {t('settings.retry')}
+                                </Button>
                             </div>
-                            <button
-                                type="button"
-                                className="recovery-button recovery-button--ghost"
-                                onClick={() => void loadIntegrations()}
-                            >
-                                {t('settings.retry')}
-                            </button>
-                        </div>
-                    )}
+                        )}
 
-                    {integrations === null ? (
-                        integrationError === null && (
-                            <p className="recovery-empty" role="status">
-                                {t('settings.integrationsLoading')}
+                        {integrations === null ? (
+                            integrationError === null && (
+                                <p className="settings-note" role="status">
+                                    {t('settings.integrationsLoading')}
+                                </p>
+                            )
+                        ) : integrations.length === 0 ? (
+                            <p className="settings-note" role="status">
+                                {t('settings.integrationsEmpty')}
                             </p>
-                        )
-                    ) : integrations.length === 0 ? (
-                        <p className="recovery-empty" role="status">
-                            {t('settings.integrationsEmpty')}
-                        </p>
-                    ) : (
-                        <ul className="integration-list">
-                            {integrations.map((adapter) => (
-                                <li className="integration-card" key={adapter.tool}>
-                                    <div className="integration-card__head">
-                                        <div>
-                                            <h3 className="integration-card__title">
-                                                {adapter.displayName}
-                                            </h3>
-                                            <div className="integration-card__meta">
-                                                <span
-                                                    className={`recovery-badge ${
-                                                        adapter.installed
-                                                            ? 'recovery-badge--applied'
-                                                            : 'recovery-badge--keep-current'
-                                                    }`}
-                                                >
-                                                    {adapter.installed
-                                                        ? t('settings.integrationsInstalled')
-                                                        : t('settings.integrationsNotInstalled')}
-                                                </span>
-                                                {adapter.version !== null && (
-                                                    <span className="integration-card__detail">
-                                                        {t('settings.integrationsVersion')}:{' '}
-                                                        {adapter.version}
-                                                    </span>
-                                                )}
-                                                <span className="integration-card__detail">
-                                                    {t('settings.integrationsLastEvent')}:{' '}
-                                                    {adapter.lastEventAt === null
-                                                        ? t('settings.integrationsNoEvent')
-                                                        : formatEventTime(
-                                                              adapter.lastEventAt,
-                                                              locale,
-                                                          )}
-                                                </span>
-                                            </div>
-                                        </div>
-                                        <label className="settings-toggle">
-                                            <input
-                                                type="checkbox"
-                                                checked={adapter.enabled}
-                                                disabled={integrationBusy === adapter.tool}
-                                                onChange={(event) =>
-                                                    void handleIntegrationToggle(
-                                                        adapter.tool,
-                                                        event.target.checked,
-                                                    )
-                                                }
-                                            />
-                                            <span>
-                                                {adapter.enabled
-                                                    ? t('settings.integrationsEnabled')
-                                                    : t('settings.integrationsDisabled')}
-                                            </span>
-                                        </label>
-                                    </div>
-
-                                    {adapter.note !== null && (
-                                        <p className="recovery-panel__hint">
-                                            <strong>{t('settings.integrationsNote')}:</strong>{' '}
-                                            {adapter.note}
-                                        </p>
-                                    )}
-                                    {adapter.lastError !== null && (
-                                        <div className="recovery-alert" role="alert">
+                        ) : (
+                            <ul className="integration-list">
+                                {integrations.map((adapter) => (
+                                    <li className="integration-card" key={adapter.tool}>
+                                        <div className="integration-card__head">
                                             <div>
-                                                <strong>{t('settings.integrationsError')}</strong>
-                                                <p>{adapter.lastError}</p>
-                                            </div>
-                                        </div>
-                                    )}
-
-                                    <details className="integration-card__details">
-                                        <summary>{t('settings.integrationsCapabilities')}</summary>
-                                        <ul className="integration-capabilities">
-                                            {adapter.capabilities.map((row) => (
-                                                <li key={row.capability}>
-                                                    <span
-                                                        className={`recovery-badge ${
-                                                            row.status === 'supported'
-                                                                ? 'recovery-badge--applied'
-                                                                : row.status === 'partial'
-                                                                  ? 'recovery-badge--keep-current'
-                                                                  : ''
-                                                        }`}
-                                                    >
-                                                        {t(
-                                                            `settings.integrationStatus.${row.status}` as TranslationKey,
-                                                        )}
-                                                    </span>
-                                                    <span>
-                                                        {t(
-                                                            `settings.capability.${row.capability}` as TranslationKey,
-                                                        )}
-                                                    </span>
-                                                    {row.mechanism !== null && (
+                                                <h3 className="integration-card__title">
+                                                    {adapter.displayName}
+                                                </h3>
+                                                <div className="integration-card__meta">
+                                                    <StatusPill
+                                                        variant={adapter.installed ? 'success' : 'neutral'}
+                                                        label={adapter.installed
+                                                            ? t('settings.integrationsInstalled')
+                                                            : t('settings.integrationsNotInstalled')}
+                                                    />
+                                                    {adapter.version !== null && (
                                                         <span className="integration-card__detail">
-                                                            {row.mechanism}
+                                                            {t('settings.integrationsVersion')}:{' '}
+                                                            {adapter.version}
                                                         </span>
                                                     )}
-                                                </li>
-                                            ))}
-                                        </ul>
-                                    </details>
+                                                    <span className="integration-card__detail">
+                                                        {t('settings.integrationsLastEvent')}:{' '}
+                                                        {adapter.lastEventAt === null
+                                                            ? t('settings.integrationsNoEvent')
+                                                            : formatEventTime(
+                                                                  adapter.lastEventAt,
+                                                                  locale,
+                                                              )}
+                                                    </span>
+                                                </div>
+                                            </div>
+                                            <label className="settings-toggle">
+                                                <input
+                                                    type="checkbox"
+                                                    checked={adapter.enabled}
+                                                    disabled={integrationBusy === adapter.tool}
+                                                    onChange={(event) =>
+                                                        void handleIntegrationToggle(
+                                                            adapter.tool,
+                                                            event.target.checked,
+                                                        )
+                                                    }
+                                                />
+                                                <span>
+                                                    {adapter.enabled
+                                                        ? t('settings.integrationsEnabled')
+                                                        : t('settings.integrationsDisabled')}
+                                                </span>
+                                            </label>
+                                        </div>
 
-                                    <details className="integration-card__details">
-                                        <summary>{t('settings.integrationsSetup')}</summary>
-                                        {adapter.setupSteps.length === 0 ? (
-                                            <p className="recovery-panel__hint">
-                                                {t('settings.integrationsNoSetup')}
+                                        {adapter.note !== null && (
+                                            <p className="settings-note">
+                                                <strong>{t('settings.integrationsNote')}:</strong>{' '}
+                                                {adapter.note}
                                             </p>
-                                        ) : (
-                                            <ol className="settings-policy">
-                                                {adapter.setupSteps.map((step) => (
-                                                    <li key={step}>{step}</li>
-                                                ))}
-                                            </ol>
                                         )}
-                                    </details>
-                                </li>
-                            ))}
-                        </ul>
-                    )}
+                                        {adapter.lastError !== null && (
+                                            <div className="settings-alert" role="alert">
+                                                <div className="settings-alert__body">
+                                                    <p className="settings-alert__title">{t('settings.integrationsError')}</p>
+                                                    <p className="settings-alert__message">{adapter.lastError}</p>
+                                                </div>
+                                            </div>
+                                        )}
 
-                    <h3 className="integration-card__title">
-                        {t('settings.integrationsLiveEvents')}
-                    </h3>
-                    {liveEvents.length === 0 ? (
-                        <p className="recovery-panel__hint">
-                            {t('settings.integrationsAwaitingEvents')}
-                        </p>
-                    ) : (
-                        <>
-                            <ul className="integration-events">
-                                {liveEvents.map((event, index) => (
-                                    <li key={`${event.tool}-${event.at}-${index}`}>
-                                        <span className="recovery-mono">
-                                            {formatEventTime(event.at, locale)}
-                                        </span>{' '}
-                                        <strong>{event.tool}</strong> {event.kind}
-                                        {event.message !== null && ` — ${event.message}`}
+                                        <details className="integration-card__details">
+                                            <summary>{t('settings.integrationsCapabilities')}</summary>
+                                            <ul className="integration-capabilities">
+                                                {adapter.capabilities.map((row) => (
+                                                    <li key={row.capability}>
+                                                        <StatusPill
+                                                            variant={
+                                                                row.status === 'supported'
+                                                                    ? 'success'
+                                                                    : row.status === 'partial'
+                                                                      ? 'warning'
+                                                                      : 'neutral'
+                                                            }
+                                                            label={t(
+                                                                `settings.integrationStatus.${row.status}` as TranslationKey,
+                                                            )}
+                                                        />
+                                                        <span>
+                                                            {t(
+                                                                `settings.capability.${row.capability}` as TranslationKey,
+                                                            )}
+                                                        </span>
+                                                        {row.mechanism !== null && (
+                                                            <span className="integration-card__detail">
+                                                                {row.mechanism}
+                                                            </span>
+                                                        )}
+                                                    </li>
+                                                ))}
+                                            </ul>
+                                        </details>
+
+                                        <details className="integration-card__details">
+                                            <summary>{t('settings.integrationsSetup')}</summary>
+                                            {adapter.setupSteps.length === 0 ? (
+                                                <p className="settings-note">
+                                                    {t('settings.integrationsNoSetup')}
+                                                </p>
+                                            ) : (
+                                                <ol className="settings-policy">
+                                                    {adapter.setupSteps.map((step) => (
+                                                        <li key={step}>{step}</li>
+                                                    ))}
+                                                </ol>
+                                            )}
+                                        </details>
                                     </li>
                                 ))}
                             </ul>
-                            <div className="settings-actions">
-                                <button
-                                    type="button"
-                                    className="recovery-button recovery-button--ghost"
-                                    onClick={() => setLiveEvents([])}
-                                >
-                                    {t('settings.integrationsClearEvents')}
-                                </button>
-                            </div>
-                        </>
-                    )}
+                        )}
+
+                        <h3 className="integration-card__title" style={{ marginTop: 'var(--au-space-4)' }}>
+                            {t('settings.integrationsLiveEvents')}
+                        </h3>
+                        {liveEvents.length === 0 ? (
+                            <p className="settings-note">
+                                {t('settings.integrationsAwaitingEvents')}
+                            </p>
+                        ) : (
+                            <>
+                                <ul className="integration-events">
+                                    {liveEvents.map((event, index) => (
+                                        <li key={`${event.tool}-${event.at}-${index}`}>
+                                            <span className="integration-events__time">
+                                                {formatEventTime(event.at, locale)}
+                                            </span>{' '}
+                                            <strong>{event.tool}</strong> {event.kind}
+                                            {event.message !== null && ` — ${event.message}`}
+                                        </li>
+                                    ))}
+                                </ul>
+                                <div className="settings-actions">
+                                    <Button
+                                        variant="ghost"
+                                        size="sm"
+                                        onClick={() => setLiveEvents([])}
+                                    >
+                                        {t('settings.integrationsClearEvents')}
+                                    </Button>
+                                </div>
+                            </>
+                        )}
+                    </Card>
                 </section>
 
-                <section
-                    className="recovery-panel settings-card"
-                    aria-labelledby="settings-startup-title"
-                >
-                    <h2 className="recovery-panel__title" id="settings-startup-title">
-                        {t('settings.startupTitle')}
-                    </h2>
-                    <p className="recovery-panel__hint">{t('settings.startupHint')}</p>
+                <section aria-label={t('settings.startupTitle')}>
+                    <Card as="div" title={t('settings.startupTitle')}>
+                        <p className="settings-note">{t('settings.startupHint')}</p>
 
-                    {startupError !== null ? (
-                        <div className="recovery-alert" role="alert">
-                            <div>
-                                <strong>{t('settings.startupErrorTitle')}</strong>
-                                <p>{startupError}</p>
+                        {startupError !== null ? (
+                            <div className="settings-alert" role="alert">
+                                <div className="settings-alert__body">
+                                    <p className="settings-alert__title">{t('settings.startupErrorTitle')}</p>
+                                    <p className="settings-alert__message">{startupError}</p>
+                                </div>
+                                <Button variant="ghost" size="sm" onClick={() => void loadStartup()}>
+                                    {t('settings.retry')}
+                                </Button>
                             </div>
-                            <button
-                                type="button"
-                                className="recovery-button recovery-button--ghost"
-                                onClick={() => void loadStartup()}
-                            >
-                                {t('settings.retry')}
-                            </button>
-                        </div>
-                    ) : startup === null ? (
-                        <p className="recovery-empty" role="status">
-                            {t('settings.startupLoading')}
-                        </p>
-                    ) : startup.autostartSupported ? (
-                        <>
-                            <label className="settings-toggle">
-                                <input
-                                    type="checkbox"
-                                    checked={startup.autostartEnabled}
-                                    disabled={startupBusy}
-                                    onChange={(event) =>
-                                        void handleAutostart(event.target.checked)
-                                    }
-                                />
-                                <span>{t('settings.autostartLabel')}</span>
-                            </label>
-                            {startup.message !== null && (
-                                <p className="recovery-panel__hint">{startup.message}</p>
-                            )}
-                        </>
-                    ) : (
-                        <p className="recovery-panel__hint">
-                            {t('settings.autostartUnsupported')}
-                        </p>
-                    )}
+                        ) : startup === null ? (
+                            <p className="settings-note" role="status">
+                                {t('settings.startupLoading')}
+                            </p>
+                        ) : startup.autostartSupported ? (
+                            <>
+                                <label className="settings-toggle">
+                                    <input
+                                        type="checkbox"
+                                        checked={startup.autostartEnabled}
+                                        disabled={startupBusy}
+                                        onChange={(event) =>
+                                            void handleAutostart(event.target.checked)
+                                        }
+                                    />
+                                    <span>{t('settings.autostartLabel')}</span>
+                                </label>
+                                {startup.message !== null && (
+                                    <p className="settings-note">{startup.message}</p>
+                                )}
+                            </>
+                        ) : (
+                            <p className="settings-note">
+                                {t('settings.autostartUnsupported')}
+                            </p>
+                        )}
+                    </Card>
                 </section>
 
-                <section
-                    className="recovery-panel settings-card"
-                    aria-labelledby="settings-app-title"
-                >
-                    <h2 className="recovery-panel__title" id="settings-app-title">
-                        {t('settings.appInfoTitle')}
-                    </h2>
-
-                    {versionLoading ? (
-                        <p className="recovery-empty" role="status">
-                            {t('settings.appInfoLoading')}
-                        </p>
-                    ) : versionError !== null ? (
-                        <div className="recovery-alert" role="alert">
-                            <div>
-                                <strong>{t('settings.appInfoErrorTitle')}</strong>
-                                <p>{versionError}</p>
+                <section aria-label={t('settings.appInfoTitle')}>
+                    <Card as="div" title={t('settings.appInfoTitle')}>
+                        {versionLoading ? (
+                            <p className="settings-note" role="status">
+                                {t('settings.appInfoLoading')}
+                            </p>
+                        ) : versionError !== null ? (
+                            <div className="settings-alert" role="alert">
+                                <div className="settings-alert__body">
+                                    <p className="settings-alert__title">{t('settings.appInfoErrorTitle')}</p>
+                                    <p className="settings-alert__message">{versionError}</p>
+                                </div>
+                                <Button variant="ghost" size="sm" onClick={() => void loadVersion()}>
+                                    {t('settings.retry')}
+                                </Button>
                             </div>
-                            <button
-                                type="button"
-                                className="recovery-button recovery-button--ghost"
-                                onClick={() => void loadVersion()}
-                            >
-                                {t('settings.retry')}
-                            </button>
-                        </div>
-                    ) : versionInfo !== null ? (
-                        <dl className="recovery-meta">
-                            <div>
-                                <dt>{t('settings.productName')}</dt>
-                                <dd>{versionInfo.name}</dd>
-                            </div>
-                            <div>
-                                <dt>{t('settings.version')}</dt>
-                                <dd className="recovery-mono">{versionInfo.version}</dd>
-                            </div>
-                            <div>
-                                <dt>{t('settings.tauriVersion')}</dt>
-                                <dd className="recovery-mono">
-                                    {tauriVersion ?? t('settings.tauriUnavailable')}
-                                </dd>
-                            </div>
-                        </dl>
-                    ) : null}
-                </section>
-
-                <section
-                    className="recovery-panel settings-card"
-                    aria-labelledby="settings-data-title"
-                >
-                    <h2 className="recovery-panel__title" id="settings-data-title">
-                        {t('settings.dataTitle')}
-                    </h2>
-                    <p className="recovery-panel__hint">{t('settings.dataHint')}</p>
-
-                    {storageLoading ? (
-                        <p className="recovery-empty" role="status">
-                            {t('settings.dataLoading')}
-                        </p>
-                    ) : storageError !== null ? (
-                        <div className="recovery-alert" role="alert">
-                            <div>
-                                <strong>{t('settings.dataErrorTitle')}</strong>
-                                <p>{storageError}</p>
-                            </div>
-                            <button
-                                type="button"
-                                className="recovery-button recovery-button--ghost"
-                                onClick={() => void loadStorage()}
-                            >
-                                {t('settings.retry')}
-                            </button>
-                        </div>
-                    ) : storageInfo !== null ? (
-                        <>
-                            <dl className="recovery-meta">
+                        ) : versionInfo !== null ? (
+                            <dl className="settings-meta">
                                 <div>
-                                    <dt>{t('settings.dataPath')}</dt>
-                                    <dd className="recovery-mono" title={storageInfo.dataDir}>
-                                        {storageInfo.dataDir}
-                                    </dd>
+                                    <dt>{t('settings.productName')}</dt>
+                                    <dd>{versionInfo.name}</dd>
                                 </div>
                                 <div>
-                                    <dt>{t('settings.dataState')}</dt>
-                                    <dd>
-                                        <span
-                                            className={`recovery-badge ${
-                                                storageInfo.exists
-                                                    ? 'recovery-badge--applied'
-                                                    : 'recovery-badge--keep-current'
-                                            }`}
-                                            role="status"
-                                        >
-                                            {storageInfo.exists
-                                                ? t('settings.dataPresent')
-                                                : t('settings.dataMissing')}
-                                        </span>
+                                    <dt>{t('settings.version')}</dt>
+                                    <dd className="settings-meta__mono">{versionInfo.version}</dd>
+                                </div>
+                                <div>
+                                    <dt>{t('settings.tauriVersion')}</dt>
+                                    <dd className="settings-meta__mono">
+                                        {tauriVersion ?? t('settings.tauriUnavailable')}
                                     </dd>
                                 </div>
                             </dl>
-                            {!storageInfo.exists && (
-                                <p className="recovery-panel__hint">
-                                    {t('settings.dataMissingHint')}
-                                </p>
-                            )}
-                        </>
-                    ) : null}
+                        ) : null}
+                    </Card>
+                </section>
+
+                <section aria-label={t('settings.dataTitle')}>
+                    <Card as="div" title={t('settings.dataTitle')}>
+                        <p className="settings-note">{t('settings.dataHint')}</p>
+
+                        {storageLoading ? (
+                            <p className="settings-note" role="status">
+                                {t('settings.dataLoading')}
+                            </p>
+                        ) : storageError !== null ? (
+                            <div className="settings-alert" role="alert">
+                                <div className="settings-alert__body">
+                                    <p className="settings-alert__title">{t('settings.dataErrorTitle')}</p>
+                                    <p className="settings-alert__message">{storageError}</p>
+                                </div>
+                                <Button variant="ghost" size="sm" onClick={() => void loadStorage()}>
+                                    {t('settings.retry')}
+                                </Button>
+                            </div>
+                        ) : storageInfo !== null ? (
+                            <>
+                                <dl className="settings-meta">
+                                    <div>
+                                        <dt>{t('settings.dataPath')}</dt>
+                                        <dd className="settings-meta__mono" title={storageInfo.dataDir}>
+                                            {storageInfo.dataDir}
+                                        </dd>
+                                    </div>
+                                    <div>
+                                        <dt>{t('settings.dataState')}</dt>
+                                        <dd>
+                                            <StatusPill
+                                                variant={storageInfo.exists ? 'success' : 'neutral'}
+                                                role="status"
+                                                label={storageInfo.exists
+                                                    ? t('settings.dataPresent')
+                                                    : t('settings.dataMissing')}
+                                            />
+                                        </dd>
+                                    </div>
+                                </dl>
+                                {!storageInfo.exists && (
+                                    <p className="settings-note">
+                                        {t('settings.dataMissingHint')}
+                                    </p>
+                                )}
+                            </>
+                        ) : null}
+                    </Card>
                 </section>
 
                 <section
-                    className="recovery-panel settings-card settings-card--wide"
-                    aria-labelledby="settings-policy-title"
+                    className="settings-card--wide"
+                    aria-label={t('settings.policyTitle')}
                 >
-                    <h2 className="recovery-panel__title" id="settings-policy-title">
-                        {t('settings.policyTitle')}
-                    </h2>
-                    {/* Informational only: these safeguards live in the backend
-                        and deliberately have no toggle anywhere in the UI. */}
-                    <p className="recovery-panel__hint">{t('settings.policyIntro')}</p>
-                    <ul className="settings-policy">
-                        <li>{t('settings.policyConfirm')}</li>
-                        <li>{t('settings.policyFingerprint')}</li>
-                        <li>{t('settings.policyResolutions')}</li>
-                    </ul>
-                    <p className="recovery-panel__hint">{t('settings.policyFooter')}</p>
+                    <Card as="div" title={t('settings.policyTitle')}>
+                        <p className="settings-note">{t('settings.policyIntro')}</p>
+                        <ul className="settings-policy">
+                            <li>{t('settings.policyConfirm')}</li>
+                            <li>{t('settings.policyFingerprint')}</li>
+                            <li>{t('settings.policyResolutions')}</li>
+                        </ul>
+                        <p className="settings-note">{t('settings.policyFooter')}</p>
+                    </Card>
                 </section>
             </div>
         </section>

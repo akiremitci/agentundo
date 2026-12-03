@@ -9,13 +9,16 @@
 
 import { useEffect, useMemo, useState } from 'react';
 
+import { ConnectionState, LastObserved, StatusPill } from '../components/status';
+import { Button, Card, EmptyState, Field, Input, PageHeader, Select, Skeleton } from '../components/ui';
 import { useI18n } from '../i18n';
-import { ipc } from '../ipc/client';
+import { ipc, isTauriRuntime } from '../ipc/client';
 import type {
     AiProviderDto,
     AiProviderModelDto,
     AiProviderSaveRequestDto,
 } from '../ipc/types';
+import '../styles/screens/providers.css';
 
 function messageOf(cause: unknown): string {
     return cause instanceof Error ? cause.message : String(cause);
@@ -96,11 +99,20 @@ function formOf(provider: AiProviderDto): ProviderForm {
     };
 }
 
+function kindLabelKey(
+    kind: AiProviderDto['kind'],
+): 'providers.kindOllama' | 'providers.kindOpenAiCompatible' | 'providers.kindOpenRouter' {
+    if (kind === 'ollama') return 'providers.kindOllama';
+    if (kind === 'openrouter') return 'providers.kindOpenRouter';
+    return 'providers.kindOpenAiCompatible';
+}
+
 export function AiProvidersPage() {
     const { t } = useI18n();
     const [providers, setProviders] = useState<readonly AiProviderDto[]>([]);
     const [form, setForm] = useState<ProviderForm>(emptyForm);
     const [draftModels, setDraftModels] = useState<AiProviderModelDto[]>([]);
+    const [loading, setLoading] = useState(true);
     const [busy, setBusy] = useState<string | null>(null);
     const [error, setError] = useState<string | null>(null);
     const [notice, setNotice] = useState<string | null>(null);
@@ -126,6 +138,8 @@ export function AiProvidersPage() {
             }
         } catch (cause) {
             setError(messageOf(cause));
+        } finally {
+            setLoading(false);
         }
     };
 
@@ -250,312 +264,362 @@ export function AiProvidersPage() {
     };
 
     return (
-        <section className="providers" aria-labelledby="providers-title">
-            <header className="review-hero">
-                <div>
-                    <p className="review-eyebrow">{t('nav.providers')}</p>
-                    <h1 id="providers-title">{t('sections.providers.title')}</h1>
-                    <p>{t('sections.providers.description')}</p>
-                </div>
-            </header>
+        <section className="providers-page" aria-labelledby="providers-title">
+            <PageHeader
+                eyebrow={t('nav.providers')}
+                title={t('sections.providers.title')}
+                description={t('sections.providers.description')}
+                id="providers-title"
+            />
+
+            {!isTauriRuntime() && (
+                <p className="settings-note providers-page__notice" role="note">
+                    {t('providers.browserPreviewNote')}
+                </p>
+            )}
 
             {error !== null && (
-                <div className="review-error-banner" role="alert">
-                    <span>{t('providers.errorTitle')}: {error}</span>
-                    <button type="button" className="review-button review-button--ghost" onClick={() => setError(null)}>
+                <div className="settings-alert" role="alert">
+                    <div className="settings-alert__body">
+                        <p className="settings-alert__title">{t('providers.errorTitle')}</p>
+                        <p className="settings-alert__message">{error}</p>
+                    </div>
+                    <Button variant="ghost" size="sm" onClick={() => setError(null)}>
                         {t('providers.retry')}
-                    </button>
+                    </Button>
                 </div>
             )}
-            {notice !== null && <p className="review-note" role="status">{notice}</p>}
+            {notice !== null && (
+                <p className="settings-note providers-page__notice" role="status">
+                    {notice}
+                </p>
+            )}
 
-            <div className="review-controls">
-                <section className="review-panel" aria-label={t('providers.listTitle')}>
-                    <div className="review-panel__head">
-                        <h2 className="review-panel__title">{t('providers.listTitle')}</h2>
-                        <span className="review-panel__hint">{t('providers.listHint')}</span>
-                    </div>
-                    {providers.length === 0 ? (
-                        <div className="review-empty">
-                            <p>{t('providers.empty')}</p>
-                            <p>{t('providers.browserPreviewNote')}</p>
-                        </div>
-                    ) : (
-                        <ul className="providers__list">
-                            {providers.map((provider) => (
-                                <li key={provider.id}>
-                                    <button
-                                        type="button"
-                                        className={
-                                            provider.id === form.id
-                                                ? 'providers__row providers__row--selected'
-                                                : 'providers__row'
-                                        }
-                                        onClick={() => {
-                                            setForm(formOf(provider));
-                                            setDraftModels([...provider.models]);
-                                            setNotice(null);
-                                        }}
-                                    >
-                                        <span className="providers__label">{provider.label}</span>
-                                        <span className="providers__meta">
-                                            {t(
-                                                provider.kind === 'ollama'
-                                                    ? 'providers.kindOllama'
-                                                    : provider.kind === 'openrouter'
-                                                      ? 'providers.kindOpenRouter'
-                                                      : 'providers.kindOpenAiCompatible',
-                                            )}
-                                        </span>
-                                        <span className="providers__meta">
-                                            {provider.isLocal
-                                                ? t('review.localEndpoint')
-                                                : t('review.externalEndpoint')}
-                                        </span>
-                                        <span className="providers__meta">
-                                            {provider.models.length} {t('providers.modelsTitle')}
-                                        </span>
-                                        <span
-                                            className={
-                                                provider.enabled
-                                                    ? 'review-badge review-badge--run-completed'
-                                                    : 'review-badge review-badge--run-interrupted'
-                                            }
-                                        >
-                                            {provider.enabled ? t('providers.enabled') : t('providers.disabled')}
-                                        </span>
-                                    </button>
-                                </li>
-                            ))}
-                        </ul>
-                    )}
-                    <button
-                        type="button"
-                        className="review-button review-button--ghost"
-                        onClick={() => {
-                            setForm(emptyForm());
-                            setDraftModels([]);
-                            setNotice(null);
-                        }}
+            <div className="providers-page__grid">
+                <section aria-label={t('providers.listTitle')}>
+                    <Card
+                        title={t('providers.listTitle')}
+                        actions={
+                            <StatusPill
+                                variant="neutral"
+                                label={String(providers.length)}
+                            />
+                        }
                     >
-                        {t('providers.create')}
-                    </button>
+                        <p className="settings-note">{t('providers.listHint')}</p>
+                        {loading ? (
+                            <div role="status" aria-label={t('providers.listTitle')}>
+                                <Skeleton height="3.5rem" />
+                                <Skeleton height="3.5rem" />
+                            </div>
+                        ) : providers.length === 0 ? (
+                            <EmptyState
+                                compact
+                                title={t('providers.emptyTitle')}
+                                description={t('providers.empty')}
+                            />
+                        ) : (
+                            <ul className="providers-list">
+                                {providers.map((provider) => {
+                                    const selectedRow = provider.id === form.id;
+                                    return (
+                                        <li key={provider.id} className="providers-list__item">
+                                            <button
+                                                type="button"
+                                                className={
+                                                    selectedRow
+                                                        ? 'providers-list__button providers-list__button--selected'
+                                                        : 'providers-list__button'
+                                                }
+                                                onClick={() => {
+                                                    setForm(formOf(provider));
+                                                    setDraftModels([...provider.models]);
+                                                    setNotice(null);
+                                                }}
+                                            >
+                                                <div className="providers-list__top">
+                                                    <span className="providers-list__name">{provider.label}</span>
+                                                    <StatusPill
+                                                        variant={provider.enabled ? 'info' : 'neutral'}
+                                                        label={provider.enabled ? t('providers.enabled') : t('providers.disabled')}
+                                                    />
+                                                </div>
+                                                <div className="providers-list__meta">
+                                                    <span>{t(kindLabelKey(provider.kind))}</span>
+                                                    <span>
+                                                        {provider.isLocal
+                                                            ? t('providers.localBadge')
+                                                            : t('providers.externalBadge')}
+                                                    </span>
+                                                    <span>
+                                                        {provider.models.length} {t('providers.modelsTitle').toLowerCase()}
+                                                    </span>
+                                                </div>
+                                                <div className="providers-list__status">
+                                                    <ConnectionState
+                                                        state="unknown"
+                                                        label={t('providers.availabilityUnknown')}
+                                                    />
+                                                </div>
+                                            </button>
+                                        </li>
+                                    );
+                                })}
+                            </ul>
+                        )}
+                        <div className="providers-form__actions" style={{ marginTop: 'var(--au-space-3)' }}>
+                            <Button
+                                variant="ghost"
+                                onClick={() => {
+                                    setForm(emptyForm());
+                                    setDraftModels([]);
+                                    setNotice(null);
+                                }}
+                            >
+                                {t('providers.create')}
+                            </Button>
+                        </div>
+                    </Card>
                 </section>
 
-                <section className="review-panel" aria-label={t('providers.addTitle')}>
-                    <div className="review-panel__head">
-                        <h2 className="review-panel__title">{t('providers.addTitle')}</h2>
-                        <span className="review-panel__hint">{t('providers.addHint')}</span>
-                    </div>
-                    <div className="review-form">
-                        <label className="review-field">
-                            <span>{t('providers.kind')}</span>
-                            <select value={form.kind} onChange={(event) => updateKind(event.target.value as AiProviderDto['kind'])}>
-                                {PROVIDER_KINDS.map((entry) => (
-                                    <option key={entry.kind} value={entry.kind}>
-                                        {t(entry.labelKey)}
-                                    </option>
-                                ))}
-                            </select>
-                        </label>
-                        <label className="review-field">
-                            <span>{t('providers.label')}</span>
-                            <input
-                                type="text"
-                                value={form.label}
-                                placeholder={t('providers.labelPlaceholder')}
-                                onChange={(event) => setForm({ ...form, label: event.target.value })}
-                            />
-                        </label>
-                        <label className="review-field">
-                            <span>{t('providers.baseUrl')}</span>
-                            <input
-                                type="url"
-                                value={form.baseUrl}
-                                placeholder={t('providers.baseUrlPlaceholder')}
-                                onChange={(event) => setForm({ ...form, baseUrl: event.target.value })}
-                            />
-                        </label>
-                        <label className="review-field">
-                            <span>{t('providers.defaultModel')}</span>
-                            <input
-                                type="text"
-                                value={form.defaultModel}
-                                onChange={(event) => setForm({ ...form, defaultModel: event.target.value })}
-                            />
-                        </label>
-                        <label className="review-check">
-                            <input
-                                type="checkbox"
-                                checked={form.enabled}
-                                onChange={(event) => setForm({ ...form, enabled: event.target.checked })}
-                            />
-                            <span>{t('providers.enabled')}</span>
-                        </label>
-                        <label className="review-check">
-                            <input
-                                type="checkbox"
-                                checked={form.isLocal}
-                                onChange={(event) => setForm({ ...form, isLocal: event.target.checked })}
-                            />
-                            <span>{t('providers.isLocal')}</span>
-                        </label>
-                        <label className="review-check">
-                            <input
-                                type="checkbox"
-                                checked={form.requiresKey}
-                                onChange={(event) => setForm({ ...form, requiresKey: event.target.checked })}
-                            />
-                            <span>{t('providers.requiresKey')}</span>
-                        </label>
-                        {form.requiresKey && (
-                            <>
-                                <label className="review-field">
-                                    <span>{t('providers.apiKey')}</span>
-                                    <input
-                                        type="password"
-                                        value={form.apiKey}
-                                        placeholder={t('providers.apiKeyPlaceholder')}
-                                        autoComplete="off"
-                                        onChange={(event) => setForm({ ...form, apiKey: event.target.value })}
+                <section aria-label={t('providers.addTitle')}>
+                    <Card title={t('providers.addTitle')}>
+                        <div className="providers-form">
+                            <div className="providers-availability">
+                                <div className="providers-availability__row">
+                                    <ConnectionState
+                                        state="unknown"
+                                        label={t('providers.availabilityUnknown')}
                                     />
-                                    <small>
-                                        {selected?.hasApiKey
-                                            ? t('providers.apiKeyStored')
-                                            : t('providers.apiKeyMissing')}
-                                    </small>
-                                </label>
-                                <label className="review-check">
+                                    <LastObserved />
+                                </div>
+                                <p className="providers-availability__hint">
+                                    {t('providers.availabilityHint')}
+                                </p>
+                            </div>
+
+                            <div className="providers-form__section">
+                                <div>
+                                    <p className="providers-form__section-title">{t('providers.configurationTitle')}</p>
+                                    <p className="providers-form__section-hint">{t('providers.configurationHint')}</p>
+                                </div>
+                                <div className="providers-form__grid">
+                                    <Field label={t('providers.kind')}>
+                                        <Select
+                                            value={form.kind}
+                                            onChange={(event) => updateKind(event.target.value as AiProviderDto['kind'])}
+                                        >
+                                            {PROVIDER_KINDS.map((entry) => (
+                                                <option key={entry.kind} value={entry.kind}>
+                                                    {t(entry.labelKey)}
+                                                </option>
+                                            ))}
+                                        </Select>
+                                    </Field>
+                                    <Field label={t('providers.label')}>
+                                        <Input
+                                            type="text"
+                                            value={form.label}
+                                            placeholder={t('providers.labelPlaceholder')}
+                                            onChange={(event) => setForm({ ...form, label: event.target.value })}
+                                        />
+                                    </Field>
+                                </div>
+                                <Field label={t('providers.baseUrl')}>
+                                    <Input
+                                        type="url"
+                                        value={form.baseUrl}
+                                        placeholder={t('providers.baseUrlPlaceholder')}
+                                        onChange={(event) => setForm({ ...form, baseUrl: event.target.value })}
+                                    />
+                                </Field>
+                                <Field label={t('providers.defaultModel')}>
+                                    <Input
+                                        type="text"
+                                        value={form.defaultModel}
+                                        onChange={(event) => setForm({ ...form, defaultModel: event.target.value })}
+                                    />
+                                </Field>
+                                <div className="providers-form__checks">
+                                    <label className="providers-check">
+                                        <input
+                                            type="checkbox"
+                                            checked={form.enabled}
+                                            onChange={(event) => setForm({ ...form, enabled: event.target.checked })}
+                                        />
+                                        <span>{t('providers.enabled')}</span>
+                                    </label>
+                                    <label className="providers-check">
+                                        <input
+                                            type="checkbox"
+                                            checked={form.isLocal}
+                                            onChange={(event) => setForm({ ...form, isLocal: event.target.checked })}
+                                        />
+                                        <span>{t('providers.isLocal')}</span>
+                                    </label>
+                                </div>
+                            </div>
+
+                            <div className="providers-form__section">
+                                <div>
+                                    <p className="providers-form__section-title">{t('providers.securityTitle')}</p>
+                                    <p className="providers-form__section-hint">{t('providers.securityHint')}</p>
+                                </div>
+                                <label className="providers-check">
                                     <input
                                         type="checkbox"
-                                        checked={form.clearApiKey}
-                                        onChange={(event) => setForm({ ...form, clearApiKey: event.target.checked })}
+                                        checked={form.requiresKey}
+                                        onChange={(event) => setForm({ ...form, requiresKey: event.target.checked })}
                                     />
-                                    <span>{t('providers.clearKey')}</span>
+                                    <span>{t('providers.requiresKey')}</span>
                                 </label>
-                            </>
-                        )}
-                    </div>
-                    <p className="review-note">{t('providers.freeNote')}</p>
-                    <div className="review-actions">
-                        <button
-                            type="button"
-                            className="review-button review-button--primary"
-                            disabled={busy !== null || form.label.trim() === '' || form.baseUrl.trim() === ''}
-                            onClick={() => void handleSave()}
-                        >
-                            {busy === 'save' ? t('providers.saving') : form.id === null ? t('providers.create') : t('providers.save')}
-                        </button>
-                        {form.id !== null && (
-                            <button
-                                type="button"
-                                className="review-button review-button--ghost"
-                                disabled={busy !== null}
-                                onClick={() => void handleDelete()}
-                            >
-                                {busy === 'delete' ? t('providers.deleting') : t('providers.delete')}
-                            </button>
-                        )}
-                    </div>
+                                {form.requiresKey && (
+                                    <>
+                                        <Field
+                                            label={t('providers.apiKey')}
+                                            hint={selected?.hasApiKey ? t('providers.apiKeyStored') : t('providers.apiKeyMissing')}
+                                        >
+                                            <Input
+                                                type="password"
+                                                value={form.apiKey}
+                                                placeholder={t('providers.apiKeyPlaceholder')}
+                                                autoComplete="off"
+                                                onChange={(event) => setForm({ ...form, apiKey: event.target.value })}
+                                            />
+                                        </Field>
+                                        <label className="providers-check">
+                                            <input
+                                                type="checkbox"
+                                                checked={form.clearApiKey}
+                                                onChange={(event) => setForm({ ...form, clearApiKey: event.target.checked })}
+                                            />
+                                            <span>{t('providers.clearKey')}</span>
+                                        </label>
+                                    </>
+                                )}
+                            </div>
+
+                            <p className="providers-form__note">{t('providers.freeNote')}</p>
+
+                            <div className="providers-form__actions">
+                                <Button
+                                    variant="primary"
+                                    loading={busy === 'save'}
+                                    disabled={busy !== null || form.label.trim() === '' || form.baseUrl.trim() === ''}
+                                    onClick={() => void handleSave()}
+                                >
+                                    {form.id === null ? t('providers.create') : t('providers.save')}
+                                </Button>
+                                {form.id !== null && (
+                                    <Button
+                                        variant="ghost"
+                                        loading={busy === 'delete'}
+                                        disabled={busy !== null}
+                                        onClick={() => void handleDelete()}
+                                    >
+                                        {t('providers.delete')}
+                                    </Button>
+                                )}
+                            </div>
+                        </div>
+                    </Card>
                 </section>
             </div>
 
-            <section className="review-panel" aria-label={t('providers.modelsTitle')}>
-                <div className="review-panel__head">
-                    <h2 className="review-panel__title">{t('providers.modelsTitle')}</h2>
-                    <span className="review-panel__hint">{t('providers.modelsHint')}</span>
-                </div>
-                {form.id === null ? (
-                    <p className="review-note">{t('providers.noModels')}</p>
-                ) : (
-                    <>
-                        {draftModels.length === 0 ? (
-                            <p className="review-note">{t('providers.noModels')}</p>
+            <section aria-label={t('providers.modelsTitle')}>
+                <Card title={t('providers.modelsTitle')}>
+                    <div className="providers-models">
+                        <p className="settings-note">{t('providers.modelsHint')}</p>
+                        {form.id === null ? (
+                            <p className="settings-note">{t('providers.noModels')}</p>
                         ) : (
-                            <ul className="providers__models">
-                                {draftModels.map((entry, index) => (
-                                    <li key={index} className="providers__model">
-                                        <label className="review-field">
-                                            <span>{t('providers.modelName')}</span>
-                                            <input
-                                                type="text"
-                                                value={entry.model}
-                                                onChange={(event) => updateModel(index, { model: event.target.value })}
-                                            />
-                                        </label>
-                                        <label className="review-check">
-                                            <input
-                                                type="checkbox"
-                                                checked={entry.verifiedFree}
-                                                onChange={(event) =>
-                                                    updateModel(index, { verifiedFree: event.target.checked })
-                                                }
-                                            />
-                                            <span>{t('providers.verifiedFree')}</span>
-                                        </label>
-                                        <label className="review-field">
-                                            <span>{t('providers.contextWindow')}</span>
-                                            <input
-                                                type="number"
-                                                min={0}
-                                                value={entry.contextWindow ?? ''}
-                                                onChange={(event) =>
-                                                    updateModel(index, {
-                                                        contextWindow:
-                                                            event.target.value === ''
-                                                                ? null
-                                                                : Number(event.target.value),
-                                                    })
-                                                }
-                                            />
-                                        </label>
-                                        <button
-                                            type="button"
-                                            className="review-button review-button--ghost"
-                                            onClick={() =>
-                                                setDraftModels((current) =>
-                                                    current.filter((_entry, position) => position !== index),
-                                                )
-                                            }
-                                        >
-                                            {t('providers.removeModel')}
-                                        </button>
-                                    </li>
-                                ))}
-                            </ul>
+                            <>
+                                {draftModels.length === 0 ? (
+                                    <p className="settings-note">{t('providers.noModels')}</p>
+                                ) : (
+                                    <ul className="providers-models__list">
+                                        {draftModels.map((entry, index) => (
+                                            <li key={index} className="providers-model">
+                                                <Field label={t('providers.modelName')}>
+                                                    <Input
+                                                        type="text"
+                                                        value={entry.model}
+                                                        onChange={(event) => updateModel(index, { model: event.target.value })}
+                                                    />
+                                                </Field>
+                                                <label className="providers-check providers-model__free">
+                                                    <input
+                                                        type="checkbox"
+                                                        checked={entry.verifiedFree}
+                                                        onChange={(event) =>
+                                                            updateModel(index, { verifiedFree: event.target.checked })
+                                                        }
+                                                    />
+                                                    <span>{t('providers.verifiedFree')}</span>
+                                                </label>
+                                                <Field label={t('providers.contextWindow')}>
+                                                    <Input
+                                                        type="number"
+                                                        min={0}
+                                                        value={entry.contextWindow ?? ''}
+                                                        onChange={(event) =>
+                                                            updateModel(index, {
+                                                                contextWindow:
+                                                                    event.target.value === ''
+                                                                        ? null
+                                                                        : Number(event.target.value),
+                                                            })
+                                                        }
+                                                    />
+                                                </Field>
+                                                <Button
+                                                    variant="ghost"
+                                                    size="sm"
+                                                    onClick={() =>
+                                                        setDraftModels((current) =>
+                                                            current.filter((_entry, position) => position !== index),
+                                                        )
+                                                    }
+                                                >
+                                                    {t('providers.removeModel')}
+                                                </Button>
+                                            </li>
+                                        ))}
+                                    </ul>
+                                )}
+                                <div className="providers-form__actions">
+                                    <Button
+                                        variant="ghost"
+                                        onClick={() =>
+                                            setDraftModels((current) => [
+                                                ...current,
+                                                { model: '', verifiedFree: false, contextWindow: null },
+                                            ])
+                                        }
+                                    >
+                                        {t('providers.addModel')}
+                                    </Button>
+                                    <Button
+                                        variant="secondary"
+                                        loading={busy === 'refresh'}
+                                        disabled={busy !== null}
+                                        onClick={() => void handleRefreshModels()}
+                                    >
+                                        {t('providers.refreshModels')}
+                                    </Button>
+                                    <Button
+                                        variant="primary"
+                                        loading={busy === 'models'}
+                                        disabled={busy !== null}
+                                        onClick={() => void handleModelsSave()}
+                                    >
+                                        {t('providers.saveModels')}
+                                    </Button>
+                                </div>
+                            </>
                         )}
-                        <div className="review-actions">
-                            <button
-                                type="button"
-                                className="review-button review-button--ghost"
-                                onClick={() =>
-                                    setDraftModels((current) => [
-                                        ...current,
-                                        { model: '', verifiedFree: false, contextWindow: null },
-                                    ])
-                                }
-                            >
-                                {t('providers.addModel')}
-                            </button>
-                            <button
-                                type="button"
-                                className="review-button"
-                                disabled={busy !== null}
-                                onClick={() => void handleRefreshModels()}
-                            >
-                                {busy === 'refresh' ? t('providers.refreshing') : t('providers.refreshModels')}
-                            </button>
-                            <button
-                                type="button"
-                                className="review-button review-button--primary"
-                                disabled={busy !== null}
-                                onClick={() => void handleModelsSave()}
-                            >
-                                {t('providers.saveModels')}
-                            </button>
-                        </div>
-                    </>
-                )}
+                    </div>
+                </Card>
             </section>
         </section>
     );

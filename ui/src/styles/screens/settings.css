@@ -4,43 +4,22 @@
  *
  * File: settings.css
  * Author: Ahmet Kiremitci
- * Description: Settings screen and tool integration styles
+ * Description: Settings screen layout and grouped section styles
  */
 
-/* ---------- Settings ---------- */
-
-.settings {
+.settings-page {
     display: flex;
     flex-direction: column;
     gap: var(--au-space-5);
-    max-width: 72rem;
+    max-width: 76rem;
     padding-bottom: var(--au-space-7);
 }
 
-.settings__header {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: flex-start;
-    justify-content: space-between;
-    gap: var(--au-space-3);
-}
-
-.settings__identity {
-    display: flex;
-    flex-direction: column;
-    gap: var(--au-space-2);
-}
-
-.settings__grid {
+.settings-page__grid {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(19rem, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(20rem, 1fr));
     gap: var(--au-space-5);
     align-items: start;
-}
-
-/* Preferences are ordinary recovery panels; only the grouping differs. */
-.settings-card {
-    min-width: 0;
 }
 
 .settings-card--wide {
@@ -59,6 +38,7 @@
 
 .settings-choice legend {
     padding: 0;
+    margin-bottom: var(--au-space-1);
     color: var(--au-text-subtle);
     font-size: var(--au-text-xs);
     font-weight: 600;
@@ -69,6 +49,8 @@
 .settings-segmented {
     display: inline-flex;
     align-self: flex-start;
+    flex-wrap: wrap;
+    gap: 2px;
     padding: 2px;
     background-color: var(--au-surface-muted);
     border: 1px solid var(--au-border);
@@ -76,6 +58,7 @@
 }
 
 .settings-segmented__option {
+    position: relative;
     display: inline-flex;
     align-items: center;
     gap: var(--au-space-2);
@@ -84,6 +67,7 @@
     color: var(--au-text-muted);
     font-size: var(--au-text-sm);
     cursor: pointer;
+    border: 1px solid transparent;
 }
 
 .settings-segmented__option input {
@@ -92,11 +76,12 @@
     height: 1px;
     overflow: hidden;
     clip-path: inset(50%);
+    white-space: nowrap;
 }
 
 .settings-segmented__option--active {
     background-color: var(--au-surface);
-    border: 1px solid var(--au-accent-soft-border);
+    border-color: var(--au-accent-soft-border);
     color: var(--au-accent-text);
     font-weight: 600;
 }
@@ -106,21 +91,43 @@
     outline-offset: 2px;
 }
 
-.settings-policy {
-    display: flex;
-    flex-direction: column;
-    gap: var(--au-space-2);
+.settings-meta {
+    display: grid;
+    gap: var(--au-space-3);
     margin: 0;
-    padding-left: var(--au-space-5);
-    color: var(--au-text-muted);
+}
+
+.settings-meta > div {
+    display: grid;
+    gap: var(--au-space-1);
+}
+
+.settings-meta dt {
+    margin: 0;
+    color: var(--au-text-subtle);
+    font-size: var(--au-text-xs);
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+}
+
+.settings-meta dd {
+    margin: 0;
+    color: var(--au-text);
     font-size: var(--au-text-sm);
+    overflow-wrap: anywhere;
+}
+
+.settings-meta__mono {
+    font-family: var(--au-font-mono);
+    font-size: var(--au-text-xs);
 }
 
 .settings-actions {
     display: flex;
     flex-wrap: wrap;
     gap: var(--au-space-2);
-    margin: var(--au-space-3) 0;
+    margin-top: var(--au-space-3);
 }
 
 .settings-toggle {
@@ -137,6 +144,7 @@
     width: 1rem;
     height: 1rem;
     accent-color: var(--au-accent);
+    flex-shrink: 0;
 }
 
 .settings-toggle:focus-within {
@@ -145,8 +153,66 @@
     border-radius: var(--au-radius-sm);
 }
 
+.settings-policy {
+    display: flex;
+    flex-direction: column;
+    gap: var(--au-space-2);
+    margin: 0;
+    padding-left: var(--au-space-5);
+    color: var(--au-text-muted);
+    font-size: var(--au-text-sm);
+    line-height: var(--au-leading-normal);
+}
 
-/* ---------- Tool integrations ---------- */
+.settings-note {
+    margin: 0;
+    font-size: var(--au-text-sm);
+    color: var(--au-text-muted);
+    line-height: var(--au-leading-normal);
+}
+
+.settings-alert {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: var(--au-space-3);
+    padding: var(--au-space-3);
+    border-radius: var(--au-radius-md);
+    border: 1px solid var(--au-danger-soft-border);
+    background: var(--au-danger-soft);
+    color: var(--au-text);
+}
+
+.settings-alert__body {
+    display: flex;
+    flex-direction: column;
+    gap: var(--au-space-1);
+    min-width: 0;
+}
+
+.settings-alert__title {
+    margin: 0;
+    font-size: var(--au-text-sm);
+    font-weight: 600;
+    color: var(--au-danger-text);
+}
+
+.settings-alert__message {
+    margin: 0;
+    font-size: var(--au-text-sm);
+    color: var(--au-text);
+    overflow-wrap: anywhere;
+}
+
+.settings-status-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--au-space-2);
+}
+
+/* Tool integrations */
 
 .integration-list {
     display: flex;
@@ -175,6 +241,7 @@
 .integration-card__title {
     margin: 0;
     font-size: var(--au-text-base);
+    font-weight: 600;
     color: var(--au-text);
 }
 
@@ -182,13 +249,14 @@
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: var(--au-space-3);
+    gap: var(--au-space-2) var(--au-space-3);
     margin-top: var(--au-space-2);
 }
 
 .integration-card__detail {
     color: var(--au-text-dim);
     font-size: var(--au-text-sm);
+    overflow-wrap: anywhere;
 }
 
 .integration-card__details {
@@ -199,11 +267,18 @@
     cursor: pointer;
     color: var(--au-text);
     font-size: var(--au-text-sm);
+    font-weight: 500;
+}
+
+.integration-card__details > summary:focus-visible {
+    outline: 2px solid var(--au-focus-ring);
+    outline-offset: 2px;
+    border-radius: var(--au-radius-sm);
 }
 
 .integration-capabilities {
     display: grid;
-    gap: var(--au-space-1);
+    gap: var(--au-space-2);
     margin: var(--au-space-2) 0 0;
     padding: 0;
     list-style: none;
@@ -215,6 +290,7 @@
     align-items: center;
     gap: var(--au-space-2);
     font-size: var(--au-text-sm);
+    color: var(--au-text);
 }
 
 .integration-events {
@@ -225,5 +301,11 @@
     padding: 0;
     list-style: none;
     font-size: var(--au-text-sm);
+    color: var(--au-text-muted);
 }
 
+.integration-events__time {
+    font-family: var(--au-font-mono);
+    font-size: var(--au-text-xs);
+    color: var(--au-text-dim);
+}

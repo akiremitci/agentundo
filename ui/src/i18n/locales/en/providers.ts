@@ -14,6 +14,7 @@ export const providers = {
     listHint:
         'API keys are kept in the operating system keychain and are never written to the database.',
     empty: 'No provider is configured yet. Add a local Ollama endpoint or a compatible API.',
+    emptyTitle: 'No providers configured',
     addTitle: 'Provider',
     addHint:
         'Use a free or local model. A paid provider is never contacted without your confirmation.',
@@ -58,4 +59,20 @@ export const providers = {
     retry: 'Retry',
     freeNote:
         'Only mark a model free when you are sure it does not charge. An unverified model asks for explicit approval before a review starts.',
+    availabilityUnknown: 'Availability not verified',
+    availabilityHint:
+        'AgentUndo does not probe provider endpoints in the background. Connection state is unknown until a review or model refresh verifies it.',
+    statusLabel: 'Status',
+    endpointLabel: 'Endpoint',
+    modelsCount: '{count} models',
+    localBadge: 'Local',
+    externalBadge: 'External',
+    keyRequired: 'API key required',
+    keyNotRequired: 'No API key',
+    providerDetails: 'Provider details',
+    configurationTitle: 'Configuration',
+    configurationHint: 'Provider identity, endpoint, and model defaults.',
+    securityTitle: 'Access and security',
+    securityHint: 'API keys are write-only and stored in the operating system keychain.',
+    modelListLabel: 'Model list',
 };
