@@ -10,6 +10,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 
+import { ActivityTrend } from '../components/activity/ActivityTrend';
+import { LastObserved, StatusPill, type StatusPillVariant } from '../components/status';
+import { Skeleton } from '../components/ui';
 import { useI18n } from '../i18n';
 import { ipc, isTauriRuntime } from '../ipc/client';
 import type {
@@ -80,6 +83,8 @@ export function ActivityHistoryPage() {
     const [loading, setLoading] = useState(true);
     const [loadingMore, setLoadingMore] = useState(false);
     const [listError, setListError] = useState<string | null>(null);
+    /** Presentation-only density of the history rows; no data is re-read. */
+    const [density, setDensity] = useState<'comfortable' | 'compact'>('comfortable');
 
     const [selectedId, setSelectedId] = useState<number | null>(null);
     const [detail, setDetail] = useState<ActivityDetailState | null>(null);
@@ -362,6 +367,12 @@ export function ActivityHistoryPage() {
             : (entries.find((entry) => entry.changeSetId === selectedId) ?? null);
     const range = loadedRange(entries.length);
     const canLoadMore = !loading && !loadingMore && entries.length < total;
+    const latestEntry = entries[0] ?? null;
+    const historyState: { variant: StatusPillVariant; label: string } = listError !== null
+        ? { variant: 'danger', label: t('activity.stateUnavailable') }
+        : loading
+          ? { variant: 'info', label: t('activity.stateLoading') }
+          : { variant: 'success', label: t('activity.stateAvailable') };
 
     const sideText = (mode: number | null, size: number | null): string => {
         const side = activitySideDisplay(mode, size);
@@ -375,7 +386,10 @@ export function ActivityHistoryPage() {
     };
 
     return (
-        <section className="activity" aria-labelledby="activity-title">
+        <section
+            className={density === 'compact' ? 'activity activity--compact' : 'activity'}
+            aria-labelledby="activity-title"
+        >
             <span className="section__eyebrow">{t('activity.eyebrow')}</span>
             <h1 className="section__title" id="activity-title">
                 {t('sections.activity.title')}
@@ -418,6 +432,8 @@ export function ActivityHistoryPage() {
                     </button>
                 </div>
             )}
+
+            <ActivityTrend entries={entries} loading={loading} />
 
             <div className="recovery-controls">
                 <div className="recovery-panel__header">
@@ -517,311 +533,336 @@ export function ActivityHistoryPage() {
                             }
                         />
                     </label>
+
+                    <label className="recovery-field">
+                        <span>{t('activity.densityLabel')}</span>
+                        <select
+                            value={density}
+                            onChange={(event) =>
+                                setDensity(
+                                    event.target.value === 'compact' ? 'compact' : 'comfortable',
+                                )
+                            }
+                        >
+                            <option value="comfortable">{t('activity.densityComfortable')}</option>
+                            <option value="compact">{t('activity.densityCompact')}</option>
+                        </select>
+                    </label>
                 </div>
             </div>
 
-            <section className="recovery-panel" aria-labelledby="activity-list-title">
-                <div className="recovery-panel__header">
-                    <h2 className="recovery-panel__title" id="activity-list-title">
-                        {t('activity.listTitle')}
-                    </h2>
-                    {range !== null && (
-                        <span className="activity-range" role="status">
-                            {`${t('activity.showing')} ${range.from}–${range.to} ${t(
-                                'activity.of',
-                            )} ${total}`}
-                        </span>
-                    )}
-                </div>
-
-                {liveActivityPending && (
-                    <div className="recovery-alert" role="status">
-                        <div>
-                            <p>{t('activity.liveActivityRecorded')}</p>
+            <div className="activity-workspace">
+                <section className="recovery-panel" aria-labelledby="activity-list-title">
+                    <div className="recovery-panel__header">
+                        <h2 className="recovery-panel__title" id="activity-list-title">
+                            {t('activity.listTitle')}
+                        </h2>
+                        <div className="activity-list__meta">
+                            <StatusPill variant={historyState.variant} label={historyState.label} />
+                            <LastObserved
+                                observedAt={latestEntry?.createdAt}
+                                label={t('activity.latestObserved')}
+                            />
+                            {range !== null && (
+                                <span className="activity-range" role="status">
+                                    {`${t('activity.showing')} ${range.from}–${range.to} ${t(
+                                        'activity.of',
+                                    )} ${total}`}
+                                </span>
+                            )}
                         </div>
-                        <div className="settings-actions">
+                    </div>
+
+                    {liveActivityPending && (
+                        <div className="recovery-alert" role="status">
+                            <div>
+                                <p>{t('activity.liveActivityRecorded')}</p>
+                            </div>
+                            <div className="settings-actions">
+                                <button
+                                    type="button"
+                                    className="recovery-button"
+                                    onClick={() => {
+                                        setLiveActivityPending(false);
+                                        void loadPage(filters);
+                                    }}
+                                >
+                                    {t('activity.liveActivityRefresh')}
+                                </button>
+                                <button
+                                    type="button"
+                                    className="recovery-button recovery-button--ghost"
+                                    onClick={() => setLiveActivityPending(false)}
+                                >
+                                    {t('activity.liveActivityDismiss')}
+                                </button>
+                            </div>
+                        </div>
+                    )}
+
+                    {listError !== null && (
+                        <div className="recovery-alert" role="alert">
+                            <div>
+                                <strong>{t('activity.errorTitle')}</strong>
+                                <p>{listError}</p>
+                            </div>
+                            <button
+                                type="button"
+                                className="recovery-button recovery-button--ghost"
+                                onClick={() => void loadPage(filters)}
+                            >
+                                {t('activity.detailRetry')}
+                            </button>
+                        </div>
+                    )}
+
+                    {loading ? (
+                        <div className="activity-list-skeleton" role="status">
+                            <Skeleton variant="text" lines={5} />
+                            <p className="recovery-empty">{t('activity.loading')}</p>
+                        </div>
+                    ) : listError !== null && entries.length === 0 ? (
+                        // A failed read must not masquerade as an empty history.
+                        <p className="recovery-empty">{t('activity.loadFailedHint')}</p>
+                    ) : entries.length === 0 ? (
+                        <div className="recovery-empty-card">
+                            <p>{t('activity.emptyTitle')}</p>
+                            <p className="recovery-panel__hint">
+                                {hasActiveFilters(filters)
+                                    ? t('activity.emptyFilteredHint')
+                                    : t('activity.emptyHint')}
+                            </p>
+                        </div>
+                    ) : (
+                        <ul className="activity-list" aria-label={t('activity.listTitle')}>
+                            {entries.map((entry) => {
+                                const selected = entry.changeSetId === selectedId;
+                                const counts = activityCounts(entry);
+                                const tracking = activityTracking(entry);
+                                return (
+                                    <li
+                                        key={entry.changeSetId}
+                                        className={`activity-list__item${
+                                            selected ? ' activity-list__item--selected' : ''
+                                        }`}
+                                    >
+                                        <button
+                                            type="button"
+                                            className="activity-list__select"
+                                            aria-pressed={selected}
+                                            onClick={() => setSelectedId(entry.changeSetId)}
+                                        >
+                                            <span className="activity-list__identity">
+                                                <span className="activity-list__headline">
+                                                    <time dateTime={entry.createdAt}>
+                                                        {formatTimestamp(entry.createdAt, locale)}
+                                                    </time>
+                                                    <span className="activity-list__project">
+                                                        {projectName(entry.projectId)}
+                                                    </span>
+                                                    <span className="activity-list__agent">
+                                                        {entry.agentName ?? t('activity.noAgent')}
+                                                    </span>
+                                                </span>
+                                                <span className="activity-list__ids recovery-mono">
+                                                    {`${t('activity.sessionId')} #${entry.sessionId} · ${t(
+                                                        'activity.operationId',
+                                                    )} #${entry.operationId}`}
+                                                </span>
+                                                {tracking.length > 0 && (
+                                                    <span className="activity-list__tracking">
+                                                        {tracking.map((part) => (
+                                                            <span
+                                                                key={part.key}
+                                                                className="activity-list__tracking-part"
+                                                            >
+                                                                {`${t(part.labelKey)}: ${part.value}`}
+                                                            </span>
+                                                        ))}
+                                                    </span>
+                                                )}
+                                            </span>
+                                            <span className="activity-list__counts">
+                                                {counts.length === 0 ? (
+                                                    <span className="recovery-badge">
+                                                        {t('activity.noFiles')}
+                                                    </span>
+                                                ) : (
+                                                    counts.map((count) => (
+                                                        <span
+                                                            key={count.kind}
+                                                            className={`recovery-badge activity-count activity-count--${count.kind}`}
+                                                            title={`${count.count} ${t(count.labelKey)}`}
+                                                        >
+                                                            <span aria-hidden="true">
+                                                                {`${count.sign}${count.count}`}
+                                                            </span>
+                                                            <span className="sr-only">
+                                                                {`${count.count} ${t(count.labelKey)}`}
+                                                            </span>
+                                                        </span>
+                                                    ))
+                                                )}
+                                            </span>
+                                        </button>
+                                    </li>
+                                );
+                            })}
+                        </ul>
+                    )}
+
+                    {canLoadMore && (
+                        <div className="recovery-actions">
                             <button
                                 type="button"
                                 className="recovery-button"
-                                onClick={() => {
-                                    setLiveActivityPending(false);
-                                    void loadPage(filters);
-                                }}
+                                onClick={() => void handleLoadMore()}
                             >
-                                {t('activity.liveActivityRefresh')}
+                                {t('activity.loadMore')}
                             </button>
+                        </div>
+                    )}
+                    {loadingMore && (
+                        <span className="recovery-loading" role="status">
+                            {t('activity.loadingMore')}
+                        </span>
+                    )}
+                </section>
+
+                <section className="recovery-panel" aria-labelledby="activity-detail-title">
+                    <div className="recovery-panel__header">
+                        <h2 className="recovery-panel__title" id="activity-detail-title">
+                            {t('activity.detailTitle')}
+                        </h2>
+                        {selectedEntry !== null && (
+                            <div className="review-actions">
+                                <Link
+                                    className="recovery-button recovery-button--primary"
+                                    to={recoveryRouteFor(selectedEntry)}
+                                >
+                                    {t('activity.openInRecovery')}
+                                </Link>
+                                <Link
+                                    className="recovery-button recovery-button--ghost"
+                                    to={reviewTargetForChangeSet(
+                                        selectedEntry.projectId,
+                                        selectedEntry.changeSetId,
+                                    )}
+                                >
+                                    {t('activity.openInReview')}
+                                </Link>
+                            </div>
+                        )}
+                    </div>
+
+                    {selectedEntry === null ? (
+                        <p className="recovery-empty">{t('activity.detailHint')}</p>
+                    ) : detailView !== null && detailView.loading ? (
+                        <p className="recovery-empty" role="status">
+                            {t('activity.detailLoading')}
+                        </p>
+                    ) : detailView !== null && detailView.error !== null ? (
+                        <div className="recovery-alert" role="alert">
+                            <div>
+                                <strong>{t('activity.errorTitle')}</strong>
+                                <p>{detailView.error}</p>
+                            </div>
                             <button
                                 type="button"
                                 className="recovery-button recovery-button--ghost"
-                                onClick={() => setLiveActivityPending(false)}
+                                onClick={() => void loadDetail(selectedEntry.changeSetId)}
                             >
-                                {t('activity.liveActivityDismiss')}
+                                {t('activity.detailRetry')}
                             </button>
                         </div>
-                    </div>
-                )}
+                    ) : detailView !== null && detailView.detail !== null ? (
+                        <>
+                            <dl className="recovery-meta">
+                                <div>
+                                    <dt>{t('activity.detailProject')}</dt>
+                                    <dd>{projectName(detailView.detail.projectId)}</dd>
+                                </div>
+                                <div>
+                                    <dt>{t('activity.detailSession')}</dt>
+                                    <dd className="recovery-mono">
+                                        {`#${detailView.detail.sessionId}`}
+                                    </dd>
+                                </div>
+                                <div>
+                                    <dt>{t('activity.detailOperation')}</dt>
+                                    <dd className="recovery-mono">
+                                        {`#${detailView.detail.operationId}`}
+                                    </dd>
+                                </div>
+                                <div>
+                                    <dt>{t('activity.detailChangeSet')}</dt>
+                                    <dd className="recovery-mono">
+                                        {`#${detailView.detail.changeSetId}`}
+                                    </dd>
+                                </div>
+                                <div>
+                                    <dt>{t('activity.detailCreatedAt')}</dt>
+                                    <dd>
+                                        <time dateTime={detailView.detail.createdAt}>
+                                            {formatTimestamp(detailView.detail.createdAt, locale)}
+                                        </time>
+                                    </dd>
+                                </div>
+                            </dl>
 
-                {listError !== null && (
-                    <div className="recovery-alert" role="alert">
-                        <div>
-                            <strong>{t('activity.errorTitle')}</strong>
-                            <p>{listError}</p>
-                        </div>
-                        <button
-                            type="button"
-                            className="recovery-button recovery-button--ghost"
-                            onClick={() => void loadPage(filters)}
-                        >
-                            {t('activity.detailRetry')}
-                        </button>
-                    </div>
-                )}
-
-                {loading ? (
-                    <p className="recovery-empty" role="status">
-                        {t('activity.loading')}
-                    </p>
-                ) : listError !== null && entries.length === 0 ? (
-                    // A failed read must not masquerade as an empty history.
-                    <p className="recovery-empty">{t('activity.loadFailedHint')}</p>
-                ) : entries.length === 0 ? (
-                    <div className="recovery-empty-card">
-                        <p>{t('activity.emptyTitle')}</p>
-                        <p className="recovery-panel__hint">
-                            {hasActiveFilters(filters)
-                                ? t('activity.emptyFilteredHint')
-                                : t('activity.emptyHint')}
-                        </p>
-                    </div>
-                ) : (
-                    <ul className="activity-list" aria-label={t('activity.listTitle')}>
-                        {entries.map((entry) => {
-                            const selected = entry.changeSetId === selectedId;
-                            const counts = activityCounts(entry);
-                            const tracking = activityTracking(entry);
-                            return (
-                                <li
-                                    key={entry.changeSetId}
-                                    className={`activity-list__item${
-                                        selected ? ' activity-list__item--selected' : ''
-                                    }`}
-                                >
-                                    <button
-                                        type="button"
-                                        className="activity-list__select"
-                                        aria-pressed={selected}
-                                        onClick={() => setSelectedId(entry.changeSetId)}
+                            <div className="activity-detail__files">
+                                <h3 className="recovery-subtitle">
+                                    {t('activity.changedFiles')}
+                                </h3>
+                                {detailView.detail.files.length === 0 ? (
+                                    <p className="recovery-empty">
+                                        {t('activity.changedFilesEmpty')}
+                                    </p>
+                                ) : (
+                                    <ul
+                                        className="activity-files"
+                                        aria-label={t('activity.changedFiles')}
                                     >
-                                        <span className="activity-list__identity">
-                                            <span className="activity-list__headline">
-                                                <time dateTime={entry.createdAt}>
-                                                    {formatTimestamp(entry.createdAt, locale)}
-                                                </time>
-                                                <span className="activity-list__project">
-                                                    {projectName(entry.projectId)}
+                                        {detailView.detail.files.map((file) => (
+                                            <li key={file.path} className="activity-files__item">
+                                                <span
+                                                    className="recovery-mono activity-files__path"
+                                                    title={file.path}
+                                                >
+                                                    {file.path}
                                                 </span>
-                                                <span className="activity-list__agent">
-                                                    {entry.agentName ?? t('activity.noAgent')}
+                                                <span
+                                                    className={`recovery-badge activity-files__kind activity-files__kind--${file.kind}`}
+                                                >
+                                                    {t(ACTIVITY_FILE_KIND_LABEL[file.kind])}
                                                 </span>
-                                            </span>
-                                            <span className="activity-list__ids recovery-mono">
-                                                {`${t('activity.sessionId')} #${entry.sessionId} · ${t(
-                                                    'activity.operationId',
-                                                )} #${entry.operationId}`}
-                                            </span>
-                                            {tracking.length > 0 && (
-                                                <span className="activity-list__tracking">
-                                                    {tracking.map((part) => (
-                                                        <span
-                                                            key={part.key}
-                                                            className="activity-list__tracking-part"
-                                                        >
-                                                            {`${t(part.labelKey)}: ${part.value}`}
-                                                        </span>
-                                                    ))}
+                                                <span
+                                                    className="activity-files__state recovery-mono"
+                                                    title={`${t('activity.before')} → ${t(
+                                                        'activity.after',
+                                                    )}`}
+                                                >
+                                                    {`${sideText(
+                                                        file.beforeMode,
+                                                        file.beforeSize,
+                                                    )} → ${sideText(
+                                                        file.afterMode,
+                                                        file.afterSize,
+                                                    )}`}
                                                 </span>
-                                            )}
-                                        </span>
-                                        <span className="activity-list__counts">
-                                            {counts.length === 0 ? (
-                                                <span className="recovery-badge">
-                                                    {t('activity.noFiles')}
-                                                </span>
-                                            ) : (
-                                                counts.map((count) => (
-                                                    <span
-                                                        key={count.kind}
-                                                        className={`recovery-badge activity-count activity-count--${count.kind}`}
-                                                        title={`${count.count} ${t(count.labelKey)}`}
-                                                    >
-                                                        <span aria-hidden="true">
-                                                            {`${count.sign}${count.count}`}
-                                                        </span>
-                                                        <span className="sr-only">
-                                                            {`${count.count} ${t(count.labelKey)}`}
-                                                        </span>
-                                                    </span>
-                                                ))
-                                            )}
-                                        </span>
-                                    </button>
-                                </li>
-                            );
-                        })}
-                    </ul>
-                )}
-
-                {canLoadMore && (
-                    <div className="recovery-actions">
-                        <button
-                            type="button"
-                            className="recovery-button"
-                            onClick={() => void handleLoadMore()}
-                        >
-                            {t('activity.loadMore')}
-                        </button>
-                    </div>
-                )}
-                {loadingMore && (
-                    <span className="recovery-loading" role="status">
-                        {t('activity.loadingMore')}
-                    </span>
-                )}
-            </section>
-
-            <section className="recovery-panel" aria-labelledby="activity-detail-title">
-                <div className="recovery-panel__header">
-                    <h2 className="recovery-panel__title" id="activity-detail-title">
-                        {t('activity.detailTitle')}
-                    </h2>
-                    {selectedEntry !== null && (
-                        <div className="review-actions">
-                            <Link
-                                className="recovery-button recovery-button--primary"
-                                to={recoveryRouteFor(selectedEntry)}
-                            >
-                                {t('activity.openInRecovery')}
-                            </Link>
-                            <Link
-                                className="recovery-button recovery-button--ghost"
-                                to={reviewTargetForChangeSet(
-                                    selectedEntry.projectId,
-                                    selectedEntry.changeSetId,
+                                            </li>
+                                        ))}
+                                    </ul>
                                 )}
-                            >
-                                {t('activity.openInReview')}
-                            </Link>
-                        </div>
-                    )}
-                </div>
+                            </div>
 
-                {selectedEntry === null ? (
-                    <p className="recovery-empty">{t('activity.detailHint')}</p>
-                ) : detailView !== null && detailView.loading ? (
-                    <p className="recovery-empty" role="status">
-                        {t('activity.detailLoading')}
-                    </p>
-                ) : detailView !== null && detailView.error !== null ? (
-                    <div className="recovery-alert" role="alert">
-                        <div>
-                            <strong>{t('activity.errorTitle')}</strong>
-                            <p>{detailView.error}</p>
-                        </div>
-                        <button
-                            type="button"
-                            className="recovery-button recovery-button--ghost"
-                            onClick={() => void loadDetail(selectedEntry.changeSetId)}
-                        >
-                            {t('activity.detailRetry')}
-                        </button>
-                    </div>
-                ) : detailView !== null && detailView.detail !== null ? (
-                    <>
-                        <dl className="recovery-meta">
-                            <div>
-                                <dt>{t('activity.detailProject')}</dt>
-                                <dd>{projectName(detailView.detail.projectId)}</dd>
-                            </div>
-                            <div>
-                                <dt>{t('activity.detailSession')}</dt>
-                                <dd className="recovery-mono">
-                                    {`#${detailView.detail.sessionId}`}
-                                </dd>
-                            </div>
-                            <div>
-                                <dt>{t('activity.detailOperation')}</dt>
-                                <dd className="recovery-mono">
-                                    {`#${detailView.detail.operationId}`}
-                                </dd>
-                            </div>
-                            <div>
-                                <dt>{t('activity.detailChangeSet')}</dt>
-                                <dd className="recovery-mono">
-                                    {`#${detailView.detail.changeSetId}`}
-                                </dd>
-                            </div>
-                            <div>
-                                <dt>{t('activity.detailCreatedAt')}</dt>
-                                <dd>
-                                    <time dateTime={detailView.detail.createdAt}>
-                                        {formatTimestamp(detailView.detail.createdAt, locale)}
-                                    </time>
-                                </dd>
-                            </div>
-                        </dl>
-
-                        <div className="activity-detail__files">
-                            <h3 className="recovery-subtitle">
-                                {t('activity.changedFiles')}
-                            </h3>
-                            {detailView.detail.files.length === 0 ? (
-                                <p className="recovery-empty">
-                                    {t('activity.changedFilesEmpty')}
-                                </p>
-                            ) : (
-                                <ul
-                                    className="activity-files"
-                                    aria-label={t('activity.changedFiles')}
-                                >
-                                    {detailView.detail.files.map((file) => (
-                                        <li key={file.path} className="activity-files__item">
-                                            <span
-                                                className="recovery-mono activity-files__path"
-                                                title={file.path}
-                                            >
-                                                {file.path}
-                                            </span>
-                                            <span
-                                                className={`recovery-badge activity-files__kind activity-files__kind--${file.kind}`}
-                                            >
-                                                {t(ACTIVITY_FILE_KIND_LABEL[file.kind])}
-                                            </span>
-                                            <span
-                                                className="activity-files__state recovery-mono"
-                                                title={`${t('activity.before')} → ${t(
-                                                    'activity.after',
-                                                )}`}
-                                            >
-                                                {`${sideText(
-                                                    file.beforeMode,
-                                                    file.beforeSize,
-                                                )} → ${sideText(
-                                                    file.afterMode,
-                                                    file.afterSize,
-                                                )}`}
-                                            </span>
-                                        </li>
-                                    ))}
-                                </ul>
-                            )}
-                        </div>
-
-                        <p className="recovery-panel__hint">
-                            {t('activity.openInRecoveryHint')}
-                        </p>
-                    </>
-                ) : null}
-            </section>
+                            <p className="recovery-panel__hint">
+                                {t('activity.openInRecoveryHint')}
+                            </p>
+                        </>
+                    ) : null}
+                </section>
+            </div>
         </section>
     );
 }

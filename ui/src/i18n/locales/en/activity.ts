@@ -77,4 +77,17 @@ export const activity = {
     openInReview: 'Review this change set',
     openInRecoveryHint:
         'Recovery opens with this project and session preselected. Review the plan there before anything is restored: this screen never writes.',
+    trendTitle: 'Recorded operations over time',
+    trendHint: 'Change sets in the loaded history, grouped by calendar day.',
+    trendSeriesChanges: 'Change sets',
+    trendSeriesFiles: 'Files changed',
+    trendFooter: 'Only loaded entries are charted. Use Load more to extend the range.',
+    densityLabel: 'Row density',
+    densityComfortable: 'Comfortable',
+    densityCompact: 'Compact',
+    stateAvailable: 'History available',
+    stateLoading: 'Reading history',
+    stateUnavailable: 'History unavailable',
+    latestObserved: 'Last recorded',
+    detailPanelLabel: 'Selected operation',
 };
