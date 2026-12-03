@@ -190,4 +190,5 @@ export const recovery = {
     treeFilterRouter: 'Router',
     treeFrom: 'From',
     treeTo: 'To',
+    breadcrumbLabel: 'Recovery scope breadcrumb',
 };

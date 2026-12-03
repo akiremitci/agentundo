@@ -4,13 +4,17 @@
  *
  * File: RecoveryPage.tsx
  * Author: Ahmet Kiremitci
- * Description: Recovery screen bound to the real recovery engine over Tauri IPC
+ * Description: IDE-grade recovery screen bound to the real recovery engine over Tauri IPC
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 
 import { RecoveryTree } from '../components/RecoveryTree';
+import { DiffView, type DiffViewMode } from '../components/diff';
+import { IconChevronDown, IconChevronRight, IconSearch } from '../components/icons';
+import { HealthBar } from '../components/status';
+import { PageHeader, Skeleton } from '../components/ui';
 import { useI18n, type TranslationKey } from '../i18n';
 import { DEFAULT_RECOVERY_HISTORY_LIMIT, ipc, isTauriRuntime } from '../ipc/client';
 import type {
@@ -47,7 +51,6 @@ import {
     isScopeReady,
     isStalePlanOutcome,
     lockLivenessHint,
-    parseDiffPreview,
     reconcilePrefillWithRegistry,
     recoveryPrefillFromSearch,
     RECOVERY_SCOPE_KINDS,
@@ -58,6 +61,7 @@ import {
 } from './recoveryModel';
 import { reviewTargetForChangeSet } from './aiReviewModel';
 import { buildApplyRequest, buildPlanRequest } from './recoveryModel';
+import { hunkSelectionToIds, idsToHunkSelection, planFilesToDiffFiles } from '../components/recovery/recoveryViewModel';
 
 /** Translation key of every planned file action. */
 const ACTION_LABEL: Readonly<Record<RecoveryFileAction, TranslationKey>> = {
@@ -118,21 +122,10 @@ const SCOPE_LABEL: Readonly<Record<RecoveryScopeKind, TranslationKey>> = {
     executionSegment: 'recovery.scopeExecutionSegment',
 };
 
-/**
- * Journal payload of one project.
- *
- * The identifier is stored next to the payload so a response can never be
- * rendered under a different project selection, not even for a single frame:
- * the screen only reads a bundle whose project is still the selected one.
- */
 interface ProjectBundle {
-    /** Project the payload belongs to. */
     readonly projectId: number;
-    /** Journal summary of the project. */
     readonly status: RecoveryStatusDto;
-    /** Newest journaled operations, newest first. */
     readonly history: readonly RecoveryOperationDto[];
-    /** Sessions that recorded changes in the project. */
     readonly sessions: readonly RecoverySessionDto[];
 }
 
@@ -143,7 +136,6 @@ function messageOf(cause: unknown): string {
     return String(cause);
 }
 
-/** Converts a status value into a CSS modifier. */
 function statusClass(value: string): string {
     return value.replaceAll('_', '-');
 }
@@ -152,24 +144,8 @@ function statusClass(value: string): string {
 export function RecoveryPage() {
     const { t, locale } = useI18n();
     const [searchParams] = useSearchParams();
-    /**
-     * Prefill handed over by another screen, read once.
-     *
-     * The route only preselects a project and a scope; it never plans or applies
-     * anything, so the user still reviews a fresh plan before any write. Reading
-     * it once keeps a later registry refresh from overwriting the user's own
-     * selection.
-     */
     const [prefill] = useState(() => recoveryPrefillFromSearch(searchParams));
-    /**
-     * Whether the hand-over was already checked against the project registry.
-     *
-     * The check must run once, on the first successful registry read: a later
-     * refresh must neither re-apply the prefill nor overwrite the scope the user
-     * chose in the meantime.
-     */
     const prefillCheckedRef = useRef(false);
-    /** Set when the registry does not know the project the route named. */
     const [handOverDropped, setHandOverDropped] = useState(false);
 
     const [projects, setProjects] = useState<readonly ProjectSummary[]>([]);
@@ -183,24 +159,16 @@ export function RecoveryPage() {
 
     const [scopeKind, setScopeKind] = useState<RecoveryScopeKind>(prefill.scope.kind);
     const [scopeValue, setScopeValue] = useState(prefill.scope.value);
-    // A tree selection carries stored identities the text scope cannot express.
-    // When set it replaces the text scope for the next plan and apply; the
-    // fingerprint still binds the apply to the plan the user reviewed.
     const [treeScope, setTreeScope] = useState<RecoveryScopeRequestDto | null>(null);
     const [direction, setDirection] = useState<RecoveryDirection>('undo');
 
     const [plan, setPlan] = useState<RecoveryPlanDto | null>(null);
     const [selectedPath, setSelectedPath] = useState<string | null>(null);
+    const [selectedPaths, setSelectedPaths] = useState<ReadonlySet<string>>(new Set());
     const [resolutions, setResolutions] = useState<Record<string, ConflictResolution>>({});
     const [safetyAck, setSafetyAck] = useState(false);
     const [confirmChecked, setConfirmChecked] = useState(false);
     const [planning, setPlanning] = useState(false);
-    /**
-     * Hunk selection the user is editing.
-     *
-     * It starts as the plan's own selection and only reaches the backend through
-     * a new preview, so the fingerprint always describes what was reviewed.
-     */
     const [hunkSelection, setHunkSelection] = useState<HunkSelectionMap>({});
     const [applying, setApplying] = useState(false);
     const [outcome, setOutcome] = useState<RecoveryApplyOutcomeDto | null>(null);
@@ -208,42 +176,15 @@ export function RecoveryPage() {
     const [crashResult, setCrashResult] = useState<readonly RecoveryOperationDto[] | null>(null);
     const [notice, setNotice] = useState<string | null>(null);
     const [error, setError] = useState<string | null>(null);
-    /** Set when the backend refused the apply because the plan went stale. */
     const [stalePlan, setStalePlan] = useState(false);
+    const [diffViewMode, setDiffViewMode] = useState<DiffViewMode>('unified');
+    const [hierarchyCollapsed, setHierarchyCollapsed] = useState(false);
+    const [fileSearch, setFileSearch] = useState('');
 
-    /**
-     * Monotonic token of the newest registry read.
-     *
-     * The screen reads the registry on mount and on every refresh. A slower,
-     * older read must not overwrite the list — and, through it, the hand-over
-     * reconciliation — of the newest one.
-     */
     const projectsRequestRef = useRef(0);
-    /**
-     * Monotonic token of the newest project journal read.
-     *
-     * Only the newest read may commit its payload or clear `projectLoading`.
-     * A read for a project the selection already left is discarded, so a late
-     * response can never render under another project nor leave a spinner.
-     */
     const projectRequestRef = useRef(0);
-    /**
-     * Monotonic token of the newest plan preview.
-     *
-     * A preview is bound to the scope and direction it was started for: changing
-     * either while it is in flight bumps this token, so the late plan is dropped
-     * instead of appearing for a scope the user already left.
-     */
     const planRequestRef = useRef(0);
-    /** Monotonic token of the newest apply request. */
     const applyRequestRef = useRef(0);
-    /**
-     * Currently selected project, readable from an in-flight read.
-     *
-     * It is written synchronously by every code path that changes the selection,
-     * so a response that resolves between the user's choice and the next render
-     * already sees the new selection and is dropped.
-     */
     const projectIdRef = useRef<number | null>(prefill.projectId);
 
     const scope: RecoveryScopeSelection = useMemo(
@@ -251,9 +192,6 @@ export function RecoveryPage() {
         [scopeKind, scopeValue],
     );
 
-    // A payload is only rendered for the project it was read for. A missing
-    // view means the read is scheduled or in flight, so an empty journal below
-    // is impossible while another project's data is on screen.
     const bundleView =
         projectId !== null && bundle !== null && bundle.projectId === projectId ? bundle : null;
     const status = bundleView?.status ?? null;
@@ -262,13 +200,9 @@ export function RecoveryPage() {
     const agents = useMemo(() => collectAgentNames(sessions), [sessions]);
     const restoreAnyway = hasRestoreAnyway(resolutions);
     const abortSelected = hasAbort(resolutions);
-    /** Lock staleness hint, or `null` when the lock is free or healthy. */
     const lockHint = status === null ? null : lockLivenessHint(status);
 
     const resetPlan = useCallback(() => {
-        // A selection change invalidates an in-flight preview: its plan belongs
-        // to a scope that is gone, and it is the only other owner of the busy
-        // flag. Releasing both here is what keeps the flag from sticking.
         planRequestRef.current += 1;
         setPlanning(false);
         setPlan(null);
@@ -277,10 +211,12 @@ export function RecoveryPage() {
         setSafetyAck(false);
         setConfirmChecked(false);
         setSelectedPath(null);
+        setSelectedPaths(new Set());
         setCrashResult(null);
         setNotice(null);
         setStalePlan(false);
         setHunkSelection({});
+        setFileSearch('');
     }, []);
 
     const loadProjects = useCallback(async () => {
@@ -301,8 +237,6 @@ export function RecoveryPage() {
                     list.map((project) => project.id),
                 );
                 if (reconciled.droppedHandOver) {
-                    // Keep the neutral project scope so the screen can never offer
-                    // a session of a project the registry does not know.
                     setScopeKind(reconciled.scope.kind);
                     setScopeValue(reconciled.scope.value);
                     setHandOverDropped(true);
@@ -319,8 +253,6 @@ export function RecoveryPage() {
             if (projectsRequestRef.current !== request) {
                 return;
             }
-            // The previous list is kept: a failed refresh must not make already
-            // read projects disappear. The registry alert reports the failure.
             setProjectsError(messageOf(cause));
         } finally {
             if (projectsRequestRef.current === request) {
@@ -353,8 +285,6 @@ export function RecoveryPage() {
             if (projectRequestRef.current !== request || projectIdRef.current !== id) {
                 return;
             }
-            // A payload already read for this project stays on screen: a failed
-            // refresh must not blank data the user is looking at.
             setProjectError(messageOf(cause));
         } finally {
             if (projectRequestRef.current === request) {
@@ -369,9 +299,6 @@ export function RecoveryPage() {
 
     useEffect(() => {
         if (projectId === null) {
-            // Nothing to describe: invalidate any in-flight journal read so it
-            // cannot repopulate the panels for a project that is gone, and take
-            // over the busy flag so no spinner can outlive the selection.
             projectRequestRef.current += 1;
             setBundle(null);
             setProjectError(null);
@@ -389,8 +316,6 @@ export function RecoveryPage() {
         setScopeValue('');
         setTreeScope(null);
         resetPlan();
-        // The hand-over note describes a degraded state that the user has now
-        // left: a project is chosen and the cleared scope is ready to plan.
         if (isScopeReady({ kind: scopeKind, value: '' })) {
             setHandOverDropped(false);
         }
@@ -445,16 +370,15 @@ export function RecoveryPage() {
                     ? buildPlanRequest(direction, scope, selection)
                     : { direction, scope: treeScope, hunkSelections: toHunkSelections(selection) },
             );
-            // The plan belongs to the scope, direction and project it was
-            // requested for. If any of them changed while it was in flight, the
-            // response describes a context the user already left.
             if (planRequestRef.current !== request || projectIdRef.current !== id) {
                 return;
             }
             setPlan(nextPlan);
             setHunkSelection(hunkSelectionFromPlan(nextPlan));
             setResolutions(defaultResolutions(nextPlan.conflicts));
-            setSelectedPath(nextPlan.files.find((file) => file.diffPreview !== '')?.path ?? null);
+            const firstPath = nextPlan.files.find((file) => file.diffPreview !== '')?.path ?? nextPlan.files[0]?.path ?? null;
+            setSelectedPath(firstPath);
+            setSelectedPaths(firstPath !== null ? new Set([firstPath]) : new Set());
             setConfirmChecked(false);
             setSafetyAck(false);
         } catch (cause) {
@@ -464,15 +388,12 @@ export function RecoveryPage() {
             setPlan(null);
             setError(messageOf(cause));
         } finally {
-            // The newest preview owns the busy flag; an invalidated one was
-            // already released by `resetPlan`.
             if (planRequestRef.current === request) {
                 setPlanning(false);
             }
         }
     };
 
-    /** Toggles one hunk of the current selection; previewing applies it. */
     const toggleHunk = (path: string, index: number) => {
         setHunkSelection((previous) => {
             const current = previous[path] ?? planHunkSelection[path] ?? [];
@@ -491,6 +412,7 @@ export function RecoveryPage() {
             safetyAckChecked: safetyAck,
             abortSelected,
             pending: applying || planning,
+            hunkSelectionDirty,
         };
         if (projectId === null || plan === null || !canApply(gate)) {
             return;
@@ -504,8 +426,6 @@ export function RecoveryPage() {
         setNotice(null);
         setStalePlan(false);
         try {
-            // The request is bound to the previewed plan: the backend refuses it
-            // when the plan changed after review instead of trusting stale data.
             const requestDto = buildApplyRequest(
                 direction,
                 scope,
@@ -516,23 +436,18 @@ export function RecoveryPage() {
                 hunkSelectionFromPlan(plan),
             );
             const result = await ipc.recoveryApply(id, requestDto);
-            // The write is bound to the project it was started for. When the
-            // selection moved on meanwhile, the outcome is not attached to the
-            // new project; the operation, if it happened, is in that project's
-            // journal and is visible after a refresh.
             if (applyRequestRef.current !== request || projectIdRef.current !== id) {
                 return;
             }
             setOutcome(result);
 
             if (isStalePlanOutcome(result)) {
-                // The reviewed plan is gone; clearing it forces a fresh preview
-                // instead of letting the user retry the same stale request.
                 setPlan(null);
                 setResolutions({});
                 setSafetyAck(false);
                 setConfirmChecked(false);
                 setSelectedPath(null);
+                setSelectedPaths(new Set());
                 setStalePlan(true);
             }
 
@@ -590,8 +505,20 @@ export function RecoveryPage() {
         setConfirmChecked(false);
     };
 
+    const planHunkSelection = useMemo(() => hunkSelectionFromPlan(plan), [plan]);
+    const hunkSelectionDirty =
+        plan !== null && !sameHunkSelection(planHunkSelection, hunkSelection);
+
+    const filteredPlanFiles = useMemo(() => {
+        if (plan === null) return [];
+        const q = fileSearch.trim().toLowerCase();
+        if (q === '') return plan.files;
+        return plan.files.filter((f) => f.path.toLowerCase().includes(q));
+    }, [plan, fileSearch]);
+
     const selectedFile =
         plan?.files.find((file) => file.path === selectedPath) ?? plan?.files[0] ?? null;
+
     const previewDisabled =
         projectId === null ||
         planning ||
@@ -599,18 +526,10 @@ export function RecoveryPage() {
         (treeScope === null && !isScopeReady(scope)) ||
         projectLoading ||
         projectsLoading;
-    /**
-     * Whether the registry failed without any list to show.
-     *
-     * Such a failure is reported instead of the empty state, so a failed read
-     * can never masquerade as an empty registry.
-     */
+
     const projectsUnavailable = projectsError !== null && projects.length === 0;
-    /** Whether the journal failed before any payload for this project arrived. */
     const projectUnavailable = projectError !== null && bundleView === null;
-    const planHunkSelection = useMemo(() => hunkSelectionFromPlan(plan), [plan]);
-    const hunkSelectionDirty =
-        plan !== null && !sameHunkSelection(planHunkSelection, hunkSelection);
+
     const applyDisabled = !canApply({
         hasPlan: plan !== null,
         confirmChecked,
@@ -621,24 +540,66 @@ export function RecoveryPage() {
         hunkSelectionDirty,
     });
 
+    const diffFiles = useMemo(() => {
+        if (plan === null) return [];
+        const paths = selectedPaths.size > 0 ? selectedPaths : (selectedPath ? new Set([selectedPath]) : new Set<string>());
+        return planFilesToDiffFiles(plan.files, paths);
+    }, [plan, selectedPaths, selectedPath]);
+
+    const diffHasMergeHunks = useMemo(() => {
+        if (plan === null) return false;
+        const paths = selectedPaths.size > 0 ? selectedPaths : (selectedPath ? new Set([selectedPath]) : new Set<string>());
+        return plan.files.some((f) => (paths.size === 0 || paths.has(f.path)) && f.merge !== null && f.merge.hunks.length > 0);
+    }, [plan, selectedPaths, selectedPath]);
+
+    const diffSelectedHunkIds = useMemo(() => {
+        if (plan === null || !diffHasMergeHunks) return [];
+        return hunkSelectionToIds(plan.files, hunkSelection, planHunkSelection);
+    }, [plan, hunkSelection, planHunkSelection, diffHasMergeHunks]);
+
+    const handleDiffHunkSelectionChange = (ids: readonly string[]) => {
+        if (plan === null) return;
+        setHunkSelection((previous) => idsToHunkSelection(ids, plan.files, previous, planHunkSelection));
+    };
+
+    const handleFileSelect = (path: string, multi: boolean) => {
+        setSelectedPath(path);
+        setSelectedPaths((prev) => {
+            if (!multi) return new Set([path]);
+            const next = new Set(prev);
+            if (next.has(path)) {
+                next.delete(path);
+            } else {
+                next.add(path);
+            }
+            if (next.size === 0) next.add(path);
+            return next;
+        });
+    };
+
+    const selectedProjectName = projects.find((p) => p.id === projectId)?.name ?? '—';
+
     return (
         <section className="recovery" aria-labelledby="recovery-title">
-            <span className="section__eyebrow">{t('recovery.eyebrow')}</span>
-            <h1 className="section__title" id="recovery-title">
-                {t('sections.recovery.title')}
-            </h1>
-            <p className="section__description">{t('sections.recovery.description')}</p>
-            <Link
-                className="recovery-button recovery-button--ghost"
-                to="/improvement"
-                state={
-                    projectId !== null
-                        ? { projectId, mode: 'direct', scope: { kind: 'project', value: '' } }
-                        : undefined
+            <PageHeader
+                eyebrow={t('recovery.eyebrow')}
+                title={t('sections.recovery.title')}
+                description={t('sections.recovery.description')}
+                id="recovery-title"
+                actions={
+                    <Link
+                        className="recovery-button recovery-button--ghost"
+                        to="/improvement"
+                        state={
+                            projectId !== null
+                                ? { projectId, mode: 'direct', scope: { kind: 'project', value: '' } }
+                                : undefined
+                        }
+                    >
+                        {t('improvement.openLink')}
+                    </Link>
                 }
-            >
-                {t('improvement.openLink')}
-            </Link>
+            />
 
             {!isTauriRuntime() && (
                 <p className="recovery-note" role="note">
@@ -707,9 +668,11 @@ export function RecoveryPage() {
             )}
 
             {projectsLoading && projects.length === 0 ? (
-                <p className="recovery-empty" role="status">
-                    {t('recovery.loadingProjects')}
-                </p>
+                <div className="recovery-loading-state" role="status">
+                    <Skeleton variant="rect" height={48} />
+                    <Skeleton variant="text" lines={2} />
+                    <p className="recovery-empty">{t('recovery.loadingProjects')}</p>
+                </div>
             ) : projectsUnavailable ? null : projects.length === 0 ? (
                 <div className="recovery-empty-card">
                     <p role="status">{t('recovery.noProjects')}</p>
@@ -731,10 +694,43 @@ export function RecoveryPage() {
                         }}
                         aria-labelledby="recovery-controls-title"
                     >
-                        <h2 className="recovery-panel__title" id="recovery-controls-title">
-                            {t('recovery.controlsTitle')}
-                        </h2>
-                        <p className="recovery-panel__hint">{t('recovery.controlsHint')}</p>
+                        <div className="recovery-controls__head">
+                            <div>
+                                <h2 className="recovery-panel__title" id="recovery-controls-title">
+                                    {t('recovery.controlsTitle')}
+                                </h2>
+                                <p className="recovery-panel__hint">{t('recovery.controlsHint')}</p>
+                            </div>
+                            <div className="recovery-actions">
+                                <button
+                                    type="submit"
+                                    className="recovery-button recovery-button--primary"
+                                    disabled={previewDisabled}
+                                    aria-busy={planning}
+                                >
+                                    {planning ? t('recovery.previewing') : t('recovery.preview')}
+                                </button>
+                                <button
+                                    type="button"
+                                    className="recovery-button"
+                                    disabled={projectLoading || projectsLoading}
+                                    aria-busy={projectLoading || projectsLoading}
+                                    onClick={() => {
+                                        void loadProjects();
+                                        if (projectId !== null) {
+                                            void loadProjectBundle(projectId);
+                                        }
+                                    }}
+                                >
+                                    {t('recovery.refresh')}
+                                </button>
+                                {(projectLoading || projectsLoading) && (
+                                    <span className="recovery-loading" role="status">
+                                        {t('recovery.loading')}
+                                    </span>
+                                )}
+                            </div>
+                        </div>
 
                         <div className="recovery-controls__grid">
                             <label className="recovery-field">
@@ -772,9 +768,7 @@ export function RecoveryPage() {
                                     <span>{t('recovery.scopeAgent')}</span>
                                     <select
                                         value={scopeValue}
-                                        onChange={(event) =>
-                                            handleScopeValueChange(event.target.value)
-                                        }
+                                        onChange={(event) => handleScopeValueChange(event.target.value)}
                                     >
                                         <option value="">{t('recovery.agentPlaceholder')}</option>
                                         {agents.map((agent) => (
@@ -791,9 +785,7 @@ export function RecoveryPage() {
                                     <span>{t('recovery.scopeSession')}</span>
                                     <select
                                         value={scopeValue}
-                                        onChange={(event) =>
-                                            handleScopeValueChange(event.target.value)
-                                        }
+                                        onChange={(event) => handleScopeValueChange(event.target.value)}
                                     >
                                         <option value="">{t('recovery.sessionPlaceholder')}</option>
                                         {sessions.map((session) => (
@@ -810,9 +802,7 @@ export function RecoveryPage() {
                                     <span>{t('recovery.sessionTreeLabel')}</span>
                                     <select
                                         value={scopeValue}
-                                        onChange={(event) =>
-                                            handleScopeValueChange(event.target.value)
-                                        }
+                                        onChange={(event) => handleScopeValueChange(event.target.value)}
                                     >
                                         <option value="">{t('recovery.sessionPlaceholder')}</option>
                                         {sessions.map((session) => (
@@ -831,9 +821,7 @@ export function RecoveryPage() {
                                         type="text"
                                         value={scopeValue}
                                         placeholder={t('recovery.taskRefPlaceholder')}
-                                        onChange={(event) =>
-                                            handleScopeValueChange(event.target.value)
-                                        }
+                                        onChange={(event) => handleScopeValueChange(event.target.value)}
                                     />
                                 </label>
                             )}
@@ -845,9 +833,7 @@ export function RecoveryPage() {
                                         type="text"
                                         value={scopeValue}
                                         placeholder={t('recovery.filePlaceholder')}
-                                        onChange={(event) =>
-                                            handleScopeValueChange(event.target.value)
-                                        }
+                                        onChange={(event) => handleScopeValueChange(event.target.value)}
                                     />
                                 </label>
                             )}
@@ -860,9 +846,7 @@ export function RecoveryPage() {
                                         inputMode="numeric"
                                         value={scopeValue}
                                         placeholder={t('recovery.operationPlaceholder')}
-                                        onChange={(event) =>
-                                            handleScopeValueChange(event.target.value)
-                                        }
+                                        onChange={(event) => handleScopeValueChange(event.target.value)}
                                     />
                                 </label>
                             )}
@@ -874,9 +858,7 @@ export function RecoveryPage() {
                                         <label
                                             key={value}
                                             className={`recovery-toggle__option${
-                                                direction === value
-                                                    ? ' recovery-toggle__option--active'
-                                                    : ''
+                                                direction === value ? ' recovery-toggle__option--active' : ''
                                             }`}
                                         >
                                             <input
@@ -887,11 +869,7 @@ export function RecoveryPage() {
                                                 onChange={() => handleDirectionChange(value)}
                                             />
                                             <span>
-                                                {t(
-                                                    value === 'undo'
-                                                        ? 'recovery.directionUndo'
-                                                        : 'recovery.directionRedo',
-                                                )}
+                                                {t(value === 'undo' ? 'recovery.directionUndo' : 'recovery.directionRedo')}
                                             </span>
                                         </label>
                                     ))}
@@ -899,63 +877,49 @@ export function RecoveryPage() {
                             </fieldset>
                         </div>
 
-                        <RecoveryTree
-                            projectId={projectId}
-                            disabled={planning || applying}
-                            onSelectionChange={handleTreeSelection}
-                        />
-
-                        {scopeKind === 'agent' &&
-                            agents.length === 0 &&
-                            !projectLoading &&
-                            projectError === null && (
-                                <p className="recovery-panel__hint">{t('recovery.noAgents')}</p>
-                            )}
-                        {scopeKind === 'session' &&
-                            sessions.length === 0 &&
-                            !projectLoading &&
-                            projectError === null && (
-                                <p className="recovery-panel__hint">{t('recovery.noSessions')}</p>
-                            )}
-                        {scopeKind === 'sessionTree' &&
-                            sessions.length === 0 &&
-                            !projectLoading &&
-                            projectError === null && (
-                                <p className="recovery-panel__hint">{t('recovery.noSessions')}</p>
-                            )}
-
-                        <div className="recovery-actions">
-                            <button
-                                type="submit"
-                                className="recovery-button recovery-button--primary"
-                                disabled={previewDisabled}
-                                aria-busy={planning}
-                            >
-                                {planning ? t('recovery.previewing') : t('recovery.preview')}
-                            </button>
+                        <div className="recovery-hierarchy-wrap">
                             <button
                                 type="button"
-                                className="recovery-button"
-                                disabled={projectLoading || projectsLoading}
-                                aria-busy={projectLoading || projectsLoading}
-                                onClick={() => {
-                                    // The registry is re-read with the journal: a
-                                    // project registered elsewhere must show up
-                                    // here without leaving the screen.
-                                    void loadProjects();
-                                    if (projectId !== null) {
-                                        void loadProjectBundle(projectId);
-                                    }
-                                }}
+                                className="recovery-hierarchy-toggle"
+                                onClick={() => setHierarchyCollapsed((v) => !v)}
+                                aria-expanded={!hierarchyCollapsed}
                             >
-                                {t('recovery.refresh')}
+                                {hierarchyCollapsed ? <IconChevronRight size={14} /> : <IconChevronDown size={14} />}
+                                <span>{t('recovery.treeTitle')}</span>
                             </button>
-                            {(projectLoading || projectsLoading) && (
-                                <span className="recovery-loading" role="status">
-                                    {t('recovery.loading')}
-                                </span>
+                            {!hierarchyCollapsed && (
+                                <div className="recovery-hierarchy-panel">
+                                    <nav className="recovery-breadcrumb" aria-label={t('recovery.breadcrumbLabel')}>
+                                        <span className="recovery-breadcrumb__item">{selectedProjectName}</span>
+                                        <span className="recovery-breadcrumb__sep" aria-hidden="true">/</span>
+                                        <span className="recovery-breadcrumb__item">{t(SCOPE_LABEL[scopeKind])}</span>
+                                        {treeScope !== null && (
+                                            <>
+                                                <span className="recovery-breadcrumb__sep" aria-hidden="true">/</span>
+                                                <span className="recovery-breadcrumb__item recovery-breadcrumb__item--active">
+                                                    {t('recovery.treeSelected')}
+                                                </span>
+                                            </>
+                                        )}
+                                    </nav>
+                                    <RecoveryTree
+                                        projectId={projectId}
+                                        disabled={planning || applying}
+                                        onSelectionChange={handleTreeSelection}
+                                    />
+                                </div>
                             )}
                         </div>
+
+                        {scopeKind === 'agent' && agents.length === 0 && !projectLoading && projectError === null && (
+                            <p className="recovery-panel__hint">{t('recovery.noAgents')}</p>
+                        )}
+                        {scopeKind === 'session' && sessions.length === 0 && !projectLoading && projectError === null && (
+                            <p className="recovery-panel__hint">{t('recovery.noSessions')}</p>
+                        )}
+                        {scopeKind === 'sessionTree' && sessions.length === 0 && !projectLoading && projectError === null && (
+                            <p className="recovery-panel__hint">{t('recovery.noSessions')}</p>
+                        )}
                     </form>
 
                     {projectError !== null && (
@@ -986,9 +950,7 @@ export function RecoveryPage() {
                                 </h2>
                                 <span
                                     className={`recovery-badge ${
-                                        status.lockHeld
-                                            ? 'recovery-badge--conflict'
-                                            : 'recovery-badge--idempotent'
+                                        status.lockHeld ? 'recovery-badge--conflict' : 'recovery-badge--idempotent'
                                     }`}
                                 >
                                     {status.lockHeld ? t('recovery.lockHeld') : t('recovery.lockFree')}
@@ -996,38 +958,47 @@ export function RecoveryPage() {
                             </div>
                             {status.lockHeld && status.lockHolderPid !== null && (
                                 <p className="recovery-panel__hint">
-                                    {`${t('recovery.lockHolder')}: pid ${status.lockHolderPid} · ${t(
-                                        'recovery.lockHeldFor',
-                                    )} ${formatLockAge(status.lockHolderAgeMs)}`}
+                                    {`${t('recovery.lockHolder')}: pid ${status.lockHolderPid} · ${t('recovery.lockHeldFor')} ${formatLockAge(status.lockHolderAgeMs)}`}
                                 </p>
                             )}
                             {status.lockHeld && status.lockHolderPid === null && (
-                                <p className="recovery-panel__hint">
-                                    {t('recovery.lockHolderUnknown')}
-                                </p>
+                                <p className="recovery-panel__hint">{t('recovery.lockHolderUnknown')}</p>
                             )}
                             {lockHint !== null && (
                                 <p className="recovery-panel__hint" role="status">
                                     {t(lockHint)}
                                 </p>
                             )}
-                            <dl className="recovery-status">
-                                {(
-                                    [
-                                        ['recovery.statusPlanned', status.planned],
-                                        ['recovery.statusApplying', status.applying],
-                                        ['recovery.statusApplied', status.applied],
-                                        ['recovery.statusFailed', status.failed],
-                                        ['recovery.statusRolledBack', status.rolledBack],
-                                        ['recovery.statusTotal', status.total],
-                                    ] as const
-                                ).map(([key, value]) => (
-                                    <div key={key} className="recovery-status__item">
-                                        <dt>{t(key)}</dt>
-                                        <dd>{value}</dd>
-                                    </div>
-                                ))}
-                            </dl>
+                            <div className="recovery-status-grid">
+                                <dl className="recovery-status">
+                                    {(
+                                        [
+                                            ['recovery.statusPlanned', status.planned],
+                                            ['recovery.statusApplying', status.applying],
+                                            ['recovery.statusApplied', status.applied],
+                                            ['recovery.statusFailed', status.failed],
+                                            ['recovery.statusRolledBack', status.rolledBack],
+                                            ['recovery.statusTotal', status.total],
+                                        ] as const
+                                    ).map(([key, value]) => (
+                                        <div key={key} className="recovery-status__item">
+                                            <dt>{t(key)}</dt>
+                                            <dd>{value}</dd>
+                                        </div>
+                                    ))}
+                                </dl>
+                                <div className="recovery-health">
+                                    <HealthBar
+                                        label={t('recovery.statusApplied')}
+                                        value={status.total > 0 ? status.applied / status.total : null}
+                                    />
+                                    {status.latestChangeSetId !== null && (
+                                        <p className="recovery-panel__hint">
+                                            {t('recovery.planChangeSets')}: #{status.latestChangeSetId}
+                                        </p>
+                                    )}
+                                </div>
+                            </div>
                         </section>
                     )}
 
@@ -1039,19 +1010,12 @@ export function RecoveryPage() {
                                 </h2>
                                 <div className="review-actions">
                                     <span className="recovery-badge">
-                                        {t(
-                                            plan.direction === 'undo'
-                                                ? 'recovery.directionUndo'
-                                                : 'recovery.directionRedo',
-                                        )}
+                                        {t(plan.direction === 'undo' ? 'recovery.directionUndo' : 'recovery.directionRedo')}
                                     </span>
                                     {plan.changeSetIds.length > 0 && (
                                         <Link
                                             className="recovery-button recovery-button--ghost"
-                                            to={reviewTargetForChangeSet(
-                                                plan.projectId,
-                                                plan.changeSetIds[0]!,
-                                            )}
+                                            to={reviewTargetForChangeSet(plan.projectId, plan.changeSetIds[0]!)}
                                         >
                                             {t('recovery.reviewPlan')}
                                         </Link>
@@ -1086,9 +1050,7 @@ export function RecoveryPage() {
                                     <dt>{t('recovery.scopeResolved')}</dt>
                                     <dd className="recovery-mono">
                                         {plan.resolvedScope.kind}
-                                        {plan.resolvedScope.value !== null
-                                            ? `: ${plan.resolvedScope.value}`
-                                            : ''}
+                                        {plan.resolvedScope.value !== null ? `: ${plan.resolvedScope.value}` : ''}
                                     </dd>
                                 </div>
                             </dl>
@@ -1096,100 +1058,80 @@ export function RecoveryPage() {
                             {plan.files.length === 0 ? (
                                 <div className="recovery-empty-card">
                                     <p>{t('recovery.planEmpty')}</p>
-                                    <p className="recovery-panel__hint">
-                                        {t('recovery.planEmptyHint')}
-                                    </p>
+                                    <p className="recovery-panel__hint">{t('recovery.planEmptyHint')}</p>
                                 </div>
                             ) : (
-                                <div className="recovery-plan-grid">
-                                    <div>
-                                        <h3 className="recovery-subtitle">
-                                            {t('recovery.filesTitle')}
-                                        </h3>
+                                <div className="recovery-plan-layout">
+                                    <div className="recovery-plan-files">
+                                        <div className="recovery-plan-files__head">
+                                            <h3 className="recovery-subtitle">{t('recovery.filesTitle')}</h3>
+                                            <label className="recovery-file-search">
+                                                <IconSearch size={14} />
+                                                <input
+                                                    type="search"
+                                                    value={fileSearch}
+                                                    placeholder={t('recovery.treeSearchPlaceholder')}
+                                                    aria-label={t('recovery.treeSearchPlaceholder')}
+                                                    onChange={(e) => setFileSearch(e.target.value)}
+                                                />
+                                            </label>
+                                        </div>
                                         <ul className="recovery-file-list">
-                                            {plan.files.map((file) => {
-                                                const selected =
-                                                    selectedFile?.path === file.path;
-                                                // Formatting lives in the model helper;
-                                                // the component only picks the locale text.
-                                                const targetMode = formatTargetMode(
-                                                    file.targetMode,
-                                                );
-                                                // A mode is shown only where the apply
-                                                // step writes permission bits: restore
-                                                // rows that are not already at target.
+                                            {filteredPlanFiles.map((file) => {
+                                                const selected = selectedFile?.path === file.path;
+                                                const multiSelected = selectedPaths.has(file.path);
+                                                const targetMode = formatTargetMode(file.targetMode);
                                                 const modeBadge =
-                                                    appliesTargetMode(
-                                                        file.action,
-                                                        file.isIdempotent,
-                                                    ) && targetMode.kind !== 'none'
+                                                    appliesTargetMode(file.action, file.isIdempotent) && targetMode.kind !== 'none'
                                                         ? targetMode.kind === 'legacy'
-                                                            ? {
-                                                                  label: t(
-                                                                      'recovery.modeLegacy',
-                                                                  ),
-                                                                  hint: t(
-                                                                      'recovery.modeLegacyHint',
-                                                                  ),
-                                                              }
-                                                            : {
-                                                                  label: targetMode.text,
-                                                                  hint: t('recovery.modeHint'),
-                                                              }
+                                                            ? { label: t('recovery.modeLegacy'), hint: t('recovery.modeLegacyHint') }
+                                                            : { label: targetMode.text, hint: t('recovery.modeHint') }
                                                         : null;
                                                 return (
                                                     <li key={file.path}>
-                                                        <button
-                                                            type="button"
-                                                            className={`recovery-file${
-                                                                selected
-                                                                    ? ' recovery-file--selected'
-                                                                    : ''
-                                                            }`}
-                                                            aria-pressed={selected}
-                                                            aria-controls="recovery-diff-panel"
-                                                            onClick={() =>
-                                                                setSelectedPath(file.path)
-                                                            }
-                                                        >
-                                                            <span className="recovery-file__path">
-                                                                {file.path}
-                                                            </span>
-                                                            <span
-                                                                className={`recovery-badge recovery-badge--${statusClass(
-                                                                    file.action,
-                                                                )}`}
+                                                        <div className={`recovery-file-row${selected ? ' recovery-file-row--selected' : ''}`}>
+                                                            <input
+                                                                type="checkbox"
+                                                                className="recovery-file-row__check"
+                                                                checked={multiSelected}
+                                                                aria-label={file.path}
+                                                                onChange={() => handleFileSelect(file.path, true)}
+                                                            />
+                                                            <button
+                                                                type="button"
+                                                                className={`recovery-file${selected ? ' recovery-file--selected' : ''}`}
+                                                                aria-pressed={selected}
+                                                                aria-controls="recovery-diff-panel"
+                                                                onClick={() => handleFileSelect(file.path, false)}
                                                             >
-                                                                {t(ACTION_LABEL[file.action])}
-                                                            </span>
-                                                            {modeBadge !== null && (
-                                                                <span
-                                                                    className="recovery-badge recovery-badge--mode"
-                                                                    title={modeBadge.hint}
-                                                                    aria-label={`${t(
-                                                                        'recovery.modeLabel',
-                                                                    )}: ${modeBadge.label}`}
-                                                                >
-                                                                    {modeBadge.label}
+                                                                <span className="recovery-file__path">{file.path}</span>
+                                                                <span className={`recovery-badge recovery-badge--${statusClass(file.action)}`}>
+                                                                    {t(ACTION_LABEL[file.action])}
                                                                 </span>
-                                                            )}
-                                                            {file.isIdempotent && (
-                                                                <span className="recovery-badge recovery-badge--idempotent">
-                                                                    {t('recovery.fileIdempotent')}
-                                                                </span>
-                                                            )}
-                                                            {file.hasConflict && (
-                                                                <span className="recovery-badge recovery-badge--conflict">
-                                                                    {t('recovery.fileConflict')}
-                                                                </span>
-                                                            )}
-                                                        </button>
-                                                        {file.hasConflict &&
-                                                            file.conflictReason !== null && (
-                                                                <p className="recovery-file__reason">
-                                                                    {file.conflictReason}
-                                                                </p>
-                                                            )}
+                                                                {modeBadge !== null && (
+                                                                    <span
+                                                                        className="recovery-badge recovery-badge--mode"
+                                                                        title={modeBadge.hint}
+                                                                        aria-label={`${t('recovery.modeLabel')}: ${modeBadge.label}`}
+                                                                    >
+                                                                        {modeBadge.label}
+                                                                    </span>
+                                                                )}
+                                                                {file.isIdempotent && (
+                                                                    <span className="recovery-badge recovery-badge--idempotent">
+                                                                        {t('recovery.fileIdempotent')}
+                                                                    </span>
+                                                                )}
+                                                                {file.hasConflict && (
+                                                                    <span className="recovery-badge recovery-badge--conflict">
+                                                                        {t('recovery.fileConflict')}
+                                                                    </span>
+                                                                )}
+                                                            </button>
+                                                        </div>
+                                                        {file.hasConflict && file.conflictReason !== null && (
+                                                            <p className="recovery-file__reason">{file.conflictReason}</p>
+                                                        )}
                                                     </li>
                                                 );
                                             })}
@@ -1197,146 +1139,78 @@ export function RecoveryPage() {
                                     </div>
 
                                     <div className="recovery-diff-panel" id="recovery-diff-panel">
-                                        <h3 className="recovery-subtitle">
-                                            {t('recovery.diffTitle')}
-                                        </h3>
-                                        {selectedFile !== null ? (
-                                            <>
+                                        <div className="recovery-diff-panel__head">
+                                            <h3 className="recovery-subtitle">{t('recovery.diffTitle')}</h3>
+                                            {selectedFile !== null && (
                                                 <p className="recovery-panel__hint">
                                                     {t('recovery.selectedFile')}:{' '}
-                                                    <span className="recovery-mono">
-                                                        {selectedFile.path}
-                                                    </span>
+                                                    <span className="recovery-mono">{selectedFile.path}</span>
                                                 </p>
-                                                {selectedFile.diffPreview.trim() !== '' ? (
-                                                    <pre
-                                                        className="recovery-diff"
-                                                        tabIndex={0}
-                                                        aria-label={t('recovery.diffTitle')}
-                                                    >
-                                                        {parseDiffPreview(
-                                                            selectedFile.diffPreview,
-                                                        ).map((line, index) => (
-                                                            <span
-                                                                key={`${index}-${line.kind}`}
-                                                                className={`recovery-diff__line recovery-diff__line--${line.kind}`}
-                                                            >
-                                                                <span
-                                                                    className="recovery-diff__number"
-                                                                    aria-hidden="true"
-                                                                >
-                                                                    {index + 1}
-                                                                </span>
-                                                                {line.text}
-                                                                {'\n'}
-                                                            </span>
-                                                        ))}
-                                                    </pre>
-                                                ) : (
-                                                    <p className="recovery-empty">
-                                                        {t('recovery.fileNoPreview')}
-                                                    </p>
-                                                )}
-                                                {selectedFile.merge !== null &&
-                                                    selectedFile.merge.hunks.length > 0 && (
-                                                        <div className="recovery-hunks">
-                                                            <h4 className="recovery-subtitle">
-                                                                {t('recovery.hunksTitle')}
-                                                            </h4>
-                                                            <p className="recovery-panel__hint">
-                                                                {t('recovery.hunksWarning')}
+                                            )}
+                                        </div>
+                                        {selectedFile !== null ? (
+                                            <>
+                                                <DiffView
+                                                    files={diffFiles}
+                                                    viewMode={diffViewMode}
+                                                    onViewModeChange={setDiffViewMode}
+                                                    selectedHunkIds={diffSelectedHunkIds}
+                                                    onHunkSelectionChange={diffHasMergeHunks ? handleDiffHunkSelectionChange : undefined}
+                                                    conflictReason={selectedFile.conflictReason}
+                                                    previewState={direction === 'undo' ? 'before' : 'after'}
+                                                />
+                                                {selectedFile.merge !== null && selectedFile.merge.hunks.length > 0 && (
+                                                    <div className="recovery-hunks">
+                                                        <h4 className="recovery-subtitle">{t('recovery.hunksTitle')}</h4>
+                                                        <p className="recovery-panel__hint">{t('recovery.hunksWarning')}</p>
+                                                        <ul className="recovery-hunk-list">
+                                                            {selectedFile.merge.hunks.map((hunk) => {
+                                                                const checked = (
+                                                                    hunkSelection[selectedFile.path] ??
+                                                                    planHunkSelection[selectedFile.path] ??
+                                                                    []
+                                                                ).includes(hunk.index);
+                                                                return (
+                                                                    <li
+                                                                        key={hunk.index}
+                                                                        className={`recovery-hunk${hunk.safe ? '' : ' recovery-hunk--unsafe'}`}
+                                                                    >
+                                                                        <label className="recovery-check">
+                                                                            <input
+                                                                                type="checkbox"
+                                                                                checked={hunk.safe && checked}
+                                                                                disabled={!hunk.safe}
+                                                                                onChange={() => toggleHunk(selectedFile.path, hunk.index)}
+                                                                            />
+                                                                            <span className="recovery-mono">{hunk.header}</span>
+                                                                        </label>
+                                                                        {!hunk.safe && (
+                                                                            <p className="recovery-file__reason">
+                                                                                {hunk.reason ?? t('recovery.hunkUnsafe')}
+                                                                            </p>
+                                                                        )}
+                                                                    </li>
+                                                                );
+                                                            })}
+                                                        </ul>
+                                                        {hunkSelectionDirty && (
+                                                            <p className="recovery-panel__hint" role="status">
+                                                                {t('recovery.hunksDirty')}
                                                             </p>
-                                                            <ul className="recovery-hunk-list">
-                                                                {selectedFile.merge.hunks.map(
-                                                                    (hunk) => {
-                                                                        const checked = (
-                                                                            hunkSelection[
-                                                                                selectedFile.path
-                                                                            ] ??
-                                                                            planHunkSelection[
-                                                                                selectedFile.path
-                                                                            ] ??
-                                                                            []
-                                                                        ).includes(hunk.index);
-                                                                        return (
-                                                                            <li
-                                                                                key={hunk.index}
-                                                                                className={`recovery-hunk${
-                                                                                    hunk.safe
-                                                                                        ? ''
-                                                                                        : ' recovery-hunk--unsafe'
-                                                                                }`}
-                                                                            >
-                                                                                <label className="recovery-check">
-                                                                                    <input
-                                                                                        type="checkbox"
-                                                                                        checked={
-                                                                                            hunk.safe &&
-                                                                                            checked
-                                                                                        }
-                                                                                        disabled={
-                                                                                            !hunk.safe
-                                                                                        }
-                                                                                        onChange={() =>
-                                                                                            toggleHunk(
-                                                                                                selectedFile.path,
-                                                                                                hunk.index,
-                                                                                            )
-                                                                                        }
-                                                                                    />
-                                                                                    <span className="recovery-mono">
-                                                                                        {
-                                                                                            hunk.header
-                                                                                        }
-                                                                                    </span>
-                                                                                </label>
-                                                                                <pre className="recovery-hunk__diff">
-                                                                                    {hunk.diff}
-                                                                                </pre>
-                                                                                {!hunk.safe && (
-                                                                                    <p className="recovery-file__reason">
-                                                                                        {hunk.reason ??
-                                                                                            t(
-                                                                                                'recovery.hunkUnsafe',
-                                                                                            )}
-                                                                                    </p>
-                                                                                )}
-                                                                            </li>
-                                                                        );
-                                                                    },
-                                                                )}
-                                                            </ul>
-                                                            {hunkSelectionDirty && (
-                                                                <p
-                                                                    className="recovery-panel__hint"
-                                                                    role="status"
-                                                                >
-                                                                    {t('recovery.hunksDirty')}
-                                                                </p>
-                                                            )}
-                                                            <button
-                                                                type="button"
-                                                                className="recovery-button recovery-button--ghost"
-                                                                onClick={() =>
-                                                                    void handlePreview(
-                                                                        hunkSelection,
-                                                                    )
-                                                                }
-                                                                disabled={
-                                                                    projectId === null ||
-                                                                    planning ||
-                                                                    applying
-                                                                }
-                                                            >
-                                                                {t('recovery.hunksPreview')}
-                                                            </button>
-                                                        </div>
-                                                    )}
+                                                        )}
+                                                        <button
+                                                            type="button"
+                                                            className="recovery-button recovery-button--ghost"
+                                                            onClick={() => void handlePreview(hunkSelection)}
+                                                            disabled={projectId === null || planning || applying}
+                                                        >
+                                                            {t('recovery.hunksPreview')}
+                                                        </button>
+                                                    </div>
+                                                )}
                                             </>
                                         ) : (
-                                            <p className="recovery-empty">
-                                                {t('recovery.selectFileHint')}
-                                            </p>
+                                            <p className="recovery-empty">{t('recovery.selectFileHint')}</p>
                                         )}
                                     </div>
                                 </div>
@@ -1344,30 +1218,20 @@ export function RecoveryPage() {
 
                             {plan.conflicts.length > 0 && (
                                 <div className="recovery-conflicts">
-                                    <h3 className="recovery-subtitle">
-                                        {t('recovery.conflictsTitle')}
-                                    </h3>
-                                    <p className="recovery-panel__hint">
-                                        {t('recovery.conflictsHint')}
-                                    </p>
+                                    <h3 className="recovery-subtitle">{t('recovery.conflictsTitle')}</h3>
+                                    <p className="recovery-panel__hint">{t('recovery.conflictsHint')}</p>
                                     {plan.conflicts.map((conflict, index) => (
                                         <ConflictField
                                             key={conflict.path}
                                             conflict={conflict}
                                             index={index}
-                                            resolution={
-                                                resolutions[conflict.path] ?? 'keep_current'
-                                            }
-                                            onChange={(resolution) =>
-                                                handleResolutionChange(conflict.path, resolution)
-                                            }
+                                            resolution={resolutions[conflict.path] ?? 'keep_current'}
+                                            onChange={(resolution) => handleResolutionChange(conflict.path, resolution)}
                                         />
                                     ))}
                                     {restoreAnyway && (
                                         <>
-                                            <p className="recovery-panel__hint">
-                                                {t('recovery.conflictsGlobalHint')}
-                                            </p>
+                                            <p className="recovery-panel__hint">{t('recovery.conflictsGlobalHint')}</p>
                                             <label className="recovery-check">
                                                 <input
                                                     type="checkbox"
@@ -1389,9 +1253,7 @@ export function RecoveryPage() {
                                     <input
                                         type="checkbox"
                                         checked={confirmChecked}
-                                        onChange={(event) =>
-                                            setConfirmChecked(event.target.checked)
-                                        }
+                                        onChange={(event) => setConfirmChecked(event.target.checked)}
                                     />
                                     <span>{t('recovery.confirmApply')}</span>
                                 </label>
@@ -1407,9 +1269,7 @@ export function RecoveryPage() {
                                     </button>
                                     {applyDisabled && (
                                         <span className="recovery-panel__hint">
-                                            {abortSelected
-                                                ? t('recovery.abortSelectedHint')
-                                                : t('recovery.applyDisabledHint')}
+                                            {abortSelected ? t('recovery.abortSelectedHint') : t('recovery.applyDisabledHint')}
                                         </span>
                                     )}
                                 </div>
@@ -1423,11 +1283,7 @@ export function RecoveryPage() {
                                 <h2 className="recovery-panel__title" id="recovery-outcome-title">
                                     {t('recovery.outcomeTitle')}
                                 </h2>
-                                <span
-                                    className={`recovery-badge recovery-badge--${statusClass(
-                                        outcome.result,
-                                    )}`}
-                                >
+                                <span className={`recovery-badge recovery-badge--${statusClass(outcome.result)}`}>
                                     {t(APPLY_RESULT_LABEL[outcome.result])}
                                 </span>
                             </div>
@@ -1438,9 +1294,7 @@ export function RecoveryPage() {
                                 </div>
                                 <div>
                                     <dt>{t('recovery.outcomeOperation')}</dt>
-                                    <dd className="recovery-mono">
-                                        {outcome.operationId ?? t('recovery.outcomeNoOperation')}
-                                    </dd>
+                                    <dd className="recovery-mono">{outcome.operationId ?? t('recovery.outcomeNoOperation')}</dd>
                                 </div>
                                 {outcome.message !== '' && (
                                     <div>
@@ -1451,60 +1305,35 @@ export function RecoveryPage() {
                             </dl>
                             <h3 className="recovery-subtitle">{t('recovery.filesTitle')}</h3>
                             {Object.keys(outcome.fileResults).length === 0 ? (
-                                <p className="recovery-panel__hint">
-                                    {t('recovery.outcomeNoFiles')}
-                                </p>
+                                <p className="recovery-panel__hint">{t('recovery.outcomeNoFiles')}</p>
                             ) : (
                                 <ul className="recovery-result-list">
                                     {Object.entries(outcome.fileResults).map(([path, result]) => {
-                                        const recorded =
-                                            outcome.conflicts.find(
-                                                (conflict) => conflict.path === path,
-                                            )?.reason ?? null;
-                                        const reason =
-                                            recorded ??
-                                            (result === 'skipped'
-                                                ? t('recovery.outcomeSkippedHint')
-                                                : null);
+                                        const recorded = outcome.conflicts.find((conflict) => conflict.path === path)?.reason ?? null;
+                                        const reason = recorded ?? (result === 'skipped' ? t('recovery.outcomeSkippedHint') : null);
                                         return (
                                             <li key={path}>
                                                 <span className="recovery-mono">{path}</span>
-                                                <span
-                                                    className={`recovery-badge recovery-badge--${statusClass(
-                                                        result,
-                                                    )}`}
-                                                >
+                                                <span className={`recovery-badge recovery-badge--${statusClass(result)}`}>
                                                     {t(FILE_RESULT_LABEL[result])}
                                                 </span>
-                                                {reason !== null && (
-                                                    <span className="recovery-file__reason">
-                                                        {reason}
-                                                    </span>
-                                                )}
+                                                {reason !== null && <span className="recovery-file__reason">{reason}</span>}
                                             </li>
                                         );
                                     })}
                                 </ul>
                             )}
-                            <h3 className="recovery-subtitle">
-                                {t('recovery.safetySnapshotsTitle')}
-                            </h3>
+                            <h3 className="recovery-subtitle">{t('recovery.safetySnapshotsTitle')}</h3>
                             {outcome.safetySnapshotCount === 0 ? (
-                                <p className="recovery-panel__hint">
-                                    {t('recovery.safetySnapshotsNone')}
-                                </p>
+                                <p className="recovery-panel__hint">{t('recovery.safetySnapshotsNone')}</p>
                             ) : (
                                 <ul className="recovery-result-list">
-                                    {Object.entries(outcome.safetySnapshots).map(
-                                        ([path, hash]) => (
-                                            <li key={path}>
-                                                <span className="recovery-mono">{path}</span>
-                                                <span className="recovery-mono">
-                                                    {truncateFingerprint(hash, 16)}
-                                                </span>
-                                            </li>
-                                        ),
-                                    )}
+                                    {Object.entries(outcome.safetySnapshots).map(([path, hash]) => (
+                                        <li key={path}>
+                                            <span className="recovery-mono">{path}</span>
+                                            <span className="recovery-mono">{truncateFingerprint(hash, 16)}</span>
+                                        </li>
+                                    ))}
                                 </ul>
                             )}
                         </section>
@@ -1519,7 +1348,6 @@ export function RecoveryPage() {
                                 {t('recovery.loading')}
                             </p>
                         ) : projectUnavailable ? (
-                            // A failed read must not masquerade as an empty history.
                             <p className="recovery-empty" role="status">
                                 {t('recovery.historyLoadFailed')}
                             </p>
@@ -1547,35 +1375,22 @@ export function RecoveryPage() {
                                                 <td className="recovery-mono">{operation.id}</td>
                                                 <td>{t(KIND_LABEL[operation.kind])}</td>
                                                 <td>
-                                                    <span
-                                                        className={`recovery-badge recovery-badge--${statusClass(
-                                                            operation.status,
-                                                        )}`}
-                                                    >
+                                                    <span className={`recovery-badge recovery-badge--${statusClass(operation.status)}`}>
                                                         {t(STATUS_LABEL[operation.status])}
                                                     </span>
                                                 </td>
                                                 <td>{operation.fileCount}</td>
                                                 <td>
                                                     <time dateTime={operation.createdAt}>
-                                                        {formatTimestamp(
-                                                            operation.createdAt,
-                                                            locale,
-                                                        )}
+                                                        {formatTimestamp(operation.createdAt, locale)}
                                                     </time>
                                                 </td>
                                                 <td>
                                                     <time dateTime={operation.finishedAt ?? undefined}>
-                                                        {formatTimestamp(
-                                                            operation.finishedAt,
-                                                            locale,
-                                                        )}
+                                                        {formatTimestamp(operation.finishedAt, locale)}
                                                     </time>
                                                 </td>
-                                                <td
-                                                    className="recovery-table__error"
-                                                    title={operation.errorMessage ?? ''}
-                                                >
+                                                <td className="recovery-table__error" title={operation.errorMessage ?? ''}>
                                                     {errorExcerpt(operation.errorMessage)}
                                                 </td>
                                             </tr>
@@ -1613,19 +1428,12 @@ export function RecoveryPage() {
                                     <ul className="recovery-result-list">
                                         {crashResult.map((operation) => (
                                             <li key={operation.id}>
-                                                <span className="recovery-mono">
-                                                    #{operation.id}
-                                                </span>
-                                                <span
-                                                    className={`recovery-badge recovery-badge--${statusClass(
-                                                        operation.status,
-                                                    )}`}
-                                                >
+                                                <span className="recovery-mono">#{operation.id}</span>
+                                                <span className={`recovery-badge recovery-badge--${statusClass(operation.status)}`}>
                                                     {t(STATUS_LABEL[operation.status])}
                                                 </span>
                                                 <span>
-                                                    {operation.fileCount}{' '}
-                                                    {t('recovery.historyFiles')}
+                                                    {operation.fileCount} {t('recovery.historyFiles')}
                                                 </span>
                                             </li>
                                         ))}
