@@ -186,6 +186,7 @@ export const review = {
         failed: 'Başarısız',
         cancelled: 'İptal edildi',
         interrupted: 'Kesildi',
+        unknown: 'Bilinmiyor',
     },
     referenceStatus: {
         verified: 'İncelenen diff ile doğrulandı',

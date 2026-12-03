@@ -187,6 +187,7 @@ export const review = {
         failed: 'Failed',
         cancelled: 'Cancelled',
         interrupted: 'Interrupted',
+        unknown: 'Unknown',
     },
     referenceStatus: {
         verified: 'Verified against the reviewed diff',
