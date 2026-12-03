@@ -192,4 +192,8 @@ export const live = {
     noTask: 'Görev raporlanmadı',
     durationSeconds: '{count}sn',
     total: 'Toplam',
+    networkLabel: 'Ajan ağı',
+    networkHint:
+        'Her düğüm, kendi araç grubu içinde bu pencerede kaydedilmiş bir ajandır. Bir kenar yalnızca kayıtlı olaylar işaret ettiği ajana ulaşırken animasyonlanır; zamanlayıcının oluşturduğu bir titreşim yoktur ve burada hiçbir şey bir ajanı yönetmez.',
+    distributionHidden: '{total} satırdan {shown} tanesi gösteriliyor; geri kalanı toplamlara dahildir.',
 };

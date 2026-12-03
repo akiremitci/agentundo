@@ -10,9 +10,10 @@
 import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { I18nProvider } from '../i18n';
+import { installChartTestEnv } from '../components/charts/testing';
+import { I18nProvider, type Locale } from '../i18n';
 import type {
     ActivityEntryDto,
     ActivityPageDto,
@@ -45,6 +46,11 @@ vi.mock('../ipc/client', () => ({
     ipc: ipcMock,
     isTauriRuntime: () => true,
 }));
+
+// recharts measures its container, which jsdom cannot do; the shim gives every
+// chart a stable box so the page test asserts real geometry.
+const restoreChartEnv = installChartTestEnv();
+afterAll(() => restoreChartEnv());
 
 const PROJECT: ProjectSummary = {
     id: 1,
@@ -151,14 +157,24 @@ function deferred<T>() {
     return { promise, resolve, reject };
 }
 
-function renderPage() {
+function renderPage(locale: Locale = 'en') {
     return render(
-        <I18nProvider initialLocale="en">
+        <I18nProvider initialLocale={locale}>
             <MemoryRouter initialEntries={['/']}>
                 <DashboardPage />
             </MemoryRouter>
         </I18nProvider>,
     );
+}
+
+/** The metric tile whose label matches, so a shared digit stays unambiguous. */
+function metricByLabel(region: HTMLElement, label: string): HTMLElement {
+    const node = within(region).getByText(label);
+    const tile = node.closest('.dashboard-metric');
+    if (tile === null) {
+        throw new Error(`metric tile "${label}" not found`);
+    }
+    return tile as HTMLElement;
 }
 
 /** Definition values of a panel, in document order. */
@@ -704,5 +720,118 @@ describe('DashboardPage', () => {
         ).toBeInTheDocument();
         expect(screen.queryByText('Loading recovery readiness…')).not.toBeInTheDocument();
         expect(ipcMock.recoveryStatus).toHaveBeenCalledTimes(1);
+    });
+});
+
+describe('DashboardPage metrics and charts', () => {
+    it('summarises the workspace in the hero metric row', async () => {
+        renderPage();
+
+        const metrics = await screen.findByRole('region', { name: 'Workspace metrics' });
+        await waitFor(() =>
+            expect(within(metrics).getByText('Recorded operations')).toBeInTheDocument(),
+        );
+
+        expect(within(metricByLabel(metrics, 'Registered projects')).getByText('2')).toBeInTheDocument();
+        expect(within(metricByLabel(metrics, 'Recorded operations')).getByText('120')).toBeInTheDocument();
+        expect(within(metricByLabel(metrics, 'Agents recorded')).getByText('2')).toBeInTheDocument();
+        // The journal tile reports the verbatim `recovery_status` total.
+        expect(within(metricByLabel(metrics, 'Recovery journal')).getByText('5')).toBeInTheDocument();
+        expect(
+            within(metricByLabel(metrics, 'Recovery journal')).getByText('3 applied'),
+        ).toBeInTheDocument();
+        expect(
+            within(metricByLabel(metrics, 'Recorded operations')).getByText(
+                `Latest operation: ${new Date('2026-01-02T00:00:00.000Z').toLocaleString('en')}`,
+            ),
+        ).toBeInTheDocument();
+    });
+
+    it('draws the loaded activity window with the shared chart kit', async () => {
+        const { container } = renderPage();
+
+        await screen.findByText('120 recorded operations');
+
+        // The trend surface summarises its two series for assistive technology.
+        const trend = await screen.findByRole('img', {
+            name: 'Trend chart showing Operations, Changed files with a single data point.',
+        });
+        expect(trend).toBeInTheDocument();
+        expect(
+            screen.getByRole('img', { name: /^Breakdown chart/ }),
+        ).toBeInTheDocument();
+
+        // Every chart repeats its series as a real legend list.
+        expect(screen.getAllByRole('list', { name: 'Chart series' }).length).toBeGreaterThan(0);
+        expect(screen.getByText('Created')).toBeInTheDocument();
+        expect(screen.getByText('Modified')).toBeInTheDocument();
+        expect(screen.getByText('Deleted')).toBeInTheDocument();
+
+        // The scope note states honestly which part of the history is plotted.
+        expect(
+            screen.getByText('Built from the newest 1 of 120 recorded operations.'),
+        ).toBeInTheDocument();
+
+        // The responsive grids are laid out by CSS and never by fixed positions.
+        expect(container.querySelector('.dashboard__metrics')).not.toBeNull();
+        expect(container.querySelector('.dashboard__charts')).not.toBeNull();
+        expect(container.querySelector('.dashboard__panels')).not.toBeNull();
+    });
+
+    it('explains an empty activity window instead of drawing a flat line', async () => {
+        ipcMock.activityPage.mockResolvedValue(page([], 0));
+        ipcMock.activityAgents.mockResolvedValue([]);
+
+        renderPage();
+
+        // The trend has no point at all; the composition has categories but no
+        // recorded file, so each chart states its own honest reason.
+        expect(await screen.findByText('No data in this range')).toBeInTheDocument();
+        expect(screen.getByText('All values are zero in this range.')).toBeInTheDocument();
+        // A chart with no data is framed by the same empty-state copy, not a zero.
+        expect(
+            screen.queryByText('Built from the newest 0 of 0 recorded operations.'),
+        ).not.toBeInTheDocument();
+    });
+
+    it('keeps the chart footprints while the reads are in flight', async () => {
+        ipcMock.activityPage.mockReturnValue(new Promise(() => undefined));
+        ipcMock.activityAgents.mockReturnValue(new Promise(() => undefined));
+
+        const { container } = renderPage();
+
+        const metrics = await screen.findByRole('region', { name: 'Workspace metrics' });
+        expect(metrics.querySelectorAll('.au-skeleton').length).toBeGreaterThan(0);
+        await waitFor(() =>
+            expect(container.querySelector('.au-chart__skeleton')).not.toBeNull(),
+        );
+        expect(screen.getByText('Loading activity…')).toBeInTheDocument();
+        expect(
+            screen.getAllByText('Loading chart…', { selector: '.au-chart__status' }),
+        ).toHaveLength(2);
+    });
+
+    it('renders the empty registry with an icon, its reason and one next step', async () => {
+        ipcMock.listProjects.mockResolvedValue([]);
+        ipcMock.activityPage.mockResolvedValue(page([], 0));
+
+        const { container } = renderPage();
+
+        expect(await screen.findByText('No projects are registered yet.')).toBeInTheDocument();
+        const empty = container.querySelector('.au-empty');
+        expect(empty).not.toBeNull();
+        expect(empty?.querySelector('svg')).not.toBeNull();
+    });
+
+    it('translates the metric row and the panels for the Turkish locale', async () => {
+        renderPage('tr');
+
+        const metrics = await screen.findByRole('region', { name: 'Çalışma alanı metrikleri' });
+        expect(within(metrics).getByText('Kayıtlı projeler')).toBeInTheDocument();
+        expect(within(metrics).getByText('Kayıtlı işlemler')).toBeInTheDocument();
+        expect(
+            await screen.findByRole('region', { name: 'Geri yükleme hazırlığı' }),
+        ).toBeInTheDocument();
+        expect(screen.getByText('En yeni 1 / 120 kayıtlı işlemden oluşturuldu.')).toBeInTheDocument();
     });
 });

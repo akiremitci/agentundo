@@ -13,6 +13,32 @@ export const dashboard = {
     refreshing: 'Yenileniyor…',
     browserPreviewNote:
         'Masaüstü arka ucu bağlı değil; kontrol paneli kayıtlı veriler yerine boş bir önizleme okuyor.',
+
+    /* Hero metrik satırı. */
+    metricsLabel: 'Çalışma alanı metrikleri',
+    metricsProjects: 'Kayıtlı projeler',
+    metricsOperations: 'Kayıtlı işlemler',
+    metricsJournal: 'Geri yükleme günlüğü',
+    metricsNone: 'Henüz yok',
+    metricsNoProject: 'Proje bağlamı yok',
+    metricsUnavailable: 'Okunamadı',
+    metricsApplied: '{count} uygulandı',
+
+    /* Kayıtlı etkinlik penceresinin grafikleri. */
+    trendTitle: 'Zaman içinde kayıtlı etkinlik',
+    trendHint:
+        'En yeni kayıtlı değişiklik kümelerinden dönem başına işlem ve değişen dosya sayısı.',
+    trendScope: 'En yeni {loaded} / {total} kayıtlı işlemden oluşturuldu.',
+    chartUnavailable: 'Etkinlik okunamadı; bu grafik için çizilecek veri yok.',
+    seriesOperations: 'İşlemler',
+    seriesFiles: 'Değişen dosyalar',
+    compositionTitle: 'Dosya değişikliği dağılımı',
+    compositionHint: 'Yüklenen değişiklik kümelerinde oluşturulan, değiştirilen ve silinen dosyalar.',
+    fileCreated: 'Oluşturulan',
+    fileModified: 'Değiştirilen',
+    fileDeleted: 'Silinen',
+
+    /* Projeler paneli. */
     projectsTitle: 'Projeler',
     projectsRegistered: 'kayıtlı',
     projectsListLabel: 'Kayıtlı projeler',
@@ -22,6 +48,8 @@ export const dashboard = {
     projectsEmptyHint:
         'Korumaya başlamak için bir proje kaydedin. Etkinliği ve geri yükleme hazırlığı ardından bu panelde görünür.',
     openProjects: 'Projeleri aç',
+
+    /* Son etkinlik paneli. */
     activityTitle: 'Son etkinlik',
     operationsRecorded: 'kayıtlı işlem',
     activityLoading: 'Etkinlik yükleniyor…',
@@ -36,6 +64,8 @@ export const dashboard = {
     openActivity: 'Etkinlik Geçmişini aç',
     showingNewest: 'En yeni',
     ofTotal: '/',
+
+    /* Geri yükleme hazırlığı paneli. */
     recoveryTitle: 'Geri yükleme hazırlığı',
     recoveryLoading: 'Geri yükleme hazırlığı yükleniyor…',
     recoveryNoProject: 'Geri yükleme hazırlığını okumak için bir proje kaydedin.',
@@ -47,6 +77,8 @@ export const dashboard = {
     recoveryChangeSet: 'En yeni değişiklik kümesi',
     recoveryEmpty: 'Bu proje için henüz geri yükleme işlemi kaydedilmedi.',
     latestRecovery: 'Son geri yükleme işlemleri',
+    journalTitle: 'Günlük durumları',
+    journalSeries: 'İşlemler',
     openRecovery: 'Geri Yüklemeyi aç',
     recoveryReadOnlyHint:
         'Bu ekran yalnızca okur. Planlama, uygulama ve çökme kurtarma Geri Yükleme ekranında kalır.',

@@ -10,9 +10,10 @@
 import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { I18nProvider } from '../i18n';
+import { installChartTestEnv } from '../components/charts/testing';
+import { I18nProvider, type Locale } from '../i18n';
 import type {
     LiveAgentDto,
     LiveEventDto,
@@ -34,6 +35,10 @@ vi.mock('../ipc/client', () => ({
     ipc: ipcMock,
     isTauriRuntime: () => true,
 }));
+
+// recharts measures its container; the shim gives every chart a stable box.
+const restoreChartEnv = installChartTestEnv();
+afterAll(() => restoreChartEnv());
 
 const PROJECT: ProjectSummary = {
     id: 1,
@@ -211,9 +216,9 @@ function eventsPage(events: readonly LiveEventDto[]): LiveEventsPageDto {
     return { generatedAt: 5_000, events };
 }
 
-function renderPage() {
+function renderPage(locale: Locale = 'en') {
     return render(
-        <I18nProvider initialLocale="en">
+        <I18nProvider initialLocale={locale}>
             <MemoryRouter initialEntries={['/live']}>
                 <LiveMonitoringPage />
             </MemoryRouter>
@@ -341,5 +346,174 @@ describe('LiveMonitoringPage', () => {
         expect(
             screen.getByText('Polling adapters refresh every 5 seconds.'),
         ).toBeInTheDocument();
+    });
+});
+
+
+describe('LiveMonitoringPage command center', () => {
+    beforeEach(() => {
+        vi.clearAllMocks();
+        ipcMock.listProjects.mockResolvedValue([PROJECT]);
+        ipcMock.liveSnapshot.mockResolvedValue(snapshot());
+        ipcMock.liveEvents.mockResolvedValue(eventsPage([event()]));
+    });
+
+    function twoAgents() {
+        return snapshot({
+            agents: [
+                agent(),
+                agent({
+                    agentId: 11,
+                    agentName: 'Worker',
+                    agentKind: 'subagent',
+                    parentAgentId: 10,
+                    segmentId: 101,
+                }),
+            ],
+        });
+    }
+
+    it('renders a custom SVG agent network from recorded agents', async () => {
+        ipcMock.liveSnapshot.mockResolvedValue(twoAgents());
+        const { container } = renderPage();
+
+        await screen.findByRole('region', { name: 'Agent network' });
+        const svg = container.querySelector('.live-network__svg');
+        expect(svg).not.toBeNull();
+        expect(svg?.getAttribute('role')).toBe('img');
+
+        // One node per recorded agent plus one hub per tool group.
+        expect(container.querySelector('[data-node-key="agent:10"]')).not.toBeNull();
+        expect(container.querySelector('[data-node-key="agent:11"]')).not.toBeNull();
+        expect(container.querySelector('[data-kind="hub"]')).not.toBeNull();
+        // Parent → sub-agent edge exists because of the recorded parent link.
+        expect(
+            container.querySelector('.live-network__edge--parent'),
+        ).not.toBeNull();
+    });
+
+    it('animates data-flow edges only when real events reached an agent', async () => {
+        ipcMock.liveSnapshot.mockResolvedValue(twoAgents());
+        const { container } = renderPage();
+
+        await screen.findByRole('region', { name: 'Agent network' });
+        await waitFor(() =>
+            expect(container.querySelectorAll('.live-network__edge--active').length).toBe(1),
+        );
+        // The active edge belongs to the agent that actually received the event.
+        const active = container.querySelector('.live-network__edge--active');
+        expect(active?.getAttribute('data-activity')).toBe('1');
+
+        // The sub-agent that received no event keeps its edge idle.
+        const idle = container.querySelector('.live-network__edge--parent');
+        expect(idle?.getAttribute('data-active')).toBe('false');
+    });
+
+    it('does not animate any edge when no event reached an agent', async () => {
+        ipcMock.liveSnapshot.mockResolvedValue(twoAgents());
+        ipcMock.liveEvents.mockResolvedValue(eventsPage([]));
+        const { container } = renderPage();
+
+        await screen.findByRole('region', { name: 'Agent network' });
+        await waitFor(() =>
+            expect(container.querySelectorAll('.live-network__edge').length).toBeGreaterThan(0),
+        );
+        expect(container.querySelectorAll('.live-network__edge--active').length).toBe(0);
+        expect(container.querySelectorAll('[data-active="true"].live-network__edge').length).toBe(0);
+    });
+
+    it('pauses the network animation with the stream', async () => {
+        ipcMock.liveSnapshot.mockResolvedValue(twoAgents());
+        const { container } = renderPage();
+
+        await screen.findByRole('region', { name: 'Agent network' });
+        await userEvent.click(screen.getByRole('button', { name: 'Pause stream' }));
+        await waitFor(() =>
+            expect(container.querySelector('.live-network--paused')).not.toBeNull(),
+        );
+    });
+
+    it('renders live counters including honest unknown token usage', async () => {
+        ipcMock.liveSnapshot.mockResolvedValue(
+            snapshot({
+                counts: {
+                    ...snapshot().counts,
+                    tokenUsage: { input: 0, output: 0, reportingSegments: 0, supported: false },
+                },
+            }),
+        );
+        renderPage();
+
+        const counters = await screen.findByLabelText('Live counters');
+        await waitFor(() =>
+            expect(within(counters).getByText('Monitored projects')).toBeInTheDocument(),
+        );
+        expect(within(counters).getByText('Token usage')).toBeInTheDocument();
+        expect(within(counters).getByText('Not measurable')).toBeInTheDocument();
+    });
+
+    it('draws time-series charts with the shared charts kit', async () => {
+        renderPage();
+
+        expect(await screen.findByRole('heading', { name: 'File change activity' })).toBeInTheDocument();
+        expect(screen.getByRole('heading', { name: 'Added and removed lines' })).toBeInTheDocument();
+        expect(screen.getByRole('heading', { name: 'Operation activity' })).toBeInTheDocument();
+        // Token chart only appears when usage is reported.
+        expect(screen.getByRole('heading', { name: 'Token usage' })).toBeInTheDocument();
+
+        // Accessible summaries and legends come from the chart kit.
+        expect(screen.getAllByRole('img', { name: /^Trend chart showing/ }).length).toBeGreaterThan(0);
+        expect(screen.getByRole('img', { name: /^Bar chart/ })).toBeInTheDocument();
+        expect(screen.getAllByRole('list', { name: 'Chart series' }).length).toBeGreaterThan(0);
+        // Breakdown donuts render with the shared legend.
+        expect(screen.getAllByRole('img', { name: /^Breakdown chart/ }).length).toBeGreaterThan(0);
+    });
+
+    it('uses the shared status kit for agent and connection state', async () => {
+        renderPage();
+
+        const cards = await screen.findByLabelText('Agents and orchestration');
+        await waitFor(() => expect(within(cards).getByText('Working')).toBeInTheDocument());
+        // Adapter connection state.
+        const health = screen.getByLabelText('Watcher and adapter health');
+        await waitFor(() =>
+            expect(within(health).getByText('Connected')).toBeInTheDocument(),
+        );
+        expect(
+            health.querySelector('[data-state="connected"]'),
+        ).not.toBeNull();
+        // Unknown identity is a real status, never a fabricated value.
+        expect(within(health).getByText('Not measurable')).toBeInTheDocument();
+    });
+
+    it('renders honest empty states for charts and the stream', async () => {
+        ipcMock.liveSnapshot.mockResolvedValue(
+            snapshot({ series: [], tools: [], agentDistribution: [], modelDistribution: [], modelSwitches: [] }),
+        );
+        ipcMock.liveEvents.mockResolvedValue(eventsPage([]));
+        renderPage();
+
+        // No event matches.
+        expect(await screen.findByText('No event matches the current filters')).toBeInTheDocument();
+        // Charts explain themselves instead of drawing a flat zero.
+        expect((await screen.findAllByText('No data in this range')).length).toBeGreaterThan(0);
+        // No model switch recorded.
+        expect(screen.getByText('No model switch was recorded in this window')).toBeInTheDocument();
+    });
+
+    it('keeps a responsive structure without fixed positioning', async () => {
+        const { container } = renderPage();
+        await screen.findByLabelText('Live counters');
+        expect(container.querySelector('.live-counters__grid')).not.toBeNull();
+        expect(container.querySelector('.live-agent-grid')).not.toBeNull();
+        expect(container.querySelector('.live-charts')).not.toBeNull();
+        expect(container.querySelector('.live-toolbar')).not.toBeNull();
+    });
+
+    it('translates the command center for the Turkish locale', async () => {
+        renderPage('tr');
+        expect(await screen.findByText('AI Komuta Merkezi')).toBeInTheDocument();
+        expect(screen.getByLabelText('Canlı sayaçlar')).toBeInTheDocument();
+        expect(screen.getByRole('button', { name: 'Akışı duraklat' })).toBeInTheDocument();
     });
 });
