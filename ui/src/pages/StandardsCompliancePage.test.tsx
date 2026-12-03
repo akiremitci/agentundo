@@ -619,4 +619,67 @@ describe('StandardsCompliancePage', () => {
             ).toBeInTheDocument(),
         );
     });
+
+    it('reports a clean scan with its summary metrics and no deviations', async () => {
+        ipcMock.standardsScan.mockResolvedValue(CLEAN_REPORT);
+
+        renderPage();
+
+        expect(await screen.findByText('No deviations')).toBeInTheDocument();
+        const summary = screen.getByRole('region', { name: 'Summary' });
+        expect(within(summary).getByText('Files inspected')).toBeInTheDocument();
+        expect(within(summary).getByText('Files skipped')).toBeInTheDocument();
+        expect(within(summary).getByText('Errors')).toBeInTheDocument();
+        expect(within(summary).getByText('Warnings')).toBeInTheDocument();
+        expect(screen.getByText('No deviations found.')).toBeInTheDocument();
+        expect(screen.queryByText('Deviations found')).not.toBeInTheDocument();
+    });
+
+    it('groups findings by severity and rule and charts the reported counts', async () => {
+        ipcMock.standardsScan.mockResolvedValue(FINDINGS_REPORT);
+
+        renderPage();
+
+        expect(await screen.findByText('Deviations found')).toBeInTheDocument();
+        // Findings are bucketed per severity and rule without losing the detail.
+        expect(screen.getAllByText('AU-HDR-001').length).toBeGreaterThan(0);
+        expect(
+            screen.getByText('The file does not start with the project header.'),
+        ).toBeInTheDocument();
+        expect(screen.getByText('Rule context')).toBeInTheDocument();
+        // The breakdown chart draws the reported error and warning counts.
+        expect(screen.getByText('Findings by severity')).toBeInTheDocument();
+        const legend = screen.getByRole('list', { name: 'Chart series' });
+        expect(within(legend).getByText('Errors')).toBeInTheDocument();
+        expect(within(legend).getByText('Warnings')).toBeInTheDocument();
+    });
+
+    it('reports a failed scan with an explicit retry action', async () => {
+        ipcMock.standardsScan.mockRejectedValue(new Error('standards engine crashed'));
+
+        renderPage();
+
+        expect(await screen.findByText('Scan failed')).toBeInTheDocument();
+        const summary = screen.getByRole('region', { name: 'Summary' });
+        expect(within(summary).getByText('Standards scan could not be read')).toBeInTheDocument();
+        expect(screen.getByRole('button', { name: 'Retry' })).toBeInTheDocument();
+    });
+
+    it('reports the scanning state while a scan is in flight', async () => {
+        const pending = deferred<StandardsScanReportDto>();
+        ipcMock.standardsScan.mockReturnValue(pending.promise);
+
+        renderPage();
+
+        expect(await screen.findByText('Scanning')).toBeInTheDocument();
+        expect(screen.getByRole('button', { name: 'Refreshing…' })).toBeDisabled();
+        expect(screen.queryByText('No deviations')).not.toBeInTheDocument();
+
+        await act(async () => {
+            pending.resolve(CLEAN_REPORT);
+            await pending.promise;
+        });
+
+        expect(await screen.findByText('No deviations')).toBeInTheDocument();
+    });
 });

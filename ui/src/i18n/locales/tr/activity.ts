@@ -77,4 +77,17 @@ export const activity = {
     openInReview: 'Bu değişiklik kümesini incele',
     openInRecoveryHint:
         'Geri Yükleme, bu proje ve oturum seçili olarak açılır. Hiçbir şey geri yüklenmeden önce planı orada inceleyin; bu ekran asla yazmaz.',
+    trendTitle: 'Kayıtlı işlemler zaman içinde',
+    trendHint: 'Yüklenen geçmişteki değişiklik kümeleri, takvim gününe göre gruplanır.',
+    trendSeriesChanges: 'Değişiklik kümeleri',
+    trendSeriesFiles: 'Değiştirilen dosyalar',
+    trendFooter: 'Grafikte yalnızca yüklenen kayıtlar yer alır. Aralığı genişletmek için Daha fazla yükle kullanın.',
+    densityLabel: 'Satır yoğunluğu',
+    densityComfortable: 'Rahat',
+    densityCompact: 'Sıkışık',
+    stateAvailable: 'Geçmiş kullanılabilir',
+    stateLoading: 'Geçmiş okunuyor',
+    stateUnavailable: 'Geçmiş kullanılamıyor',
+    latestObserved: 'Son kayıt',
+    detailPanelLabel: 'Seçili işlem',
 };

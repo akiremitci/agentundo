@@ -10,6 +10,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 
+import { FindingsList } from '../components/standards/FindingsList';
+import { ScanStatus, type ScanState } from '../components/standards/ScanStatus';
+import { BreakdownChart } from '../components/charts';
+import { HealthBar, StatusPill } from '../components/status';
+import { Skeleton } from '../components/ui';
 import { useI18n } from '../i18n';
 import { ipc, isTauriRuntime } from '../ipc/client';
 import {
@@ -160,6 +165,36 @@ export function StandardsCompliancePage() {
     /** A loaded report without rules means the project has no active checks. */
     const reportHasNoActiveRules = report !== null && report.rules.length === 0;
 
+    /**
+     * One honest state for the whole screen. Assignment and scan failures are
+     * reported before a report can be read as a clean result.
+     */
+    const scanState: ScanState =
+        selectedProjectId === null
+            ? 'pending'
+            : profileError !== null
+              ? 'unavailable'
+              : !profileResolved
+                ? 'pending'
+                : notConfigured
+                  ? 'notConfigured'
+                  : scanLoading
+                    ? 'scanning'
+                    : scanError !== null
+                      ? 'failed'
+                      : report === null
+                        ? 'pending'
+                        : reportHasNoActiveRules
+                          ? 'notConfigured'
+                          : report.findings.length > 0
+                            ? 'findings'
+                            : 'clean';
+    /** Coverage measures what the scan inspected, never how compliant the code is. */
+    const coverage =
+        report !== null && report.scannedFiles + report.skippedFiles > 0
+            ? report.scannedFiles / (report.scannedFiles + report.skippedFiles)
+            : null;
+
     return (
         <section className="standards" aria-labelledby="standards-title">
             <div className="standards__header">
@@ -286,12 +321,15 @@ export function StandardsCompliancePage() {
                             className="recovery-panel standards-card standards-card--wide"
                             aria-labelledby="standards-profile-error-title"
                         >
-                            <h2
-                                className="recovery-panel__title"
-                                id="standards-profile-error-title"
-                            >
-                                {t('standards.summaryTitle')}
-                            </h2>
+                            <div className="recovery-panel__header">
+                                <h2
+                                    className="recovery-panel__title"
+                                    id="standards-profile-error-title"
+                                >
+                                    {t('standards.summaryTitle')}
+                                </h2>
+                                <ScanStatus state={scanState} />
+                            </div>
                             <div className="recovery-alert" role="alert">
                                 <div>
                                     <strong>{t('standards.selector.errorTitle')}</strong>
@@ -305,14 +343,18 @@ export function StandardsCompliancePage() {
                                 className="recovery-panel standards-card standards-card--wide"
                                 aria-labelledby="standards-summary-title"
                             >
-                                <h2 className="recovery-panel__title" id="standards-summary-title">
-                                    {t('standards.summaryTitle')}
-                                </h2>
+                                <div className="recovery-panel__header">
+                                    <h2 className="recovery-panel__title" id="standards-summary-title">
+                                        {t('standards.summaryTitle')}
+                                    </h2>
+                                    <ScanStatus state={scanState} />
+                                </div>
 
                                 {scanLoading ? (
-                                    <p className="recovery-empty" role="status">
-                                        {t('standards.scanning')}
-                                    </p>
+                                    <div className="standards-summary-skeleton" role="status">
+                                        <Skeleton variant="text" lines={3} />
+                                        <p className="recovery-empty">{t('standards.scanning')}</p>
+                                    </div>
                                 ) : scanError !== null ? (
                                     <div className="recovery-alert" role="alert">
                                         <div>
@@ -355,6 +397,12 @@ export function StandardsCompliancePage() {
                                                 </dd>
                                             </div>
                                         </dl>
+                                        <div className="standards-coverage">
+                                            <HealthBar value={coverage} label={t('standards.coverageTitle')} />
+                                            <p className="recovery-panel__hint">
+                                                {t('standards.coverageHint')}
+                                            </p>
+                                        </div>
                                         {report.truncated && (
                                             <p className="recovery-panel__hint">
                                                 {t('standards.truncated')}
@@ -390,47 +438,52 @@ export function StandardsCompliancePage() {
                                             {t('standards.noFindings')}
                                         </p>
                                     ) : (
-                                        <ul className="standards-findings" role="list">
-                                            {report.findings.map((finding, index) => (
-                                                <li key={index} className="standards-finding">
-                                                    <div className="standards-finding__header">
-                                                        <span
-                                                            className={`standards-badge ${
-                                                                finding.severity === 'error'
-                                                                    ? 'standards-badge--error'
-                                                                    : 'standards-badge--warning'
-                                                            }`}
-                                                        >
-                                                            {finding.severity === 'error'
-                                                                ? t('standards.errors')
-                                                                : t('standards.warnings')}
-                                                        </span>
-                                                        <span className="standards-finding__rule">
-                                                            {finding.ruleId}
-                                                        </span>
-                                                    </div>
-                                                    <p className="standards-finding__path">
-                                                        <code>{finding.path}</code>
-                                                        {finding.line !== null && (
-                                                            <>
-                                                                {' '}:{' '}
-                                                                <span className="standards-finding__line">
-                                                                    {t('common.line').replace('{line}', String(finding.line))}
-                                                                </span>
-                                                            </>
-                                                        )}
-                                                    </p>
-                                                    <p className="standards-finding__message">
-                                                        {finding.message}
-                                                    </p>
-                                                </li>
-                                            ))}
-                                        </ul>
+                                        <FindingsList findings={report.findings} rules={report.rules} />
                                     )
                                 ) : (
-                                    <p className="recovery-empty standards-empty">
-                                        {t('standards.findingsEmpty')}
-                                    </p>
+                                    <div className="standards-findings-unavailable">
+                                        <StatusPill
+                                            variant="unknown"
+                                            label={t('standards.stateNoScan')}
+                                        />
+                                        <p className="recovery-panel__hint">
+                                            {t('standards.scanNotRun')}
+                                        </p>
+                                    </div>
+                                )}
+                            </section>
+
+                            <section
+                                className="recovery-panel standards-card standards-card--wide"
+                                aria-labelledby="standards-breakdown-title"
+                            >
+                                <h2 className="recovery-panel__title" id="standards-breakdown-title">
+                                    {t('standards.breakdownTitle')}
+                                </h2>
+                                <p className="recovery-panel__hint">{t('standards.breakdownHint')}</p>
+                                {report !== null && !scanLoading && scanError === null ? (
+                                    <BreakdownChart
+                                        slices={[
+                                            {
+                                                id: 'errors',
+                                                label: t('standards.errors'),
+                                                value: report.counts.errors,
+                                            },
+                                            {
+                                                id: 'warnings',
+                                                label: t('standards.warnings'),
+                                                value: report.counts.warnings,
+                                            },
+                                        ]}
+                                        height={200}
+                                    />
+                                ) : (
+                                    <div className="standards-findings-unavailable">
+                                        <StatusPill variant="unknown" label={t('status.unknown')} />
+                                        <p className="recovery-panel__hint">
+                                            {t('standards.scanNotRun')}
+                                        </p>
+                                    </div>
                                 )}
                             </section>
 
@@ -480,12 +533,15 @@ export function StandardsCompliancePage() {
                             className="recovery-panel standards-card standards-card--wide"
                             aria-labelledby="standards-not-configured-title"
                         >
-                            <h2
-                                className="recovery-panel__title"
-                                id="standards-not-configured-title"
-                            >
-                                {t('standards.summaryTitle')}
-                            </h2>
+                            <div className="recovery-panel__header">
+                                <h2
+                                    className="recovery-panel__title"
+                                    id="standards-not-configured-title"
+                                >
+                                    {t('standards.summaryTitle')}
+                                </h2>
+                                <ScanStatus state={scanState} />
+                            </div>
                             <p className="recovery-note" role="note">
                                 {t('standards.notConfiguredNotice')}
                             </p>
@@ -495,12 +551,15 @@ export function StandardsCompliancePage() {
                             className="recovery-panel standards-card standards-card--wide"
                             aria-labelledby="standards-profile-pending-title"
                         >
-                            <h2
-                                className="recovery-panel__title"
-                                id="standards-profile-pending-title"
-                            >
-                                {t('standards.summaryTitle')}
-                            </h2>
+                            <div className="recovery-panel__header">
+                                <h2
+                                    className="recovery-panel__title"
+                                    id="standards-profile-pending-title"
+                                >
+                                    {t('standards.summaryTitle')}
+                                </h2>
+                                <ScanStatus state={scanState} />
+                            </div>
                             <p className="recovery-empty" role="status">
                                 {t('standards.selector.loading')}
                             </p>

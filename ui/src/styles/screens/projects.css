@@ -9,6 +9,118 @@
 
 /* ---------- Projects screen ---------- */
 
+.projects {
+    max-width: 72rem;
+}
+
+/* Overview ---------------------------------------------------------------- */
+
+.projects-overview {
+    display: flex;
+    flex-direction: column;
+    gap: var(--au-space-4);
+    padding: var(--au-space-5);
+    background-color: var(--au-surface);
+    border: 1px solid var(--au-border);
+    border-radius: var(--au-radius-lg);
+    box-shadow: var(--au-shadow-sm);
+}
+
+.projects-overview__head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--au-space-3);
+}
+
+.projects-overview__stats {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr));
+    gap: var(--au-space-3);
+}
+
+/* Search ------------------------------------------------------------------ */
+
+.projects-filter {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: end;
+    gap: var(--au-space-2) var(--au-space-3);
+    min-width: 0;
+}
+
+.projects-filter__label {
+    grid-column: 1 / -1;
+    color: var(--au-text-subtle);
+    font-size: var(--au-text-xs);
+    font-weight: var(--au-weight-semibold);
+    letter-spacing: var(--au-tracking-wide);
+    text-transform: uppercase;
+}
+
+.projects-filter__control {
+    display: flex;
+    align-items: center;
+    gap: var(--au-space-2);
+    min-width: 0;
+    padding: var(--au-space-2) var(--au-space-3);
+    background-color: var(--au-surface);
+    border: 1px solid var(--au-border-strong);
+    border-radius: var(--au-radius-sm);
+    color: var(--au-text-muted);
+}
+
+.projects-filter__control:focus-within {
+    border-color: var(--au-accent-soft-border);
+    box-shadow: 0 0 0 var(--au-focus-ring-width) var(--au-focus-ring);
+}
+
+.projects-filter__icon {
+    display: inline-flex;
+    flex: none;
+    color: var(--au-text-subtle);
+}
+
+.projects-filter__control input[type='text'] {
+    flex: 1 1 auto;
+    min-width: 0;
+    padding: 0;
+    background: transparent;
+    border: 0;
+    color: var(--au-text);
+    font-size: var(--au-text-sm);
+}
+
+.projects-filter__control input[type='text']:focus {
+    outline: none;
+}
+
+.projects-filter__clear {
+    display: inline-flex;
+    flex: none;
+    padding: var(--au-space-1);
+    background-color: transparent;
+    border: 0;
+    border-radius: var(--au-radius-xs);
+    color: var(--au-text-muted);
+    cursor: pointer;
+}
+
+.projects-filter__clear:hover {
+    background-color: var(--au-hover-bg);
+}
+
+.projects-filter__count {
+    align-self: center;
+    color: var(--au-text-subtle);
+    font-size: var(--au-text-xs);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+}
+
+/* Registry list ----------------------------------------------------------- */
+
 .projects-list {
     display: flex;
     flex-direction: column;
@@ -19,10 +131,9 @@
 }
 
 .projects-list__item {
-    display: flex;
-    flex-wrap: wrap;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
     align-items: center;
-    justify-content: space-between;
     gap: var(--au-space-2);
     padding: var(--au-space-2) var(--au-space-3);
     background-color: var(--au-surface-muted);
@@ -40,11 +151,9 @@
 
 /* Row selection is a real button, so Enter and Space work without extra code. */
 .projects-list__select {
-    display: flex;
-    flex: 1 1 16rem;
-    flex-wrap: wrap;
+    display: grid;
+    grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr);
     align-items: center;
-    justify-content: space-between;
     gap: var(--au-space-3);
     min-width: 0;
     padding: var(--au-space-1) var(--au-space-2);
@@ -72,19 +181,26 @@
 
 .projects-list__name {
     font-size: var(--au-text-sm);
-    font-weight: 600;
-    word-break: break-word;
+    font-weight: var(--au-weight-semibold);
+    overflow-wrap: anywhere;
 }
 
 .projects-list__root {
     color: var(--au-text-subtle);
 }
 
+.projects-list__observed {
+    font-size: var(--au-text-xs);
+    color: var(--au-text-muted);
+}
+
 .projects-list__meta {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: var(--au-space-3);
+    justify-content: flex-end;
+    gap: var(--au-space-2);
+    min-width: 0;
     font-size: var(--au-text-sm);
 }
 
@@ -94,10 +210,19 @@
     color: var(--au-accent-text);
 }
 
+.projects-list-skeleton {
+    display: flex;
+    flex-direction: column;
+    gap: var(--au-space-3);
+}
+
+/* Detail ------------------------------------------------------------------ */
+
 .projects-detail__section {
     display: flex;
     flex-direction: column;
     gap: var(--au-space-3);
+    min-width: 0;
 }
 
 /* A held lock is a warning, not a failure: loud enough to be read at a glance. */
@@ -125,6 +250,17 @@
     font-size: var(--au-text-sm);
 }
 
+.projects-chart__unavailable {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--au-space-3);
+    padding: var(--au-space-4);
+    background-color: var(--au-surface-muted);
+    border: 1px dashed var(--au-border-strong);
+    border-radius: var(--au-radius-md);
+}
+
 .projects-history {
     display: flex;
     flex-direction: column;
@@ -143,6 +279,7 @@
     background-color: var(--au-surface-muted);
     border-radius: var(--au-radius-sm);
     font-size: var(--au-text-sm);
+    overflow-wrap: anywhere;
 }
 
 .projects-history__time {
@@ -157,15 +294,17 @@
     font-size: var(--au-text-sm);
 }
 
+/* Removal dialog ---------------------------------------------------------- */
+
 .projects-dialog-backdrop {
     position: fixed;
     inset: 0;
-    z-index: 10;
+    z-index: var(--au-z-overlay);
     display: flex;
     align-items: center;
     justify-content: center;
     padding: var(--au-space-4);
-    background-color: rgb(0 0 0 / 45%);
+    background-color: var(--au-backdrop);
 }
 
 .projects-dialog {
@@ -173,11 +312,13 @@
     flex-direction: column;
     gap: var(--au-space-4);
     width: min(34rem, 100%);
+    max-height: 100%;
+    overflow-y: auto;
     padding: var(--au-space-5);
-    background-color: var(--au-surface);
+    background-color: var(--au-surface-overlay);
     border: 1px solid var(--au-border-strong);
     border-radius: var(--au-radius-lg);
-    box-shadow: var(--au-shadow-md);
+    box-shadow: var(--au-shadow-overlay);
 }
 
 .projects-dialog__lead {
@@ -194,3 +335,26 @@
     justify-content: flex-end;
 }
 
+/* Narrow viewports reflow the row into a single column instead of scrolling. */
+@media (max-width: 640px) {
+    .projects-filter {
+        grid-template-columns: minmax(0, 1fr);
+    }
+
+    .projects-filter__count {
+        text-align: right;
+    }
+
+    .projects-list__item,
+    .projects-list__select {
+        grid-template-columns: minmax(0, 1fr);
+    }
+
+    .projects-list__meta {
+        justify-content: flex-start;
+    }
+
+    .projects-history__time {
+        margin-left: 0;
+    }
+}

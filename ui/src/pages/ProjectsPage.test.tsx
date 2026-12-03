@@ -9,9 +9,10 @@
 
 import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { I18nProvider } from '../i18n';
+import { installChartTestEnv } from '../components/charts/testing';
+import { en, I18nProvider, tr } from '../i18n';
 import type {
     ProjectSummary,
     RecoveryOperationDto,
@@ -33,6 +34,10 @@ vi.mock('../ipc/client', () => ({
     ipc: ipcMock,
     isTauriRuntime: () => true,
 }));
+
+// The readiness donut needs a measurable container to draw its real geometry.
+const restoreChartEnv = installChartTestEnv();
+afterAll(() => restoreChartEnv());
 
 const PROJECT: ProjectSummary = {
     id: 1,
@@ -650,5 +655,96 @@ describe('ProjectsPage', () => {
 
         expect(await screen.findByText('No projects are registered yet.')).toBeInTheDocument();
         expect(screen.queryByText('Recovery readiness')).not.toBeInTheDocument();
+    });
+
+    it('shows registry overview stats and filters visible rows by name', async () => {
+        const user = userEvent.setup();
+        ipcMock.listProjects.mockResolvedValue([PROJECT, SECOND_PROJECT]);
+
+        renderPage();
+        await screen.findByText('second');
+
+        const overview = screen.getByRole('region', { name: 'At a glance' });
+        expect(within(overview).getByText('Registered projects').parentElement).toHaveTextContent(
+            '2',
+        );
+        // Both registered rows report when the registry last changed.
+        expect(screen.getAllByText('Registry updated')).toHaveLength(2);
+
+        await user.type(screen.getByLabelText('Search projects'), 'second');
+        expect(screen.queryByText('demo')).not.toBeInTheDocument();
+        expect(screen.getByText('second')).toBeInTheDocument();
+        expect(screen.getByText(/Matching 1 \/ 2/)).toBeInTheDocument();
+    });
+
+    it('finds a project by its folder path and clears the search again', async () => {
+        const user = userEvent.setup();
+        ipcMock.listProjects.mockResolvedValue([PROJECT, SECOND_PROJECT]);
+
+        renderPage();
+        await screen.findByText('second');
+
+        await user.type(screen.getByLabelText('Search projects'), '/work/demo');
+        expect(screen.getByText('demo')).toBeInTheDocument();
+        expect(screen.queryByText('second')).not.toBeInTheDocument();
+
+        await user.click(screen.getByRole('button', { name: 'Clear search' }));
+        expect(screen.getByLabelText('Search projects')).toHaveValue('');
+        expect(screen.getByText('second')).toBeInTheDocument();
+    });
+
+    it('shows an explicit empty state when no registered project matches the search', async () => {
+        const user = userEvent.setup();
+        renderPage();
+        await screen.findByText('demo');
+
+        await user.type(screen.getByLabelText('Search projects'), 'missing');
+
+        expect(
+            await screen.findByText('No registered project matches this search.'),
+        ).toBeInTheDocument();
+        expect(screen.queryByText('demo')).not.toBeInTheDocument();
+        // Searching the loaded list must not read any recovery data.
+        expect(ipcMock.recoveryStatus).not.toHaveBeenCalled();
+    });
+
+    it('renders the readiness donut from real counters and stays unknown before a read', async () => {
+        const user = userEvent.setup();
+        ipcMock.recoveryStatus.mockResolvedValue(
+            status(PROJECT.id, { total: 3, applied: 2, failed: 1 }),
+        );
+
+        renderPage();
+        await screen.findByText('demo');
+
+        expect(screen.getByText('No journal was read for the selected project.')).toBeInTheDocument();
+        expect(screen.getByText('Recovery journal breakdown')).toBeInTheDocument();
+
+        await selectProject(user, 'demo');
+        expect(await screen.findByText('Recovery journal breakdown')).toBeInTheDocument();
+
+        const legend = screen.getByRole('list', { name: 'Chart series' });
+        expect(within(legend).getByText('Applied')).toBeInTheDocument();
+        expect(within(legend).getByText('Failed')).toBeInTheDocument();
+        expect(within(legend).queryByText('Rolled back')).not.toBeInTheDocument();
+        expect(screen.getByRole('img', { name: /Breakdown chart/ })).toBeInTheDocument();
+        // The readiness panel of the overview reports the same selected journal.
+        const overview = screen.getByRole('region', { name: 'At a glance' });
+        expect(within(overview).getByText('2/3')).toBeInTheDocument();
+    });
+
+    it('keeps the English and Turkish projects dictionaries aligned and translated', async () => {
+        expect(Object.keys(en.projects).sort()).toEqual(Object.keys(tr.projects).sort());
+
+        render(
+            <I18nProvider initialLocale="tr">
+                <ProjectsPage />
+            </I18nProvider>,
+        );
+
+        expect(await screen.findByText('Bir bakışta')).toBeInTheDocument();
+        expect(screen.getByLabelText('Projelerde ara')).toBeInTheDocument();
+        expect(screen.getByText('Geri yükleme günlüğü dağılımı')).toBeInTheDocument();
+        expect(screen.getByText(/Eşleşen 1 \/ 1/)).toBeInTheDocument();
     });
 });
