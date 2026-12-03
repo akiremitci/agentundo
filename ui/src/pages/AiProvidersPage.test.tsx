@@ -51,6 +51,16 @@ function renderPage() {
     );
 }
 
+function deferred<T>() {
+    let resolve!: (value: T) => void;
+    let reject!: (reason?: unknown) => void;
+    const promise = new Promise<T>((res, rej) => {
+        resolve = res;
+        reject = rej;
+    });
+    return { promise, resolve, reject };
+}
+
 beforeEach(() => {
     vi.clearAllMocks();
     ipcMock.providerList.mockResolvedValue([]);
@@ -184,5 +194,67 @@ describe('AiProvidersPage', () => {
 
         expect(await screen.findByText(/label is blank/)).toBeInTheDocument();
         expect(screen.getByDisplayValue('Broken')).toBeInTheDocument();
+    });
+
+    it('shows honest unknown availability and never a confident connected state', async () => {
+        ipcMock.providerList.mockResolvedValue([PROVIDER]);
+        renderPage();
+
+        await screen.findByRole('button', { name: /Local Ollama/ });
+        expect(screen.getAllByText('Availability not verified').length).toBeGreaterThan(0);
+        expect(screen.getAllByText('Unknown').length).toBeGreaterThan(0);
+        expect(screen.queryByText('Connected')).not.toBeInTheDocument();
+    });
+
+    it('renders section structure and key control labels', async () => {
+        ipcMock.providerList.mockResolvedValue([PROVIDER]);
+        renderPage();
+
+        await screen.findByRole('button', { name: /Local Ollama/ });
+        expect(screen.getByRole('region', { name: 'Configured providers' })).toBeInTheDocument();
+        expect(screen.getByRole('region', { name: 'Provider' })).toBeInTheDocument();
+        expect(screen.getByRole('region', { name: 'Declared models' })).toBeInTheDocument();
+
+        const form = screen.getByRole('region', { name: 'Provider' });
+        expect(within(form).getByLabelText('Kind')).toBeInTheDocument();
+        expect(within(form).getByLabelText('Label')).toBeInTheDocument();
+        expect(within(form).getByLabelText('Base URL')).toBeInTheDocument();
+        expect(within(form).getByLabelText('Default model')).toBeInTheDocument();
+        expect(within(form).getByLabelText('Enabled')).toBeInTheDocument();
+        expect(within(form).getByLabelText('Local endpoint')).toBeInTheDocument();
+        expect(within(form).getByLabelText('Requires an API key')).toBeInTheDocument();
+    });
+
+    it('shows loading state while providers are being fetched', async () => {
+        const pending = deferred<AiProviderDto[]>();
+        ipcMock.providerList.mockReturnValue(pending.promise);
+        renderPage();
+
+        expect(screen.getByRole('heading', { name: 'AI Providers' })).toBeInTheDocument();
+        // Loading skeletons are rendered inside the list card.
+        expect(screen.getByRole('region', { name: 'Configured providers' })).toBeInTheDocument();
+
+        pending.resolve([]);
+        expect(
+            await screen.findByText(
+                'No provider is configured yet. Add a local Ollama endpoint or a compatible API.',
+            ),
+        ).toBeInTheDocument();
+    });
+
+    it('shows the keychain security note and free-model note', async () => {
+        renderPage();
+
+        await screen.findByText(
+            'No provider is configured yet. Add a local Ollama endpoint or a compatible API.',
+        );
+        expect(
+            screen.getByText(
+                'API keys are kept in the operating system keychain and are never written to the database.',
+            ),
+        ).toBeInTheDocument();
+        expect(
+            screen.getByText(/Only mark a model free when you are sure it does not charge/),
+        ).toBeInTheDocument();
     });
 });
