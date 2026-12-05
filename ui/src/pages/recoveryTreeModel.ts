@@ -151,21 +151,42 @@ export interface TreeFilters {
 /**
  * Builds the child request for one expanded node.
  *
- * Every unreported identity is sent as an explicit sentinel. Omitting a null
- * field would let the backend read "any" and widen the level to siblings of
- * another identity, which is exactly the P312-3 defect.
+ * At every level below the tool, each unreported identity is sent as an
+ * explicit sentinel. Omitting a null field there would let the backend read
+ * "any" and widen the level to siblings of another identity, which is exactly
+ * the P312-3 defect.
+ *
+ * The tool level is the one exception. A tool node carries no identity of its
+ * own: its children are the tool's agents across every provider, model and
+ * router it recorded. Sending the identity sentinels here over-constrains the
+ * query: a tool whose facts do record a provider/model (for example OpenCode
+ * with `provider='opencode'`) would match no row and expand to an empty list,
+ * while a tool whose facts have NULL identities (a filesystem watcher) would
+ * label its children "unknown". The identity fields are therefore omitted at
+ * the tool level so the backend reads them as "any", which is the correct
+ * scope for a tool's children. User filters stay distinct from the parent
+ * scope and are always forwarded.
  */
 export function treeChildRequest(
     node: RecoveryTreeNodeDto,
     filters: TreeFilters = {},
 ): RecoveryTreeRequestDto {
+    if (node.level === 'tool') {
+        return {
+            level: node.level,
+            // `unknown` is the backend's sentinel for "never reported".
+            tool: node.tool ?? 'unknown',
+            ...filters,
+            limit: 50,
+        };
+    }
     return {
         level: node.level,
         // `unknown` is the backend's sentinel for "never reported".
         tool: node.tool ?? 'unknown',
         // An empty instance key selects the "no instance" scope instead of
         // widening the query to every instance.
-        instance: node.level === 'tool' ? undefined : (node.instance ?? ''),
+        instance: node.instance ?? '',
         // A negative id is the backend's sentinel for an unreported agent.
         agentId: node.agentId ?? -1,
         provider: node.provider ?? 'unknown',
