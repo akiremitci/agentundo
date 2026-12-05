@@ -235,4 +235,48 @@ describe('treeChildRequest', () => {
         });
         expect(treeChildRequest(node({ level: 'tool', tool: null })).tool).toBe('unknown');
     });
+
+    it('omits every identity field at the tool level', () => {
+        // A tool node has no identity of its own: its children are its agents
+        // across all providers, models and routers. Sending the sentinels here
+        // would over-constrain the query and hide children that do carry an
+        // identity (or label them "unknown" when they do not).
+        expect(treeChildRequest(node({ level: 'tool', tool: 'opencode' }))).toStrictEqual({
+            level: 'tool',
+            tool: 'opencode',
+            limit: 50,
+        });
+        const request = treeChildRequest(node({ level: 'tool', tool: 'opencode' }));
+        expect(request).not.toHaveProperty('instance');
+        expect(request).not.toHaveProperty('agentId');
+        expect(request).not.toHaveProperty('provider');
+        expect(request).not.toHaveProperty('model');
+        expect(request).not.toHaveProperty('router');
+        expect(request).not.toHaveProperty('segmentId');
+    });
+
+    it('still sends the tool sentinel when a tool node has no tool key', () => {
+        expect(treeChildRequest(node({ level: 'tool', tool: null }))).toStrictEqual({
+            level: 'tool',
+            tool: 'unknown',
+            limit: 50,
+        });
+    });
+
+    it('forwards user filters at the tool level without re-adding identity scope', () => {
+        // A user-selected `unknown` filter is a filter, not the parent scope;
+        // it must survive while the parent identity fields stay omitted.
+        expect(
+            treeChildRequest(node({ level: 'tool', tool: 'opencode' }), {
+                filterProvider: 'unknown',
+                search: 'lib',
+            }),
+        ).toStrictEqual({
+            level: 'tool',
+            tool: 'opencode',
+            filterProvider: 'unknown',
+            search: 'lib',
+            limit: 50,
+        });
+    });
 });
