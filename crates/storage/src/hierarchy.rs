@@ -272,9 +272,13 @@ impl SqliteHierarchyRepository {
 
     /// Loads the children of `parent`.
     ///
-    /// `parent` is ignored for the tool level. `offset` and `limit` paginate
-    /// change set leaves; an aggregate level is small enough to return whole,
-    /// and `limit` still bounds it. No query loads descendants eagerly.
+    /// A tool-level parent applies its tool (and real instance) scope only:
+    /// identity fields are meaningless above the agent level and are ignored,
+    /// so a tool node keeps every agent of the tool regardless of the identity
+    /// sentinels the desktop tree sends for an unreported identity. `offset`
+    /// and `limit` paginate change set leaves; an aggregate level is small
+    /// enough to return whole, and `limit` still bounds it. No query loads
+    /// descendants eagerly.
     pub fn children(
         &self,
         project: ProjectId,
@@ -659,6 +663,22 @@ impl FactsQuery {
                 values.push(Value::Text(tool.clone()));
             }
         }
+        // A tool node is an aggregate over every fact of one tool: `tools()`
+        // groups by `tool_id` alone and the node never carries an identity.
+        // Its children are the agents of the tool across every instance, agent
+        // and model, so identity is not part of a tool-level parent's scope.
+        // The desktop tree still sends identity sentinels for a tool node
+        // (`agent_id = -1`, `provider`/`model`/`router` = "unknown"), and
+        // applying them over-constrains the query: the OpenCode tool, whose
+        // facts carry a real provider and model, then matches zero rows because
+        // every sentinel becomes an `IS NULL` clause, while the watcher tool
+        // (NULL identities) keeps its children. Identity only distinguishes
+        // nodes below the tool level.
+        //
+        // A tool instance stays in scope: the tool aggregate ignores it, but the
+        // agent children are grouped by `tool_instance_id`, so narrowing one
+        // instance is a supported scope and is not an identity sentinel.
+        let identity_scope = parent.level != Some(HierarchyLevel::Tools);
         if let Some(instance) = &parent.instance {
             if instance.is_empty() {
                 scope.push(
@@ -675,31 +695,33 @@ impl FactsQuery {
                 values.push(Value::Text(instance.clone()));
             }
         }
-        if let Some(agent_id) = parent.agent_id {
-            if agent_id < 0 {
-                scope.push("f.agent_id IS NULL".to_string());
-            } else {
-                scope.push("f.agent_id = ?".to_string());
-                values.push(Value::Integer(agent_id));
-            }
-        }
-        for (column, value) in [
-            ("provider", parent.provider.as_ref()),
-            ("model", parent.model.as_ref()),
-            ("router", parent.router.as_ref()),
-        ] {
-            if let Some(value) = value {
-                if value == UNKNOWN {
-                    scope.push(format!("f.{column} IS NULL"));
+        if identity_scope {
+            if let Some(agent_id) = parent.agent_id {
+                if agent_id < 0 {
+                    scope.push("f.agent_id IS NULL".to_string());
                 } else {
-                    scope.push(format!("f.{column} = ?"));
-                    values.push(Value::Text(value.clone()));
+                    scope.push("f.agent_id = ?".to_string());
+                    values.push(Value::Integer(agent_id));
                 }
             }
-        }
-        if let Some(segment_id) = parent.segment_id {
-            scope.push("f.segment_id = ?".to_string());
-            values.push(Value::Integer(segment_id));
+            for (column, value) in [
+                ("provider", parent.provider.as_ref()),
+                ("model", parent.model.as_ref()),
+                ("router", parent.router.as_ref()),
+            ] {
+                if let Some(value) = value {
+                    if value == UNKNOWN {
+                        scope.push(format!("f.{column} IS NULL"));
+                    } else {
+                        scope.push(format!("f.{column} = ?"));
+                        values.push(Value::Text(value.clone()));
+                    }
+                }
+            }
+            if let Some(segment_id) = parent.segment_id {
+                scope.push("f.segment_id = ?".to_string());
+                values.push(Value::Integer(segment_id));
+            }
         }
 
         Self {
@@ -1250,6 +1272,164 @@ mod tests {
             agentundo_core::integration::IngestOutcome::Recorded { change_set } => change_set,
             other => panic!("expected a recorded change set, got {other:?}"),
         }
+    }
+
+    /// Builds the parent the desktop tree sends for a tool node: the tool key
+    /// plus an explicit sentinel for every identity it cannot report.
+    fn tool_level_sentinel_parent(tool: &str) -> HierarchyParent {
+        HierarchyParent {
+            level: Some(HierarchyLevel::Tools),
+            tool: Some(tool.to_string()),
+            agent_id: Some(-1),
+            provider: Some(UNKNOWN.to_string()),
+            model: Some(UNKNOWN.to_string()),
+            router: Some(UNKNOWN.to_string()),
+            ..HierarchyParent::default()
+        }
+    }
+
+    /// Records a watcher-style revision with no identity of its own and links it
+    /// to one tool through an annotation, so its facts row keeps the tool but
+    /// NULL agent, provider, model and router.
+    fn annotate_watcher_revision(
+        storage: &Storage,
+        project: ProjectId,
+        tool: &ToolDescriptor,
+        at: i64,
+    ) -> agentundo_core::ChangeSetId {
+        let tool_id = storage
+            .integrations()
+            .ensure_tool(tool, Timestamp::from_millis(at).expect("time"))
+            .expect("tool");
+        let changes = storage.changes();
+        let session = changes
+            .record_session(
+                project,
+                None,
+                None,
+                Timestamp::from_millis(at).expect("time"),
+            )
+            .expect("session");
+        let operation = changes
+            .record_operation(
+                session,
+                "agent",
+                "agent",
+                None,
+                Timestamp::from_millis(at).expect("time"),
+            )
+            .expect("operation");
+        let snapshots = storage.snapshots().expect("snapshots");
+        let stored = snapshots.store_bytes(b"watched\n").expect("stores");
+        let change = FileChange::from_states(
+            "watched.rs",
+            None,
+            Some(FileState::new(stored.hash, stored.size, false)),
+        )
+        .expect("valid")
+        .expect("changed");
+        let change_set = agentundo_core::ChangeSet::new(
+            project,
+            session,
+            operation,
+            Timestamp::from_millis(at).expect("time"),
+            vec![change],
+        )
+        .expect("change set");
+        let id = changes.record_change_set(&change_set).expect("records");
+        storage
+            .integrations()
+            .annotate_change_set(
+                project,
+                id,
+                tool_id,
+                None,
+                None,
+                None,
+                &ModelContext::unknown(),
+                Some("run-1"),
+                &attribution(),
+                Timestamp::from_millis(at).expect("time"),
+            )
+            .expect("annotates");
+        id
+    }
+
+    /// Collects every change set id reachable below a tool-level parent.
+    ///
+    /// The walk descends with the identity a node reports; an unreported
+    /// instance is passed as the explicit "no instance" scope so the walk cannot
+    /// widen to another instance of the same agent.
+    fn collect_tool_change_sets(
+        hierarchy: &SqliteHierarchyRepository,
+        project: ProjectId,
+        parent: &HierarchyParent,
+    ) -> Vec<i64> {
+        let mut ids = Vec::new();
+        let agents = hierarchy
+            .children(project, parent, &HierarchyFilter::default(), 0, 200)
+            .expect("agents");
+        for agent in &agents.nodes {
+            let models = hierarchy
+                .children(
+                    project,
+                    &HierarchyParent {
+                        level: Some(HierarchyLevel::Agents),
+                        tool: agent.tool.clone(),
+                        instance: Some(agent.instance.clone().unwrap_or_default()),
+                        agent_id: agent.agent_id,
+                        ..HierarchyParent::default()
+                    },
+                    &HierarchyFilter::default(),
+                    0,
+                    200,
+                )
+                .expect("models");
+            for model in &models.nodes {
+                let segments = hierarchy
+                    .children(
+                        project,
+                        &HierarchyParent {
+                            level: Some(HierarchyLevel::Models),
+                            tool: model.tool.clone(),
+                            instance: Some(model.instance.clone().unwrap_or_default()),
+                            agent_id: model.agent_id,
+                            provider: model.provider.clone(),
+                            model: model.model.clone(),
+                            router: model.router.clone(),
+                            ..HierarchyParent::default()
+                        },
+                        &HierarchyFilter::default(),
+                        0,
+                        200,
+                    )
+                    .expect("segments");
+                for segment in &segments.nodes {
+                    let leaves = hierarchy
+                        .children(
+                            project,
+                            &HierarchyParent {
+                                level: Some(HierarchyLevel::Segments),
+                                tool: segment.tool.clone(),
+                                instance: Some(segment.instance.clone().unwrap_or_default()),
+                                agent_id: segment.agent_id,
+                                provider: segment.provider.clone(),
+                                model: segment.model.clone(),
+                                router: segment.router.clone(),
+                                segment_id: segment.segment_id,
+                            },
+                            &HierarchyFilter::default(),
+                            0,
+                            200,
+                        )
+                        .expect("leaves");
+                    ids.extend(leaves.nodes.iter().filter_map(|node| node.change_set_id));
+                }
+            }
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        ids
     }
 
     #[test]
@@ -2163,5 +2343,344 @@ mod tests {
         assert!(node.partially_undone, "a kept file makes the undo partial");
         assert!(node.undoable, "the change set stays undoable");
         assert!(node.redoable, "the applied part stays redoable");
+    }
+
+    /// The reported defect: a tool node whose facts carry a real provider and
+    /// model returned zero children because the identity sentinels the tree
+    /// sends for a tool-level parent became `IS NULL` clauses. A tool-level
+    /// parent must ignore identity, so the sentinel request and the bare request
+    /// return the same agents.
+    #[test]
+    fn tool_level_children_ignore_identity_sentinels() {
+        let (_temp, storage, project) = fixture();
+        let opencode = descriptor("opencode", "OpenCode");
+        record(
+            &storage,
+            project,
+            &opencode,
+            "orchestrator",
+            "deepseek",
+            "s1",
+            "a.rs",
+            None,
+            Some(b"one\n"),
+            1_000,
+        );
+        record(
+            &storage,
+            project,
+            &opencode,
+            "rust-engineer",
+            "gemini",
+            "s2",
+            "b.rs",
+            None,
+            Some(b"two\n"),
+            2_000,
+        );
+
+        let hierarchy = storage.hierarchy();
+        let bare = hierarchy
+            .children(
+                project,
+                &HierarchyParent {
+                    level: Some(HierarchyLevel::Tools),
+                    tool: Some("opencode".to_string()),
+                    ..HierarchyParent::default()
+                },
+                &HierarchyFilter::default(),
+                0,
+                50,
+            )
+            .expect("agents without sentinels");
+        let sentinel = hierarchy
+            .children(
+                project,
+                &tool_level_sentinel_parent("opencode"),
+                &HierarchyFilter::default(),
+                0,
+                50,
+            )
+            .expect("agents with sentinels");
+
+        assert!(
+            !sentinel.nodes.is_empty(),
+            "a tool node with real identities must keep its children"
+        );
+        assert_eq!(sentinel.total, bare.total);
+        assert_eq!(sentinel.nodes, bare.nodes);
+        let mut names: Vec<_> = sentinel
+            .nodes
+            .iter()
+            .filter_map(|node| node.agent_name.clone())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            vec!["orchestrator".to_string(), "rust-engineer".to_string()]
+        );
+    }
+
+    /// The watcher tool records no identity at all. Its tool-level children were
+    /// already visible through the sentinels, and the guard must not change
+    /// that: the same unreported agent is returned with and without them.
+    #[test]
+    fn tool_level_children_keep_watcher_rows_without_identity() {
+        let (_temp, storage, project) = fixture();
+        let watcher = descriptor("watcher", "Filesystem watcher");
+        let change_set = annotate_watcher_revision(&storage, project, &watcher, 1_000);
+
+        let hierarchy = storage.hierarchy();
+        let bare = hierarchy
+            .children(
+                project,
+                &HierarchyParent {
+                    level: Some(HierarchyLevel::Tools),
+                    tool: Some("watcher".to_string()),
+                    ..HierarchyParent::default()
+                },
+                &HierarchyFilter::default(),
+                0,
+                50,
+            )
+            .expect("agents without sentinels");
+        let sentinel = hierarchy
+            .children(
+                project,
+                &tool_level_sentinel_parent("watcher"),
+                &HierarchyFilter::default(),
+                0,
+                50,
+            )
+            .expect("agents with sentinels");
+
+        assert_eq!(sentinel.nodes, bare.nodes);
+        assert_eq!(sentinel.nodes.len(), 1);
+        assert_eq!(sentinel.nodes[0].agent_id, None);
+        assert_eq!(sentinel.nodes[0].change_set_count, 1);
+
+        // The change set stays reachable below the tool node.
+        let leaves = hierarchy
+            .children(
+                project,
+                &HierarchyParent {
+                    level: Some(HierarchyLevel::Segments),
+                    tool: Some("watcher".to_string()),
+                    ..HierarchyParent::default()
+                },
+                &HierarchyFilter::default(),
+                0,
+                50,
+            )
+            .expect("leaves");
+        assert_eq!(leaves.nodes.len(), 1);
+        assert_eq!(leaves.nodes[0].change_set_id, Some(change_set.get()));
+    }
+
+    /// The guard is scoped to tool-level parents only. An agent-level parent
+    /// still turns every sentinel into the exact identity it names, so the
+    /// selection below the tool level never widens.
+    #[test]
+    fn lower_level_identity_scope_still_applies_sentinels() {
+        let (_temp, storage, project) = fixture();
+        let opencode = descriptor("opencode", "OpenCode");
+        record(
+            &storage,
+            project,
+            &opencode,
+            "rust-engineer",
+            "gemini",
+            "s1",
+            "a.rs",
+            None,
+            Some(b"one\n"),
+            1_000,
+        );
+        let watcher = annotate_watcher_revision(&storage, project, &opencode, 2_000);
+
+        let hierarchy = storage.hierarchy();
+        let agents = hierarchy
+            .children(
+                project,
+                &HierarchyParent {
+                    level: Some(HierarchyLevel::Tools),
+                    tool: Some("opencode".to_string()),
+                    ..HierarchyParent::default()
+                },
+                &HierarchyFilter::default(),
+                0,
+                50,
+            )
+            .expect("agents");
+        assert_eq!(agents.nodes.len(), 2, "one known and one unreported agent");
+        let engineer = agents
+            .nodes
+            .iter()
+            .find(|node| node.agent_name.as_deref() == Some("rust-engineer"))
+            .expect("engineer");
+
+        // The sentinels name the unreported agent, provider, model and router,
+        // so exactly the watcher revision is selected.
+        let unknown = hierarchy
+            .children(
+                project,
+                &HierarchyParent {
+                    level: Some(HierarchyLevel::Agents),
+                    tool: Some("opencode".to_string()),
+                    agent_id: Some(-1),
+                    provider: Some(UNKNOWN.to_string()),
+                    model: Some(UNKNOWN.to_string()),
+                    router: Some(UNKNOWN.to_string()),
+                    ..HierarchyParent::default()
+                },
+                &HierarchyFilter::default(),
+                0,
+                50,
+            )
+            .expect("unreported models");
+        assert_eq!(unknown.nodes.len(), 1);
+        assert_eq!(unknown.nodes[0].agent_id, None);
+        assert_eq!(unknown.nodes[0].provider, None);
+        assert_eq!(unknown.nodes[0].model, None);
+        assert_eq!(unknown.nodes[0].router, None);
+        assert_eq!(unknown.nodes[0].change_set_count, 1);
+
+        // Under the known agent the same sentinels match nothing: a real
+        // identity is never widened to an unreported scope.
+        let hidden = hierarchy
+            .children(
+                project,
+                &HierarchyParent {
+                    level: Some(HierarchyLevel::Agents),
+                    tool: Some("opencode".to_string()),
+                    agent_id: engineer.agent_id,
+                    provider: Some(UNKNOWN.to_string()),
+                    model: Some(UNKNOWN.to_string()),
+                    router: Some(UNKNOWN.to_string()),
+                    ..HierarchyParent::default()
+                },
+                &HierarchyFilter::default(),
+                0,
+                50,
+            )
+            .expect("hidden models");
+        assert!(hidden.nodes.is_empty());
+
+        let leaves = hierarchy
+            .children(
+                project,
+                &HierarchyParent {
+                    level: Some(HierarchyLevel::Segments),
+                    tool: Some("opencode".to_string()),
+                    agent_id: Some(-1),
+                    provider: Some(UNKNOWN.to_string()),
+                    model: Some(UNKNOWN.to_string()),
+                    router: Some(UNKNOWN.to_string()),
+                    ..HierarchyParent::default()
+                },
+                &HierarchyFilter::default(),
+                0,
+                50,
+            )
+            .expect("unreported leaves");
+        assert_eq!(leaves.nodes.len(), 1);
+        assert_eq!(leaves.nodes[0].change_set_id, Some(watcher.get()));
+    }
+
+    /// Undo and redo resolve a tool node to its whole tool scope. Ignoring the
+    /// identity sentinels must neither widen that scope to another tool nor drop
+    /// a change set: the covered set is identical with and without them and
+    /// equals the tool node's own count.
+    #[test]
+    fn tool_level_selection_scope_is_unchanged_by_identity_sentinels() {
+        let (_temp, storage, project) = fixture();
+        let opencode = descriptor("opencode", "OpenCode");
+        let codex = descriptor("codex", "Codex");
+        let first = record(
+            &storage,
+            project,
+            &opencode,
+            "orchestrator",
+            "deepseek",
+            "s1",
+            "a.rs",
+            None,
+            Some(b"one\n"),
+            1_000,
+        );
+        let second = record(
+            &storage,
+            project,
+            &opencode,
+            "rust-engineer",
+            "gemini",
+            "s2",
+            "b.rs",
+            None,
+            Some(b"two\n"),
+            2_000,
+        );
+        let third = record(
+            &storage,
+            project,
+            &opencode,
+            "rust-engineer",
+            "gemini",
+            "s3",
+            "c.rs",
+            None,
+            Some(b"three\n"),
+            3_000,
+        );
+        let other = record(
+            &storage,
+            project,
+            &codex,
+            "main",
+            "gpt",
+            "s4",
+            "d.rs",
+            None,
+            Some(b"four\n"),
+            4_000,
+        );
+
+        let hierarchy = storage.hierarchy();
+        let tools = hierarchy
+            .children(
+                project,
+                &HierarchyParent::default(),
+                &HierarchyFilter::default(),
+                0,
+                50,
+            )
+            .expect("tools");
+        let opencode_node = tools
+            .nodes
+            .iter()
+            .find(|node| node.tool.as_deref() == Some("opencode"))
+            .expect("opencode node");
+
+        let bare = HierarchyParent {
+            level: Some(HierarchyLevel::Tools),
+            tool: Some("opencode".to_string()),
+            ..HierarchyParent::default()
+        };
+        let bare_ids = collect_tool_change_sets(&hierarchy, project, &bare);
+        let sentinel_ids =
+            collect_tool_change_sets(&hierarchy, project, &tool_level_sentinel_parent("opencode"));
+
+        assert_eq!(
+            sentinel_ids, bare_ids,
+            "identity sentinels must not change the tool selection scope"
+        );
+        assert_eq!(bare_ids.len() as u64, opencode_node.change_set_count);
+        let mut expected = vec![first.get(), second.get(), third.get()];
+        expected.sort_unstable();
+        assert_eq!(bare_ids, expected);
+        assert!(
+            !bare_ids.contains(&other.get()),
+            "a tool node never covers another tool"
+        );
     }
 }
