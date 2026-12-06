@@ -308,7 +308,7 @@
     text-align: left;
 }
 .recovery-hierarchy-toggle:hover { background: var(--au-surface-hover, rgba(127,127,127,0.06)); }
-.recovery-hierarchy-panel { padding: 0 var(--au-space-3) var(--au-space-3); min-width: 0; }
+.recovery-hierarchy-panel { padding: 0 var(--au-space-3) var(--au-space-3); min-width: 0; min-height: 0; }
 .recovery-breadcrumb {
     display: flex;
     flex-wrap: wrap;
@@ -328,12 +328,14 @@
     gap: var(--au-space-4);
     align-items: stretch;
     min-width: 0;
+    min-height: 0;
 }
 .recovery-plan-files, .recovery-diff-panel {
     display: flex;
     flex-direction: column;
     gap: var(--au-space-3);
     min-width: 0;
+    min-height: 0;
     padding: var(--au-space-3);
     border: 1px solid var(--au-border);
     border-radius: var(--au-radius-md);
@@ -370,6 +372,11 @@
 .recovery-file-search input:focus { outline: none; }
 .recovery-file-search:focus-within { outline: 2px solid var(--au-focus-ring); outline-offset: 1px; }
 
+/*
+ * The planned file list is an independent scroll region: it is bounded and
+ * scrolls itself, so a plan with hundreds of files never stretches the page
+ * or the diff pane next to it.
+ */
 .recovery-file-list {
     display: flex;
     flex-direction: column;
@@ -378,8 +385,11 @@
     padding: 0;
     list-style: none;
     max-height: 32rem;
-    overflow: auto;
     min-width: 0;
+    min-height: 0;
+    overflow-x: hidden;
+    overflow-y: auto;
+    overscroll-behavior: contain;
 }
 .recovery-file-row { display: flex; align-items: flex-start; gap: var(--au-space-2); min-width: 0; }
 .recovery-file-row__check { margin-top: 0.65rem; flex: 0 0 auto; }
@@ -411,8 +421,26 @@
 }
 .recovery-file__reason { padding: 0 var(--au-space-3) var(--au-space-2); color: var(--au-text-subtle); font-size: var(--au-text-xs); }
 
-.recovery-diff-panel { overflow: hidden; }
+/*
+ * The diff pane is the second independent scroll region. It is bounded to the
+ * same height as the file list and scrolls vertically on its own; the diff
+ * viewer keeps horizontal scrolling for long lines, so the two axes never
+ * stack inside each other.
+ */
+.recovery-diff-panel {
+    max-height: 32rem;
+    overflow-x: hidden;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+}
 .recovery-diff-panel .au-diff-view { min-width: 0; }
+.recovery-diff-panel .recovery-diff-panel__head {
+    position: sticky;
+    top: 0;
+    z-index: var(--au-z-sticky);
+    padding-bottom: var(--au-space-2);
+    background-color: var(--au-surface);
+}
 
 .recovery-hunks {
     display: flex;
@@ -500,6 +528,17 @@
 .recovery-tree__toolbar input[type='text'] { flex: 1 1 8rem; max-width: 12rem; }
 .recovery-tree__date { display: inline-flex; align-items: center; gap: var(--au-space-2); font-size: var(--au-text-xs); color: var(--au-text-subtle); }
 .recovery-tree__list { margin: 0; padding: 0; list-style: none; min-width: 0; }
+/*
+ * Only the root list gets a viewport: nested levels stay in the same scroll
+ * region so a deep hierarchy never produces a scrollbar inside a scrollbar.
+ */
+.recovery-tree > .recovery-tree__list {
+    max-height: 22rem;
+    min-height: 0;
+    overflow-x: hidden;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+}
 .recovery-tree__item { min-width: 0; }
 .recovery-tree__row {
     display: flex;
