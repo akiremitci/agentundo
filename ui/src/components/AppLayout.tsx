@@ -83,12 +83,12 @@ export function AppLayout() {
 
     return (
         <div className="app-shell" data-sidebar={sidebarCollapsed ? 'collapsed' : 'expanded'}>
-            <SidebarNav
-                collapsed={sidebarCollapsed}
-                onToggle={() => setSidebarCollapsed((current) => !current)}
-            />
-            <div className="app-main">
-                <AppHeader />
+            <AppHeader />
+            <div className="app-body">
+                <SidebarNav
+                    collapsed={sidebarCollapsed}
+                    onToggle={() => setSidebarCollapsed((current) => !current)}
+                />
                 <main className="app-content" id="main-content">
                     <div className="app-content__inner">
                         <AppRoutes />

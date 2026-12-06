@@ -351,8 +351,10 @@ describe('DashboardPage', () => {
         renderPage();
 
         expect(await screen.findByText('Loading projects…')).toBeInTheDocument();
-        expect(screen.getByText('Loading activity…')).toBeInTheDocument();
-        expect(screen.getByText('Loading recovery readiness…')).toBeInTheDocument();
+        // Each widget settles on its own read; `findBy` waits for the render
+        // instead of relying on the microtask flush of the assertion above.
+        expect(await screen.findByText('Loading activity…')).toBeInTheDocument();
+        expect(await screen.findByText('Loading recovery readiness…')).toBeInTheDocument();
     });
 
     it('keeps the other widgets readable when the activity read fails', async () => {
@@ -363,12 +365,16 @@ describe('DashboardPage', () => {
         renderPage();
 
         expect(await screen.findByText(/database is locked/)).toBeInTheDocument();
-        expect(screen.getByRole('alert')).toHaveTextContent('Activity could not be read');
+        expect(await screen.findByRole('alert')).toHaveTextContent(
+            'Activity could not be read',
+        );
         expect(
-            screen.getByRole('list', { name: 'Registered projects' }),
+            await screen.findByRole('list', { name: 'Registered projects' }),
         ).toBeInTheDocument();
         const recovery = await screen.findByRole('region', { name: 'Recovery readiness' });
-        expect(definitionValues(recovery)).toContain('3');
+        // The journal read is independent of the failed activity read; wait for
+        // its payload instead of assuming it landed with the previous render.
+        await waitFor(() => expect(definitionValues(recovery)).toContain('3'));
         // A failed read never masquerades as an empty history.
         expect(
             screen.queryByText('No agent operation has been recorded yet.'),
@@ -381,11 +387,13 @@ describe('DashboardPage', () => {
         renderPage();
 
         expect(await screen.findByText(/the journal cannot be opened/)).toBeInTheDocument();
-        expect(screen.getByRole('alert')).toHaveTextContent(
+        expect(await screen.findByRole('alert')).toHaveTextContent(
             'Recovery readiness could not be read',
         );
-        expect(screen.getByText('120 recorded operations')).toBeInTheDocument();
-        expect(screen.getByRole('list', { name: 'Last operations' })).toBeInTheDocument();
+        expect(await screen.findByText('120 recorded operations')).toBeInTheDocument();
+        expect(
+            await screen.findByRole('list', { name: 'Last operations' }),
+        ).toBeInTheDocument();
     });
 
     it('points at the Projects screen when no project is registered', async () => {
@@ -735,8 +743,12 @@ describe('DashboardPage metrics and charts', () => {
         expect(within(metricByLabel(metrics, 'Registered projects')).getByText('2')).toBeInTheDocument();
         expect(within(metricByLabel(metrics, 'Recorded operations')).getByText('120')).toBeInTheDocument();
         expect(within(metricByLabel(metrics, 'Agents recorded')).getByText('2')).toBeInTheDocument();
-        // The journal tile reports the verbatim `recovery_status` total.
-        expect(within(metricByLabel(metrics, 'Recovery journal')).getByText('5')).toBeInTheDocument();
+        // The journal tile reports the verbatim `recovery_status` total. The
+        // status read settles independently of the activity read, so wait for
+        // it instead of relying on the previous `findBy`'s flush.
+        await waitFor(() =>
+            expect(within(metricByLabel(metrics, 'Recovery journal')).getByText('5')).toBeInTheDocument(),
+        );
         expect(
             within(metricByLabel(metrics, 'Recovery journal')).getByText('3 applied'),
         ).toBeInTheDocument();

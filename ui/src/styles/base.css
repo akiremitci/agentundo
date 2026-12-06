@@ -13,10 +13,30 @@
     box-sizing: border-box;
 }
 
+/*
+ * The document is pinned to the window and never scrolls. The shell owns the
+ * full viewport height; only the designated content region inside it scrolls.
+ * Without the `overflow: hidden` pair WebKit keeps the document scrollable and
+ * an overscroll gestures the whole application (header and sidebar included),
+ * which is also what leaves unpainted tiles behind in WKWebView. Keeping the
+ * scrolling inside one element avoids both.
+ */
 html,
 body,
 #root {
     height: 100%;
+    min-height: 0;
+    overflow: hidden;
+}
+
+html,
+body {
+    overscroll-behavior: none;
+}
+
+#root {
+    display: flex;
+    flex-direction: column;
 }
 
 body {
