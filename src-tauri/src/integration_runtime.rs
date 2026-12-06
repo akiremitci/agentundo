@@ -33,9 +33,9 @@ use std::time::Duration;
 use crate::state::AppState;
 use agentundo_core::integration::{AdapterCapability, AdapterEvent, AdapterEventKind, EventSink};
 use agentundo_core::ProjectRepository;
-use agentundo_core::{Project, ProjectId, Timestamp};
+use agentundo_core::{Project, ProjectId, Timestamp, ToolId};
 use agentundo_integrations::poller::{bundled_adapters, AdapterRuntime};
-use agentundo_integrations::{PollContext, ToolAdapter};
+use agentundo_integrations::{PollContext, PollCursor, ToolAdapter};
 use agentundo_storage::{Storage, StorageEventSink};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -138,11 +138,62 @@ pub struct IntegrationAdapterDto {
 /// Callback that receives live events from the polling thread.
 type LiveNotifier = Arc<dyn Fn(IntegrationLiveEvent) + Send + Sync>;
 
+/// The cursor value last known to be durable in storage.
+///
+/// An adapter advances its in-memory cursor while it reads records, before the
+/// runtime submits the events those records describe. Only a cycle whose events
+/// were all recorded may keep that advance, so this checkpoint remembers the
+/// value that matches storage: a failed cycle restores the adapter to it and the
+/// next poll reads the same records again instead of skipping them.
+#[derive(Clone, Debug)]
+struct CursorCheckpoint {
+    durable: String,
+}
+
+impl CursorCheckpoint {
+    /// Builds a checkpoint from the cursor stored for an adapter.
+    ///
+    /// An adapter that never persisted a cursor starts from an empty one. A
+    /// damaged value is treated the same way: rollback must always load a valid
+    /// cursor, otherwise it would silently do nothing and lose the failed batch.
+    fn restored(stored: Option<&str>) -> Self {
+        Self {
+            durable: stored
+                .filter(|value| serde_json::from_str::<PollCursor>(value).is_ok())
+                .map(str::to_owned)
+                .unwrap_or_else(empty_cursor_json),
+        }
+    }
+
+    /// The cursor value that matches storage.
+    fn durable(&self) -> &str {
+        &self.durable
+    }
+
+    /// Promotes a cursor to durable after it was written to storage.
+    fn commit(&mut self, cursor: &str) {
+        self.durable = cursor.to_owned();
+    }
+
+    /// Restores the adapter's in-memory cursor to the durable value.
+    fn rollback(&self, runtime: &mut AdapterRuntime) {
+        runtime.load_cursor_json(Some(self.durable()));
+    }
+}
+
+/// Serialized empty cursor, used before an adapter has persisted anything.
+fn empty_cursor_json() -> String {
+    serde_json::to_string(&PollCursor::default())
+        .unwrap_or_else(|_| r#"{"counters":{},"marks":{},"offsets":{}}"#.to_string())
+}
+
 /// One runtime record: a project and an adapter.
 struct ProjectAdapter {
     project: Project,
     runtime: AdapterRuntime,
     was_detected: bool,
+    /// Cursor value that is currently stored for this adapter.
+    checkpoint: CursorCheckpoint,
 }
 
 struct Inner {
@@ -327,6 +378,76 @@ impl IntegrationRuntime {
         }
     }
 
+    /// Persists the cursor of a fully consumed cycle and marks it durable.
+    ///
+    /// The checkpoint is promoted only after the write succeeds. A failed write
+    /// therefore leaves the previous durable value in place, so a later rollback
+    /// cannot skip a batch whose events were never recorded.
+    fn commit_cursor(
+        &self,
+        project_id: ProjectId,
+        tool: &str,
+        tool_record: Option<ToolId>,
+        cursor: &str,
+    ) {
+        let Some(tool_record) = tool_record else {
+            return;
+        };
+        if self
+            .storage
+            .integrations()
+            .save_adapter_cursor(project_id, tool_record, cursor, Timestamp::now())
+            .is_err()
+        {
+            return;
+        }
+        let mut inner = self.lock();
+        if let Some(adapter) = inner
+            .adapters
+            .iter_mut()
+            .find(|adapter| adapter.project.id == project_id && adapter.runtime.key() == tool)
+        {
+            adapter.checkpoint.commit(cursor);
+        }
+    }
+
+    /// Records the outcome of one adapter cycle.
+    ///
+    /// A fully recorded batch advances the cursor; a partly recorded batch
+    /// returns the adapter to its durable value so the next poll reads it again.
+    fn settle_cursor(
+        &self,
+        project_id: ProjectId,
+        tool: &str,
+        tool_record: Option<ToolId>,
+        cursor: &str,
+        consumed: bool,
+    ) {
+        if consumed {
+            self.commit_cursor(project_id, tool, tool_record, cursor);
+        } else {
+            self.rollback_cursor(project_id, tool);
+        }
+    }
+
+    /// Returns one adapter's in-memory cursor to its last durable value.
+    ///
+    /// Adapters set their marks while reading, before the events are submitted,
+    /// so without this a failed submission would leave the in-memory cursor ahead
+    /// of storage and the next poll would silently skip the failed batch. Only
+    /// the named adapter of the named project is touched.
+    fn rollback_cursor(&self, project_id: ProjectId, tool: &str) {
+        let mut inner = self.lock();
+        let Some(adapter) = inner
+            .adapters
+            .iter_mut()
+            .find(|adapter| adapter.project.id == project_id && adapter.runtime.key() == tool)
+        else {
+            return;
+        };
+        adapter.checkpoint.rollback(&mut adapter.runtime);
+    }
+
     /// Makes sure one runtime exists per active project and adapter.
     fn ensure_project_adapters(&self) {
         let projects = match self.storage.projects().list() {
@@ -355,15 +476,21 @@ impl IntegrationRuntime {
                 // restart neither replays old records nor counts tokens twice.
                 let integrations = self.storage.integrations();
                 let at = Timestamp::now();
-                if let Ok(tool) = integrations.ensure_tool(&runtime.descriptor(), at) {
-                    if let Ok(Some(cursor)) = integrations.adapter_cursor(project.id, tool) {
-                        runtime.load_cursor_json(Some(&cursor));
-                    }
+                let stored_cursor = integrations
+                    .ensure_tool(&runtime.descriptor(), at)
+                    .ok()
+                    .and_then(|tool| integrations.adapter_cursor(project.id, tool).ok().flatten());
+                if let Some(cursor) = stored_cursor.as_deref() {
+                    runtime.load_cursor_json(Some(cursor));
                 }
+                // The checkpoint is the same value the adapter starts from: it is
+                // the only cursor a failed cycle may fall back to.
+                let checkpoint = CursorCheckpoint::restored(stored_cursor.as_deref());
                 inner.adapters.push(ProjectAdapter {
                     project: project.clone(),
                     runtime,
                     was_detected,
+                    checkpoint,
                 });
             }
         }
@@ -463,20 +590,23 @@ impl IntegrationRuntime {
                 // The cursor is the adapter's watermark: saving it is the point
                 // where a poll is declared consumed. A failed submission must
                 // therefore keep the previous cursor, otherwise the change it
-                // describes is gone for good. Retrying is safe because every
-                // recorded event carries a deduplication key.
+                // describes is gone for good. Both halves matter: storage is left
+                // untouched, and the adapter's in-memory cursor is rolled back to
+                // its last durable value, because adapters set their marks while
+                // reading, before the events are submitted.
+                //
+                // Replaying a partially submitted batch is safe. Change events
+                // deduplicate through the integration_events ledger (a repeated
+                // claim returns Duplicate), and session, agent and model events
+                // are upserts through the ensure_* paths, so an already recorded
+                // event is recognised instead of applied twice. A re-emitted
+                // event may notify the live screen again; that is accepted rather
+                // than building a second notification log.
                 let mut consumed = true;
                 match result {
                     Ok(events) => {
                         if events.is_empty() {
-                            if let Some(tool) = tool_record {
-                                let _ = integrations.save_adapter_cursor(
-                                    project_id,
-                                    tool,
-                                    &cursor,
-                                    Timestamp::now(),
-                                );
-                            }
+                            self.commit_cursor(project_id, tool, tool_record, &cursor);
                             continue;
                         }
                         let sink = StorageEventSink::new(
@@ -546,16 +676,7 @@ impl IntegrationRuntime {
                                 }
                             }
                         }
-                        if consumed {
-                            if let Some(tool) = tool_record {
-                                let _ = integrations.save_adapter_cursor(
-                                    project_id,
-                                    tool,
-                                    &cursor,
-                                    Timestamp::now(),
-                                );
-                            }
-                        }
+                        self.settle_cursor(project_id, tool, tool_record, &cursor, consumed);
                     }
                     Err(error) => {
                         if let Some(tool_id) = integrations
@@ -589,6 +710,9 @@ impl IntegrationRuntime {
                             at: Timestamp::now().as_millis(),
                             message: Some(error),
                         });
+                        // `poll` may have advanced the cursor before failing, so
+                        // the adapter is returned to the durable value as well.
+                        self.rollback_cursor(project_id, tool);
                     }
                 }
             }
@@ -883,6 +1007,14 @@ fn setup_steps(tool: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    use agentundo_core::integration::{
+        Attribution, AttributionConfidence, CapabilitySet, SessionRef, ToolDescriptor,
+        ToolEventContext, ToolKey,
+    };
+    use agentundo_core::ProjectName;
+    use agentundo_integrations::{AdapterError, PollCursor, ToolDetection};
     use agentundo_storage::{DataPaths, Storage};
 
     fn fixture() -> (tempfile::TempDir, Storage) {
@@ -890,6 +1022,219 @@ mod tests {
         let paths = DataPaths::from_root(temp.path().join("data")).expect("paths");
         let storage = Storage::open(paths).expect("opens");
         (temp, storage)
+    }
+
+    /// Adapter double that advances its cursor while "reading" and reports one
+    /// event the first time it sees a record.
+    struct ReplayingAdapter {
+        new_records: Arc<AtomicUsize>,
+    }
+
+    impl ToolAdapter for ReplayingAdapter {
+        fn key(&self) -> &'static str {
+            "test"
+        }
+
+        fn descriptor(&self) -> ToolDescriptor {
+            ToolDescriptor::new(
+                ToolKey::new("test").expect("tool key"),
+                "Test Adapter",
+                CapabilitySet::none(),
+            )
+            .expect("descriptor")
+        }
+
+        fn detect(&self, _home: &std::path::Path) -> ToolDetection {
+            ToolDetection::new(true)
+        }
+
+        fn poll(
+            &self,
+            context: &PollContext<'_>,
+            cursor: &mut PollCursor,
+        ) -> Result<Vec<AdapterEvent>, AdapterError> {
+            // Mirrors the real adapters: the mark is set while reading, before
+            // the runtime has submitted anything.
+            if cursor.mark("test.record").is_some() {
+                return Ok(Vec::new());
+            }
+            cursor.set_mark("test.record", "1");
+            self.new_records.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![AdapterEvent::new(
+                ToolEventContext {
+                    tool: ToolKey::new("test").expect("tool key"),
+                    instance: None,
+                    attribution: Attribution::new("test.source", AttributionConfidence::Reported)
+                        .expect("attribution"),
+                },
+                context.project,
+                SessionRef::new("session-1").expect("session"),
+                context.now,
+                AdapterEventKind::SessionEnded,
+            )])
+        }
+    }
+
+    /// Builds a runtime with one test adapter installed for one project.
+    fn adapter_fixture() -> (
+        tempfile::TempDir,
+        IntegrationRuntime,
+        Arc<AtomicUsize>,
+        ProjectId,
+    ) {
+        let (temp, storage) = fixture();
+        let runtime = IntegrationRuntime::new(storage);
+        // The project must exist in storage: the adapter cursor table references
+        // it, exactly as in the running application.
+        let project = runtime
+            .storage
+            .projects()
+            .register(
+                temp.path(),
+                Some(&ProjectName::new("cursor rollback probe").expect("project name")),
+            )
+            .expect("project registers");
+        let project_id = project.id;
+        let reads = Arc::new(AtomicUsize::new(0));
+        let adapter = AdapterRuntime::new(
+            Box::new(ReplayingAdapter {
+                new_records: reads.clone(),
+            }),
+            temp.path(),
+            true,
+        );
+        runtime.lock().adapters.push(ProjectAdapter {
+            project,
+            runtime: adapter,
+            was_detected: true,
+            checkpoint: CursorCheckpoint::restored(None),
+        });
+        (temp, runtime, reads, project_id)
+    }
+
+    fn poll_test_adapter(
+        runtime: &IntegrationRuntime,
+        context: &PollContext<'_>,
+    ) -> Vec<AdapterEvent> {
+        let mut inner = runtime.lock();
+        inner.adapters[0]
+            .runtime
+            .poll(context)
+            .expect("a poll succeeds")
+    }
+
+    /// A failed submission keeps the previous cursor. Because adapters set their
+    /// marks while reading, rolling back the in-memory cursor is what makes the
+    /// next poll re-read the batch instead of silently skipping it.
+    #[test]
+    fn a_failed_cycle_rolls_the_cursor_back_and_replays_the_batch() {
+        let (temp, runtime, reads, project_id) = adapter_fixture();
+        let context = PollContext {
+            project: project_id,
+            root: temp.path(),
+            home: temp.path(),
+            now: Timestamp::from_millis(2_000).expect("timestamp"),
+        };
+
+        assert_eq!(
+            poll_test_adapter(&runtime, &context).len(),
+            1,
+            "the first poll reads the new record"
+        );
+        let advanced = {
+            let inner = runtime.lock();
+            inner.adapters[0].runtime.cursor_json()
+        };
+        let durable = {
+            let inner = runtime.lock();
+            inner.adapters[0].checkpoint.durable().to_owned()
+        };
+        assert_ne!(
+            advanced, durable,
+            "the adapter advances its cursor while reading, before submission"
+        );
+
+        // Submission failed: nothing is written to storage and the in-memory
+        // cursor must fall back to the durable value.
+        runtime.settle_cursor(project_id, "test", None, &advanced, false);
+        let rolled_back = {
+            let inner = runtime.lock();
+            inner.adapters[0].runtime.cursor_json()
+        };
+        assert_eq!(rolled_back, durable, "the failed cycle is rolled back");
+
+        assert_eq!(
+            poll_test_adapter(&runtime, &context).len(),
+            1,
+            "the failed batch is polled again"
+        );
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            2,
+            "the record is read twice instead of being lost"
+        );
+    }
+
+    /// A consumed cycle keeps the advanced cursor and persists it, so the record
+    /// is not emitted again.
+    #[test]
+    fn a_consumed_cycle_persists_and_keeps_the_cursor() {
+        let (temp, runtime, reads, project_id) = adapter_fixture();
+        let context = PollContext {
+            project: project_id,
+            root: temp.path(),
+            home: temp.path(),
+            now: Timestamp::from_millis(2_000).expect("timestamp"),
+        };
+
+        assert_eq!(poll_test_adapter(&runtime, &context).len(), 1);
+        let cursor = {
+            let inner = runtime.lock();
+            inner.adapters[0].runtime.cursor_json()
+        };
+        let descriptor = {
+            let inner = runtime.lock();
+            inner.adapters[0].runtime.descriptor()
+        };
+        let tool = runtime
+            .storage
+            .integrations()
+            .ensure_tool(
+                &descriptor,
+                Timestamp::from_millis(2_000).expect("timestamp"),
+            )
+            .expect("tool");
+
+        runtime.settle_cursor(project_id, "test", Some(tool), &cursor, true);
+
+        assert_eq!(
+            runtime
+                .storage
+                .integrations()
+                .adapter_cursor(project_id, tool)
+                .expect("reads"),
+            Some(cursor.clone()),
+            "the consumed cursor is persisted"
+        );
+        assert_eq!(
+            runtime.lock().adapters[0].checkpoint.durable(),
+            cursor.as_str(),
+            "the persisted cursor becomes the durable value"
+        );
+
+        // A later failing cycle falls back to this cursor, not the empty start.
+        runtime.rollback_cursor(project_id, "test");
+        let after = {
+            let inner = runtime.lock();
+            inner.adapters[0].runtime.cursor_json()
+        };
+        assert_eq!(after, cursor, "a consumed cursor is not rolled back");
+
+        assert!(
+            poll_test_adapter(&runtime, &context).is_empty(),
+            "a consumed record is not re-emitted"
+        );
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
     }
 
     #[test]
