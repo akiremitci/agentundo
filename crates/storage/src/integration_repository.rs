@@ -996,45 +996,79 @@ impl SqliteIntegrationRepository {
         at: Timestamp,
     ) -> StorageResult<bool> {
         validate_reference(external_ref, "external reference")?;
-        self.database.with_connection(|connection| {
-            // The annotation is scoped to the change set's own project; a
-            // mismatched project is refused instead of linking across projects.
-            let owner: Option<i64> = connection
-                .query_row(
-                    "SELECT project_id FROM change_sets WHERE id = ?1",
-                    [change_set.get()],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            if owner != Some(project.get()) {
-                return Err(StorageError::NotFound {
-                    entity: "change set",
-                    id: change_set.get().to_string(),
-                });
+        self.in_transaction(|transaction| {
+            annotate_change_set_tx(
+                transaction,
+                project,
+                change_set,
+                tool,
+                instance,
+                agent,
+                segment,
+                model,
+                external_ref,
+                attribution,
+                at,
+            )
+        })
+    }
+
+    /// Attaches late metadata and consumes the delivering event's claim.
+    ///
+    /// This is the delivery form of [`Self::annotate_change_set`]: the adapter
+    /// has learned the agent, model or external reference of a revision the
+    /// watcher already recorded. When the delivery carries a deduplication key,
+    /// the key is claimed and completed in the *same* transaction as the
+    /// annotation, so a retry finds a completed claim and changes nothing
+    /// ([`IngestOutcome::Duplicate`]) and a failed annotation rolls the claim
+    /// back instead of stranding it. A claim row is never committed without the
+    /// change set it delivered, and this path never inserts a change set.
+    #[allow(clippy::too_many_arguments)]
+    pub fn annotate_change_set_with_claim(
+        &self,
+        project: ProjectId,
+        change_set: ChangeSetId,
+        tool: ToolId,
+        scope: &str,
+        instance: Option<ToolInstanceId>,
+        agent: Option<AgentId>,
+        segment: Option<ExecutionSegmentId>,
+        model: &ModelContext,
+        external_ref: Option<&str>,
+        dedup_key: Option<&str>,
+        attribution: &Attribution,
+        at: Timestamp,
+    ) -> StorageResult<IngestOutcome> {
+        validate_reference(external_ref, "external reference")?;
+        validate_reference(dedup_key, "deduplication key")?;
+        self.in_transaction(|transaction| {
+            if let Some(key) = dedup_key {
+                match claim_event_tx(transaction, project, tool, scope, key, at)? {
+                    ClaimOutcome::Claimed => {}
+                    ClaimOutcome::Duplicate(change_set) => {
+                        return Ok(IngestOutcome::Duplicate {
+                            change_set: Some(change_set),
+                        });
+                    }
+                }
             }
-            let inserted = connection.execute(
-                "INSERT INTO change_set_annotations
-                    (change_set_id, tool_id, tool_instance_id, agent_id,
-                     execution_segment_id, router, provider, model, external_ref,
-                     attribution_source, attribution_confidence, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
-                 ON CONFLICT (change_set_id) DO NOTHING",
-                params![
-                    change_set.get(),
-                    tool.get(),
-                    instance.map(ToolInstanceId::get),
-                    agent.map(AgentId::get),
-                    segment.map(ExecutionSegmentId::get),
-                    model.router(),
-                    model.provider(),
-                    model.model(),
-                    external_ref,
-                    attribution.source(),
-                    attribution.confidence().as_str(),
-                    at.as_millis()
-                ],
+            annotate_change_set_tx(
+                transaction,
+                project,
+                change_set,
+                tool,
+                instance,
+                agent,
+                segment,
+                model,
+                external_ref,
+                attribution,
+                at,
             )?;
-            Ok(inserted > 0)
+            if let Some(key) = dedup_key {
+                complete_event_tx(transaction, project, tool, scope, key, change_set)?;
+            }
+            Ok(IngestOutcome::Applied)
         })
     }
 
@@ -1198,6 +1232,64 @@ impl SqliteIntegrationRepository {
             Ok(value)
         })
     }
+}
+
+/// Inserts one annotation for a change set inside the caller's transaction.
+///
+/// The annotation is scoped to the change set's own project; a mismatched
+/// project is refused instead of linking across projects. An annotation that
+/// already exists is left untouched, so re-delivery never changes recorded
+/// history. Returns whether a new row was inserted.
+#[allow(clippy::too_many_arguments)]
+fn annotate_change_set_tx(
+    transaction: &Transaction<'_>,
+    project: ProjectId,
+    change_set: ChangeSetId,
+    tool: ToolId,
+    instance: Option<ToolInstanceId>,
+    agent: Option<AgentId>,
+    segment: Option<ExecutionSegmentId>,
+    model: &ModelContext,
+    external_ref: Option<&str>,
+    attribution: &Attribution,
+    at: Timestamp,
+) -> StorageResult<bool> {
+    let owner: Option<i64> = transaction
+        .query_row(
+            "SELECT project_id FROM change_sets WHERE id = ?1",
+            [change_set.get()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if owner != Some(project.get()) {
+        return Err(StorageError::NotFound {
+            entity: "change set",
+            id: change_set.get().to_string(),
+        });
+    }
+    let inserted = transaction.execute(
+        "INSERT INTO change_set_annotations
+            (change_set_id, tool_id, tool_instance_id, agent_id,
+             execution_segment_id, router, provider, model, external_ref,
+             attribution_source, attribution_confidence, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+         ON CONFLICT (change_set_id) DO NOTHING",
+        params![
+            change_set.get(),
+            tool.get(),
+            instance.map(ToolInstanceId::get),
+            agent.map(AgentId::get),
+            segment.map(ExecutionSegmentId::get),
+            model.router(),
+            model.provider(),
+            model.model(),
+            external_ref,
+            attribution.source(),
+            attribution.confidence().as_str(),
+            at.as_millis()
+        ],
+    )?;
+    Ok(inserted > 0)
 }
 
 /// Duration after which a legacy in-progress claim is considered abandoned.
@@ -2471,6 +2563,157 @@ mod tests {
             IngestOutcome::Recorded { .. }
         ));
         assert_eq!(count_uncompleted_claims(&storage), 0);
+    }
+
+    /// The annotate delivery is a delivery like any other: its deduplication
+    /// key is claimed and completed with the change set it annotated, and a
+    /// duplicate finds the completed claim instead of annotating again.
+    #[test]
+    fn an_annotation_delivery_claims_its_key_and_a_duplicate_is_reported() {
+        let (_temp, storage, project) = fixture();
+        let integrations = storage.integrations();
+        let tool = integrations
+            .ensure_tool(
+                &descriptor("opencode", "OpenCode"),
+                Timestamp::from_millis(1_000).expect("timestamp"),
+            )
+            .expect("tool");
+        let change_set = match integrations
+            .ingest_change_set(request(
+                project,
+                descriptor("opencode", "OpenCode"),
+                Some("workspace"),
+                "session-1",
+                Some("main"),
+                model("deepseek", "deepseek-v4.1"),
+                changes(&storage, "src/lib.rs", b"content"),
+                1_000,
+            ))
+            .expect("records")
+        {
+            IngestOutcome::Recorded { change_set } => change_set,
+            other => panic!("expected a recording, got {other:?}"),
+        };
+
+        let annotate = |dedup_key: &str, at: i64| {
+            integrations.annotate_change_set_with_claim(
+                project,
+                change_set,
+                tool,
+                "workspace",
+                None,
+                None,
+                None,
+                &model("deepseek", "deepseek-v4.1"),
+                Some("part-1"),
+                Some(dedup_key),
+                &attribution(),
+                Timestamp::from_millis(at).expect("timestamp"),
+            )
+        };
+
+        assert_eq!(
+            annotate("annotation-1", 2_000).expect("annotates"),
+            IngestOutcome::Applied
+        );
+        assert_eq!(
+            annotate("annotation-1", 2_100).expect("duplicate"),
+            IngestOutcome::Duplicate {
+                change_set: Some(change_set)
+            }
+        );
+
+        let ledger: Vec<(String, Option<i64>)> = storage
+            .database()
+            .with_connection(|connection| {
+                let mut statement = connection.prepare(
+                    "SELECT dedup_key, change_set_id FROM integration_events
+                     ORDER BY dedup_key",
+                )?;
+                let rows = statement
+                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(rows)
+            })
+            .expect("reads the ledger");
+        assert_eq!(
+            ledger,
+            vec![("annotation-1".to_string(), Some(change_set.get()))],
+            "one delivered annotation leaves one completed claim"
+        );
+
+        let annotations: i64 = storage
+            .database()
+            .with_connection(|connection| {
+                Ok(connection.query_row(
+                    "SELECT COUNT(*) FROM change_set_annotations WHERE change_set_id = ?1",
+                    [change_set.get()],
+                    |row| row.get(0),
+                )?)
+            })
+            .expect("counts annotations");
+        assert_eq!(annotations, 1, "a duplicate never annotates twice");
+    }
+
+    /// A failure after the claim must roll the claim back with the annotation:
+    /// no delivery may be left "in progress" outside a transaction.
+    #[test]
+    fn a_failed_annotation_does_not_strand_its_claim() {
+        let (_temp, storage, project) = fixture();
+        let integrations = storage.integrations();
+        let tool = integrations
+            .ensure_tool(
+                &descriptor("opencode", "OpenCode"),
+                Timestamp::from_millis(1_000).expect("timestamp"),
+            )
+            .expect("tool");
+        let IngestOutcome::Recorded { change_set } = integrations
+            .ingest_change_set(request(
+                project,
+                descriptor("opencode", "OpenCode"),
+                Some("workspace"),
+                "session-1",
+                Some("main"),
+                model("deepseek", "deepseek-v4.1"),
+                changes(&storage, "src/lib.rs", b"content"),
+                1_000,
+            ))
+            .expect("records")
+        else {
+            panic!("expected a recording");
+        };
+
+        // An agent identifier that does not exist violates the annotation's
+        // foreign key after the claim was taken.
+        let error = integrations
+            .annotate_change_set_with_claim(
+                project,
+                change_set,
+                tool,
+                "workspace",
+                None,
+                Some(AgentId::new(999_999).expect("id")),
+                None,
+                &model("deepseek", "deepseek-v4.1"),
+                None,
+                Some("annotation-broken"),
+                &attribution(),
+                Timestamp::from_millis(2_000).expect("timestamp"),
+            )
+            .expect_err("an unknown agent must fail the annotation");
+        assert!(matches!(error, StorageError::Database { .. }), "{error}");
+        assert_eq!(count_uncompleted_claims(&storage), 0);
+        let rows: i64 = storage
+            .database()
+            .with_connection(|connection| {
+                Ok(connection.query_row(
+                    "SELECT COUNT(*) FROM integration_events WHERE dedup_key = 'annotation-broken'",
+                    [],
+                    |row| row.get(0),
+                )?)
+            })
+            .expect("counts");
+        assert_eq!(rows, 0, "the rolled-back claim is not left behind");
     }
 
     #[test]

@@ -164,8 +164,7 @@ impl StorageEventSink {
             // built-in watcher recorded this revision first. The new, more
             // trustworthy metadata is attached as an annotation instead of a
             // second change set; the original record keeps its attribution.
-            self.annotate_existing(event, operation, &relatives)?;
-            return Ok(IngestOutcome::Applied);
+            return self.annotate_existing(event, operation, &relatives);
         }
 
         let agent = self.known_agent(&event.session, Self::scope_of(event))?;
@@ -199,37 +198,49 @@ impl StorageEventSink {
     /// newest recorded change set. A partial or ambiguous match is left alone:
     /// guessing which historical record a late event describes would misattribute
     /// history, which is worse than showing no link.
+    ///
+    /// The annotation may also be the first attributed signal of a session: a
+    /// constant agent never emits `AgentChanged`, so nothing else would ever open
+    /// the first segment. The agent is therefore resolved from reported evidence
+    /// (the session row, the agent cache, or an existing segment) exactly as the
+    /// recording path resolves it, and when no segment exists yet a new one is
+    /// opened before the annotation, so the fact it produces carries its agent
+    /// and segment. Without such evidence nothing is invented: the annotation
+    /// stays provider/model only.
     fn annotate_existing(
         &self,
         event: &AdapterEvent,
         operation: &agentundo_core::integration::OperationObservation,
         relatives: &BTreeSet<PathBuf>,
-    ) -> CoreResult<()> {
+    ) -> CoreResult<IngestOutcome> {
         if relatives.is_empty() {
-            return Ok(());
+            return Ok(IngestOutcome::Applied);
         }
         let changes = self.storage.changes();
         let mut common: Option<agentundo_core::ChangeSetId> = None;
         for relative in relatives {
             let sets = changes.change_sets_for_file(self.project, relative, 1)?;
             let Some(first) = sets.first() else {
-                return Ok(());
+                return Ok(IngestOutcome::Applied);
             };
             let Some(id) = first.id() else {
-                return Ok(());
+                return Ok(IngestOutcome::Applied);
             };
             match common {
                 None => common = Some(id),
-                Some(existing) if existing != id => return Ok(()),
+                Some(existing) if existing != id => return Ok(IngestOutcome::Applied),
                 Some(_) => {}
             }
         }
+        // Without a recorded change set there is nothing to annotate, so the
+        // delivery is not claimed: it may still be annotatable on a retry.
         let Some(change_set) = common else {
-            return Ok(());
+            return Ok(IngestOutcome::Applied);
         };
 
         let integrations = self.storage.integrations();
         let tool = self.registered_tool()?;
+        let scope = Self::scope_of(event);
         let instance = integrations.ensure_instance(
             self.project,
             tool,
@@ -237,29 +248,61 @@ impl StorageEventSink {
             event.at,
         )?;
         let session = self.session_id(event)?;
-        let segment = match session {
+        let latest = match session {
             Some(session) => integrations.latest_segment(session)?,
             None => None,
         };
-        let agent = match segment.as_ref() {
-            Some(segment) => integrations
-                .agent_by_id(segment.agent)?
-                .map(|agent| agent.id),
-            None => None,
+        let (agent, segment) = match latest {
+            // A segment already in use identifies the work; its agent is the one
+            // that was actually running when the revision was recorded.
+            Some(segment) => {
+                let agent = integrations
+                    .agent_by_id(segment.agent)?
+                    .map(|agent| agent.id);
+                (agent, Some(segment.id))
+            }
+            // No segment exists yet, so this annotation opens the first one from
+            // the agent the session reported. Without a reported agent the work
+            // stays honestly unknown.
+            None => match (session, self.known_agent(&event.session, scope)?) {
+                (Some(session), Some(identity)) => {
+                    let agent = integrations.ensure_agent(
+                        self.project,
+                        tool,
+                        instance,
+                        scope,
+                        &identity,
+                        event.at,
+                    )?;
+                    let segment = integrations.ensure_segment(
+                        self.project,
+                        session,
+                        agent,
+                        &operation.model,
+                        event.at,
+                    )?;
+                    (Some(agent), Some(segment))
+                }
+                _ => (None, None),
+            },
         };
-        integrations.annotate_change_set(
-            self.project,
-            change_set,
-            tool,
-            instance,
-            agent,
-            segment.map(|segment| segment.id),
-            &operation.model,
-            operation.external_ref.as_deref(),
-            &event.context.attribution,
-            event.at,
-        )?;
-        Ok(())
+
+        integrations
+            .annotate_change_set_with_claim(
+                self.project,
+                change_set,
+                tool,
+                scope,
+                instance,
+                agent,
+                segment,
+                &operation.model,
+                operation.external_ref.as_deref(),
+                operation.dedup_key.as_deref(),
+                &event.context.attribution,
+                event.at,
+            )
+            .map_err(CoreError::from)
     }
 }
 
@@ -321,14 +364,47 @@ impl EventSink for StorageEventSink {
             }
             AdapterEventKind::ModelChanged(model) => {
                 if let Some(session) = self.session_id(&event)? {
-                    // A model change before any segment exists has nothing to
-                    // split; the first change event will open the segment.
-                    let _ = self.storage.integrations().ensure_segment_for_session(
-                        self.project,
-                        session,
-                        model,
-                        event.at,
-                    );
+                    let integrations = self.storage.integrations();
+                    if integrations.latest_segment(session)?.is_some() {
+                        // A reported model change splits the segment that is
+                        // already running.
+                        integrations.ensure_segment_for_session(
+                            self.project,
+                            session,
+                            model,
+                            event.at,
+                        )?;
+                    } else if let Some(identity) =
+                        self.known_agent(&event.session, Self::scope_of(&event))?
+                    {
+                        // The first model report of a session with no segment is
+                        // the first attributed signal: it opens the first
+                        // segment. The agent comes only from reported evidence;
+                        // a session without one keeps no segment instead of
+                        // inventing an identity.
+                        let tool = self.registered_tool()?;
+                        let instance = integrations.ensure_instance(
+                            self.project,
+                            tool,
+                            event.context.instance.as_ref(),
+                            event.at,
+                        )?;
+                        let agent = integrations.ensure_agent(
+                            self.project,
+                            tool,
+                            instance,
+                            Self::scope_of(&event),
+                            &identity,
+                            event.at,
+                        )?;
+                        integrations.ensure_segment(
+                            self.project,
+                            session,
+                            agent,
+                            model,
+                            event.at,
+                        )?;
+                    }
                 }
                 Ok(IngestOutcome::Applied)
             }
@@ -402,9 +478,9 @@ mod tests {
     use agentundo_core::integration::{
         AdapterCapability, AgentIdentity, AgentKind, Attribution, AttributionConfidence,
         CapabilitySet, CapabilitySupport, IntegrationMechanism, ObservedFile, OperationKind,
-        OperationObservation, ToolEventContext, ToolKey,
+        OperationObservation, RunState, ToolEventContext, ToolKey, UsageReport,
     };
-    use agentundo_core::{ProjectRepository, Timestamp};
+    use agentundo_core::{ChangeSetId, ProjectRepository, SessionId, Timestamp};
     use std::path::Path;
 
     use crate::data_dir::DataPaths;
@@ -577,7 +653,8 @@ mod tests {
             .expect("reads");
         assert_eq!(annotations, 1);
 
-        // Re-delivery does not add another annotation or change set.
+        // Re-delivery finds the completed claim. It is a duplicate: neither
+        // another annotation nor another change set is written.
         let again = sink
             .submit(event(
                 project.id,
@@ -595,7 +672,12 @@ mod tests {
                 at(2_200),
             ))
             .expect("submits");
-        assert_eq!(again, IngestOutcome::Applied);
+        assert_eq!(
+            again,
+            IngestOutcome::Duplicate {
+                change_set: Some(change_set)
+            }
+        );
         let annotations: i64 = storage
             .database()
             .with_connection(|connection| {
@@ -760,6 +842,543 @@ mod tests {
             .expect("agent lookup")
             .expect("agent exists");
         assert_eq!(stored.name, "build");
+        let _ = temp;
+    }
+
+    /// Resolves the local session an adapter reference maps to.
+    fn session_of(storage: &Storage, project: ProjectId, reference: &str) -> SessionId {
+        let integrations = storage.integrations();
+        let tool = integrations
+            .tool(&ToolKey::new("opencode").expect("key"))
+            .expect("tool")
+            .expect("registered");
+        integrations
+            .session_by_ref(
+                project,
+                tool.id,
+                "",
+                &SessionRef::new(reference).expect("reference"),
+            )
+            .expect("lookup")
+            .expect("session")
+    }
+
+    /// Records one revision exactly as the built-in watcher does: no agent, no
+    /// segment and no deduplication key.
+    fn watcher_records(
+        storage: &Storage,
+        project: &Project,
+        path: &str,
+        at: Timestamp,
+    ) -> ChangeSetId {
+        let relatives = BTreeSet::from([PathBuf::from(path)]);
+        let files =
+            observe_changes(storage, project.id, &project.root, &relatives).expect("observes");
+        assert!(!files.is_empty(), "the watcher must see a new revision");
+        let watcher = ToolDescriptor::new(
+            ToolKey::new("watcher").expect("key"),
+            "Watcher",
+            CapabilitySet::new([CapabilitySupport::new(
+                AdapterCapability::FileChanges,
+                IntegrationMechanism::FileWatch,
+            )])
+            .expect("capabilities"),
+        )
+        .expect("descriptor");
+        let outcome = storage
+            .integrations()
+            .ingest_change_set(IngestRequest {
+                project: project.id,
+                tool: watcher,
+                instance: None,
+                attribution: Attribution::new(
+                    "watcher.filesystem",
+                    AttributionConfidence::Observed,
+                )
+                .expect("attribution"),
+                agent: None,
+                session: SessionRef::new("watch-1").expect("session"),
+                parent_session: None,
+                task_ref: None,
+                at,
+                kind: OperationKind::Agent,
+                instruction: None,
+                external_ref: None,
+                dedup_key: None,
+                model: ModelContext::unknown(),
+                files,
+            })
+            .expect("records");
+        match outcome {
+            IngestOutcome::Recorded { change_set } => change_set,
+            other => panic!("the watcher record must be new: {other:?}"),
+        }
+    }
+
+    fn changes_event(
+        project: ProjectId,
+        session: &str,
+        path: &str,
+        dedup_key: Option<&str>,
+        external_ref: Option<&str>,
+        model: ModelContext,
+        at: Timestamp,
+    ) -> AdapterEvent {
+        event(
+            project,
+            session,
+            AdapterEventKind::ChangesObserved {
+                operation: OperationObservation {
+                    kind: OperationKind::Agent,
+                    instruction: None,
+                    external_ref: external_ref.map(ToString::to_string),
+                    dedup_key: dedup_key.map(ToString::to_string),
+                    model,
+                },
+                files: vec![ObservedFile::new(path).expect("file")],
+            },
+            at,
+        )
+    }
+
+    /// Effective attribution of one change set, as the tracking tree reads it:
+    /// the annotation overrides the operation per field.
+    fn fact(
+        storage: &Storage,
+        change_set: ChangeSetId,
+    ) -> (Option<i64>, Option<i64>, Option<String>, Option<String>) {
+        storage
+            .database()
+            .with_connection(|connection| {
+                Ok(connection.query_row(
+                    "SELECT agent_id, segment_id, provider, model
+                     FROM change_set_facts WHERE change_set_id = ?1",
+                    [change_set.get()],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )?)
+            })
+            .expect("reads the fact")
+    }
+
+    fn annotation_count(storage: &Storage, change_set: ChangeSetId) -> i64 {
+        storage
+            .database()
+            .with_connection(|connection| {
+                Ok(connection.query_row(
+                    "SELECT COUNT(*) FROM change_set_annotations WHERE change_set_id = ?1",
+                    [change_set.get()],
+                    |row| row.get(0),
+                )?)
+            })
+            .expect("counts annotations")
+    }
+
+    /// Every recorded ledger row for one deduplication key; the change set is
+    /// `None` only while the delivery is still inside its transaction.
+    fn ledger_change_sets(storage: &Storage, key: &str) -> Vec<Option<i64>> {
+        storage
+            .database()
+            .with_connection(|connection| {
+                let mut statement = connection
+                    .prepare("SELECT change_set_id FROM integration_events WHERE dedup_key = ?1")?;
+                let rows = statement
+                    .query_map([key], |row| row.get::<_, Option<i64>>(0))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(rows)
+            })
+            .expect("reads the ledger")
+    }
+
+    fn segment_rows(storage: &Storage, session: SessionId) -> i64 {
+        storage
+            .database()
+            .with_connection(|connection| {
+                Ok(connection.query_row(
+                    "SELECT COUNT(*) FROM execution_segments WHERE session_id = ?1",
+                    [session.get()],
+                    |row| row.get(0),
+                )?)
+            })
+            .expect("counts segments")
+    }
+
+    fn agent_rows(storage: &Storage) -> i64 {
+        storage
+            .database()
+            .with_connection(|connection| {
+                Ok(connection.query_row("SELECT COUNT(*) FROM agents", [], |row| row.get(0))?)
+            })
+            .expect("counts agents")
+    }
+
+    /// The live sequence: the session and its agent start, the adapter reports
+    /// a model while no segment exists yet, the watcher records the revision
+    /// first, and only then does the adapter report the same revision with its
+    /// deduplication key. The model report must open the first segment and the
+    /// later annotation must carry that identity.
+    #[test]
+    fn the_first_model_change_opens_the_first_segment_from_the_reported_agent() {
+        let (temp, storage, project, descriptor) = project_fixture();
+        let sink = StorageEventSink::new(storage.clone(), &project, descriptor);
+        sink.submit(event(
+            project.id,
+            "ses-1",
+            AdapterEventKind::SessionStarted {
+                agent: Some(AgentIdentity::new("build", AgentKind::Main).expect("agent")),
+                task_ref: None,
+                parent: None,
+            },
+            at(1_000),
+        ))
+        .expect("session");
+
+        let model = ModelContext::unknown()
+            .with_provider("evren")
+            .expect("provider")
+            .with_model("glm-5.3")
+            .expect("model");
+        sink.submit(event(
+            project.id,
+            "ses-1",
+            AdapterEventKind::ModelChanged(model.clone()),
+            at(1_100),
+        ))
+        .expect("model");
+
+        let integrations = storage.integrations();
+        let session = session_of(&storage, project.id, "ses-1");
+        let segment = integrations
+            .latest_segment(session)
+            .expect("lookup")
+            .expect("the first model report opens the first segment");
+        assert_eq!(segment.provider.as_deref(), Some("evren"));
+        assert_eq!(segment.model.as_deref(), Some("glm-5.3"));
+        let stored = integrations
+            .agent_by_id(segment.agent)
+            .expect("lookup")
+            .expect("agent");
+        assert_eq!(stored.name, "build");
+
+        // The watcher records the revision first, with no identity at all.
+        std::fs::write(project.root.join("src/live.rs"), b"fn live() {}\n").expect("writes");
+        let change_set = watcher_records(&storage, &project, "src/live.rs", at(1_200));
+
+        let outcome = sink
+            .submit(changes_event(
+                project.id,
+                "ses-1",
+                "src/live.rs",
+                Some("opencode:ses-1:part-live"),
+                Some("part-live"),
+                model,
+                at(2_000),
+            ))
+            .expect("annotates");
+        assert_eq!(outcome, IngestOutcome::Applied);
+        assert_eq!(
+            storage
+                .changes()
+                .change_sets_for_file(project.id, Path::new("src/live.rs"), 10)
+                .expect("reads")
+                .len(),
+            1,
+            "the watcher record is annotated, never duplicated"
+        );
+        assert_eq!(
+            fact(&storage, change_set),
+            (
+                Some(segment.agent.get()),
+                Some(segment.id.get()),
+                Some("evren".to_string()),
+                Some("glm-5.3".to_string())
+            ),
+            "the fact carries the identity the annotation reported"
+        );
+        // The original watcher operation is not rewritten.
+        let attribution = integrations
+            .change_set_attribution(change_set)
+            .expect("reads")
+            .expect("attribution");
+        assert_eq!(attribution.tool.as_deref(), Some("watcher"));
+        assert_eq!(attribution.agent, None);
+        let _ = temp;
+    }
+
+    /// The first attributed signal of a session may be the annotation itself: a
+    /// constant agent never emits `AgentChanged`. The annotation must therefore
+    /// open the segment from reported evidence, link the fact to it, and claim
+    /// its delivery in the ledger.
+    #[test]
+    fn a_watcher_first_annotation_opens_the_segment_and_claims_the_ledger() {
+        let (temp, storage, project, descriptor) = project_fixture();
+        let sink = StorageEventSink::new(storage.clone(), &project, descriptor);
+        sink.submit(event(
+            project.id,
+            "ses-1",
+            AdapterEventKind::SessionStarted {
+                agent: Some(AgentIdentity::new("build", AgentKind::Main).expect("agent")),
+                task_ref: None,
+                parent: None,
+            },
+            at(1_000),
+        ))
+        .expect("session");
+        std::fs::write(project.root.join("src/live.rs"), b"fn live() {}\n").expect("writes");
+        let change_set = watcher_records(&storage, &project, "src/live.rs", at(1_100));
+
+        let model = ModelContext::unknown()
+            .with_provider("evren")
+            .expect("provider")
+            .with_model("glm-5.3")
+            .expect("model");
+        let outcome = sink
+            .submit(changes_event(
+                project.id,
+                "ses-1",
+                "src/live.rs",
+                Some("opencode:ses-1:part-1"),
+                Some("part-1"),
+                model,
+                at(2_000),
+            ))
+            .expect("annotates");
+        assert_eq!(outcome, IngestOutcome::Applied);
+
+        let session = session_of(&storage, project.id, "ses-1");
+        let segment = storage
+            .integrations()
+            .latest_segment(session)
+            .expect("lookup")
+            .expect("the annotation opens the first segment");
+        assert_eq!(
+            fact(&storage, change_set),
+            (
+                Some(segment.agent.get()),
+                Some(segment.id.get()),
+                Some("evren".to_string()),
+                Some("glm-5.3".to_string())
+            )
+        );
+        assert_eq!(
+            storage
+                .changes()
+                .change_sets_for_file(project.id, Path::new("src/live.rs"), 10)
+                .expect("reads")
+                .len(),
+            1,
+            "the annotate path never inserts a change set"
+        );
+        assert_eq!(
+            ledger_change_sets(&storage, "opencode:ses-1:part-1"),
+            vec![Some(change_set.get())],
+            "the delivered event is claimed and completed with its change set"
+        );
+        assert_eq!(annotation_count(&storage, change_set), 1);
+        let _ = temp;
+    }
+
+    #[test]
+    fn the_same_annotated_delivery_twice_is_a_duplicate() {
+        let (temp, storage, project, descriptor) = project_fixture();
+        let sink = StorageEventSink::new(storage.clone(), &project, descriptor);
+        sink.submit(event(
+            project.id,
+            "ses-1",
+            AdapterEventKind::SessionStarted {
+                agent: Some(AgentIdentity::new("build", AgentKind::Main).expect("agent")),
+                task_ref: None,
+                parent: None,
+            },
+            at(1_000),
+        ))
+        .expect("session");
+        std::fs::write(project.root.join("src/live.rs"), b"fn live() {}\n").expect("writes");
+        let change_set = watcher_records(&storage, &project, "src/live.rs", at(1_100));
+
+        let model = ModelContext::unknown()
+            .with_model("glm-5.3")
+            .expect("model");
+        let delivery = |at: Timestamp| {
+            changes_event(
+                project.id,
+                "ses-1",
+                "src/live.rs",
+                Some("opencode:ses-1:part-1"),
+                Some("part-1"),
+                model.clone(),
+                at,
+            )
+        };
+        assert_eq!(
+            sink.submit(delivery(at(2_000))).expect("annotates"),
+            IngestOutcome::Applied
+        );
+        assert_eq!(
+            sink.submit(delivery(at(2_100))).expect("submits again"),
+            IngestOutcome::Duplicate {
+                change_set: Some(change_set)
+            }
+        );
+
+        assert_eq!(
+            ledger_change_sets(&storage, "opencode:ses-1:part-1"),
+            vec![Some(change_set.get())],
+            "one delivery, one ledger row"
+        );
+        assert_eq!(
+            annotation_count(&storage, change_set),
+            1,
+            "a duplicate never annotates twice"
+        );
+        assert_eq!(
+            storage
+                .changes()
+                .change_sets_for_file(project.id, Path::new("src/live.rs"), 10)
+                .expect("reads")
+                .len(),
+            1
+        );
+        let _ = temp;
+    }
+
+    /// Honest unknown: without a reported agent neither the model report nor the
+    /// annotation may invent one, and the fact keeps a NULL agent and segment.
+    #[test]
+    fn without_a_reported_agent_no_segment_opens_and_the_fact_stays_unknown() {
+        let (temp, storage, project, descriptor) = project_fixture();
+        let sink = StorageEventSink::new(storage.clone(), &project, descriptor);
+        sink.submit(event(
+            project.id,
+            "ses-1",
+            AdapterEventKind::SessionStarted {
+                agent: None,
+                task_ref: None,
+                parent: None,
+            },
+            at(1_000),
+        ))
+        .expect("session");
+
+        let model = ModelContext::unknown()
+            .with_provider("evren")
+            .expect("provider")
+            .with_model("glm-5.3")
+            .expect("model");
+        sink.submit(event(
+            project.id,
+            "ses-1",
+            AdapterEventKind::ModelChanged(model.clone()),
+            at(1_100),
+        ))
+        .expect("model");
+
+        let session = session_of(&storage, project.id, "ses-1");
+        assert_eq!(segment_rows(&storage, session), 0);
+        assert_eq!(agent_rows(&storage), 0, "no identity is fabricated");
+
+        std::fs::write(project.root.join("src/live.rs"), b"fn live() {}\n").expect("writes");
+        let change_set = watcher_records(&storage, &project, "src/live.rs", at(1_200));
+        let outcome = sink
+            .submit(changes_event(
+                project.id,
+                "ses-1",
+                "src/live.rs",
+                Some("opencode:ses-1:part-unknown"),
+                None,
+                model,
+                at(2_000),
+            ))
+            .expect("annotates");
+        assert_eq!(outcome, IngestOutcome::Applied);
+
+        assert_eq!(segment_rows(&storage, session), 0);
+        assert_eq!(agent_rows(&storage), 0);
+        assert_eq!(
+            fact(&storage, change_set),
+            (
+                None,
+                None,
+                Some("evren".to_string()),
+                Some("glm-5.3".to_string())
+            ),
+            "provider and model are reported; identity stays unknown"
+        );
+        assert_eq!(
+            ledger_change_sets(&storage, "opencode:ses-1:part-unknown"),
+            vec![Some(change_set.get())]
+        );
+        let _ = temp;
+    }
+
+    /// Usage and run state are segment facts, so they land only after the
+    /// segment exists. The segment that a model report opens is that target.
+    #[test]
+    fn usage_and_run_state_follow_the_segment_the_model_change_opened() {
+        let (temp, storage, project, descriptor) = project_fixture();
+        let sink = StorageEventSink::new(storage.clone(), &project, descriptor);
+        sink.submit(event(
+            project.id,
+            "ses-1",
+            AdapterEventKind::SessionStarted {
+                agent: Some(AgentIdentity::new("build", AgentKind::Main).expect("agent")),
+                task_ref: None,
+                parent: None,
+            },
+            at(1_000),
+        ))
+        .expect("session");
+        sink.submit(event(
+            project.id,
+            "ses-1",
+            AdapterEventKind::ModelChanged(
+                ModelContext::unknown()
+                    .with_model("glm-5.3")
+                    .expect("model"),
+            ),
+            at(1_100),
+        ))
+        .expect("model");
+        sink.submit(event(
+            project.id,
+            "ses-1",
+            AdapterEventKind::UsageReported(UsageReport::new(120, 30)),
+            at(1_200),
+        ))
+        .expect("usage");
+        sink.submit(event(
+            project.id,
+            "ses-1",
+            AdapterEventKind::RunStateChanged(RunState::Working),
+            at(1_300),
+        ))
+        .expect("state");
+
+        let session = session_of(&storage, project.id, "ses-1");
+        let segment = storage
+            .integrations()
+            .latest_segment(session)
+            .expect("lookup")
+            .expect("segment");
+        let tokens: (i64, i64) = storage
+            .database()
+            .with_connection(|connection| {
+                Ok(connection.query_row(
+                    "SELECT tokens_input, tokens_output FROM execution_segments WHERE id = ?1",
+                    [segment.id.get()],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?)
+            })
+            .expect("reads usage");
+        assert_eq!(tokens, (120, 30));
+        assert_eq!(
+            storage
+                .integrations()
+                .segment(segment.id)
+                .expect("lookup")
+                .expect("segment")
+                .run_state,
+            Some(RunState::Working)
+        );
         let _ = temp;
     }
 }
