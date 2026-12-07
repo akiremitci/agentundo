@@ -87,6 +87,8 @@ function useEventKeys() {
                     return t('live.eventSegmentEnded');
                 case 'file.changed':
                     return t('live.eventFileChanged');
+                case 'operation.applied':
+                    return t('live.eventOperationApplied');
                 case 'operation.recorded':
                     return t('live.eventOperationRecorded');
                 case 'recovery.applied':
@@ -99,8 +101,6 @@ function useEventKeys() {
                     return t('live.eventRunState');
                 case 'usage.reported':
                     return t('live.eventUsageReported');
-                case 'operation.applied':
-                    return t('live.eventOperationApplied');
                 default:
                     return t('live.eventOther');
             }
@@ -128,6 +128,7 @@ const EVENT_KIND_ORDER: readonly string[] = [
     'execution_segment.ended',
     'run.state.changed',
     'file.changed',
+    'operation.applied',
     'operation.recorded',
     'recovery.applied',
     'recovery.conflict',

@@ -517,3 +517,88 @@ describe('LiveMonitoringPage command center', () => {
         expect(screen.getByRole('button', { name: 'Akışı duraklat' })).toBeInTheDocument();
     });
 });
+
+describe('LiveMonitoringPage applied operations', () => {
+    beforeEach(() => {
+        vi.clearAllMocks();
+        ipcMock.listProjects.mockResolvedValue([PROJECT]);
+        ipcMock.liveSnapshot.mockResolvedValue(snapshot());
+        ipcMock.liveEvents.mockResolvedValue(eventsPage([event()]));
+    });
+
+    /** An applied-operation row, as shell-executed file changes are recorded. */
+    function appliedEvent(overrides: Partial<LiveEventDto> = {}): LiveEventDto {
+        return event({
+            id: 2,
+            key: 'operation.applied:2',
+            kind: 'operation.applied',
+            at: 1_500,
+            observedAt: 2_100,
+            ...overrides,
+        });
+    }
+
+    it('lists the applied-operation kind between file changes and recorded operations', async () => {
+        renderPage();
+        await screen.findByText('AI Command Center');
+
+        const select = screen.getByLabelText('Event type');
+        const values = Array.from(select.querySelectorAll('option')).map(
+            (option) => (option as HTMLOptionElement).value,
+        );
+        const applied = values.indexOf('operation.applied');
+        expect(applied).toBeGreaterThan(-1);
+        // Semantics: an applied operation follows the file change it caused and
+        // precedes the recorded operation ledger entry.
+        expect(values[applied - 1]).toBe('file.changed');
+        expect(values[applied + 1]).toBe('operation.recorded');
+
+        const option = screen.getByRole('option', {
+            name: 'Operation applied',
+        }) as HTMLOptionElement;
+        expect(option.value).toBe('operation.applied');
+    });
+
+    it('filters the stream to applied operations and requests only that kind', async () => {
+        ipcMock.liveEvents.mockResolvedValue(eventsPage([appliedEvent(), event()]));
+        renderPage();
+
+        const stream = await screen.findByLabelText('Live event stream');
+        await waitFor(() =>
+            expect(within(stream).getByText('Operation applied')).toBeInTheDocument(),
+        );
+        expect(within(stream).getByText('File changed')).toBeInTheDocument();
+
+        await userEvent.selectOptions(
+            screen.getByLabelText('Event type'),
+            'operation.applied',
+        );
+
+        await waitFor(() =>
+            expect(ipcMock.liveEvents).toHaveBeenLastCalledWith(
+                expect.objectContaining({ eventTypes: ['operation.applied'] }),
+            ),
+        );
+        await waitFor(() =>
+            expect(within(stream).queryByText('File changed')).not.toBeInTheDocument(),
+        );
+        expect(within(stream).getByText('Operation applied')).toBeInTheDocument();
+    });
+
+    it('labels the applied-operation kind for the Turkish locale', async () => {
+        ipcMock.liveEvents.mockResolvedValue(eventsPage([appliedEvent()]));
+        renderPage('tr');
+
+        await screen.findByText('AI Komuta Merkezi');
+        const select = screen.getByLabelText('Olay türü');
+        const option = Array.from(select.querySelectorAll('option')).find(
+            (candidate) => (candidate as HTMLOptionElement).value === 'operation.applied',
+        );
+        expect(option?.textContent).toBe('İşlem uygulandı');
+
+        const stream = screen.getByLabelText('Canlı olay akışı');
+        await waitFor(() =>
+            expect(within(stream).getByText('İşlem uygulandı')).toBeInTheDocument(),
+        );
+    });
+});
