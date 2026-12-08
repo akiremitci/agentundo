@@ -46,6 +46,80 @@ pub const MAX_EVENT_FILES: usize = 512;
 /// Maximum accepted length of an adapter-provided reference.
 const MAX_REFERENCE_LENGTH: usize = 200;
 
+/// Maximum accepted length of one reported operation window.
+///
+/// A window is correlation evidence: "the changes recorded while it was open
+/// belong to this operation". A tool call that claims more than an hour of
+/// activity is no longer one call; it overlaps everything else that happened in
+/// the project, and using it would link unrelated edits to one operation. Such
+/// a window is refused instead of clamped one hour down, and the caller then
+/// attributes nothing, because unknown is safer than wrong.
+pub const MAX_OPERATION_WINDOW_MILLIS: i64 = 60 * 60 * 1_000;
+
+/// Time range one reported operation was active in.
+///
+/// The tool reports the start and the completion time its own records carry, so
+/// the window is a fact about the tool's view, not a permission to attribute
+/// everything recorded inside it. The ingest layer decides separately whether a
+/// correlation is strong enough to record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TimeWindow {
+    start: Timestamp,
+    end: Timestamp,
+}
+
+impl TimeWindow {
+    /// Validates and creates a window.
+    ///
+    /// Both ends must be real times (not the epoch), the start must not be later
+    /// than the end, and the window must not exceed
+    /// [`MAX_OPERATION_WINDOW_MILLIS`].
+    pub fn new(start: Timestamp, end: Timestamp) -> CoreResult<Self> {
+        let window = Self { start, end };
+        window.validate()?;
+        Ok(window)
+    }
+
+    /// Re-checks the invariants of a window.
+    ///
+    /// An adapter event crosses a process boundary before it reaches the ingest
+    /// layer, so the receiving side validates the value again instead of
+    /// assuming it was built by [`Self::new`].
+    pub fn validate(&self) -> CoreResult<()> {
+        if self.start.as_millis() == 0 || self.end.as_millis() == 0 {
+            return Err(CoreError::invalid_input(
+                "an operation window must report a real time, not the epoch",
+            ));
+        }
+        if self.start > self.end {
+            return Err(CoreError::invalid_input(
+                "an operation window must start before it ends",
+            ));
+        }
+        if self.duration_millis() > MAX_OPERATION_WINDOW_MILLIS {
+            return Err(CoreError::invalid_input(format!(
+                "an operation window may cover at most {MAX_OPERATION_WINDOW_MILLIS} ms"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Reported start of the operation.
+    pub const fn start(self) -> Timestamp {
+        self.start
+    }
+
+    /// Reported end (completion) of the operation.
+    pub const fn end(self) -> Timestamp {
+        self.end
+    }
+
+    /// Length of the window in milliseconds.
+    pub const fn duration_millis(self) -> i64 {
+        self.end.as_millis() - self.start.as_millis()
+    }
+}
+
 /// How an operation came to be, in vocabulary the recovery engine understands.
 ///
 /// This mirrors the stored `operations.kind` and `operations.source` values, but
@@ -252,6 +326,13 @@ pub struct OperationObservation {
     pub dedup_key: Option<String>,
     /// Router, provider and model in use for this operation.
     pub model: ModelContext,
+    /// Time range the operation was active in, when the tool reports one.
+    ///
+    /// `None` means "not reported": the event then carries no correlation
+    /// evidence, and the ingest layer records no attribution from it. A window
+    /// is never derived from the delivery time, because a late delivery would
+    /// then describe a range the operation never ran in.
+    pub window: Option<TimeWindow>,
 }
 
 /// One event submitted by an integration.
@@ -329,6 +410,11 @@ impl AdapterEvent {
                     "operation reference",
                 )?;
                 validate_optional_reference(operation.dedup_key.as_deref(), "deduplication key")?;
+                // A window drives correlation, so an unusable one is rejected
+                // here instead of being silently ignored by the ingest layer.
+                if let Some(window) = &operation.window {
+                    window.validate()?;
+                }
             }
             AdapterEventKind::SessionStarted { task_ref, .. } => {
                 validate_optional_reference(task_ref.as_deref(), "task reference")?;
@@ -446,6 +532,65 @@ mod tests {
             assert_eq!(RunState::parse(state.as_str()).unwrap(), state);
         }
         assert!(RunState::parse("vibing").is_err());
+    }
+
+    fn window(start: i64, end: i64) -> CoreResult<TimeWindow> {
+        TimeWindow::new(
+            Timestamp::from_millis(start).expect("start"),
+            Timestamp::from_millis(end).expect("end"),
+        )
+    }
+
+    #[test]
+    fn a_window_must_start_before_it_ends() {
+        let error = window(2_000, 1_000).expect_err("an inverted window is refused");
+        assert!(error.to_string().contains("start before it ends"));
+        assert_eq!(
+            window(1_000, 1_000)
+                .expect("a zero-length window is valid")
+                .duration_millis(),
+            0
+        );
+    }
+
+    #[test]
+    fn a_window_is_bounded_so_it_cannot_poison_correlation() {
+        assert!(window(1_000, 1_000 + MAX_OPERATION_WINDOW_MILLIS).is_ok());
+        let error = window(1_000, 2_000 + MAX_OPERATION_WINDOW_MILLIS)
+            .expect_err("an over-long window is refused, not clamped");
+        assert!(error.to_string().contains("may cover at most"));
+    }
+
+    #[test]
+    fn a_window_must_report_a_real_time() {
+        let error = window(0, 1_000).expect_err("the epoch is not a reported time");
+        assert!(error.to_string().contains("real time"));
+        let error = window(1_000, 0).expect_err("the epoch is not a reported time");
+        assert!(error.to_string().contains("real time"));
+    }
+
+    #[test]
+    fn operation_events_accept_a_valid_window_and_reject_an_invalid_one() {
+        let accepted = event(AdapterEventKind::OperationRecorded(OperationObservation {
+            window: Some(window(1_000, 2_000).expect("window")),
+            ..OperationObservation::default()
+        }));
+        accepted.validate().expect("a valid window is accepted");
+
+        // The test module is a child of the defining module, so it can build the
+        // value the constructor would never produce. This is the only way an
+        // adapter from another process could deliver a bad window.
+        let rejected = event(AdapterEventKind::OperationRecorded(OperationObservation {
+            window: Some(TimeWindow {
+                start: Timestamp::from_millis(5_000).expect("start"),
+                end: Timestamp::from_millis(1_000).expect("end"),
+            }),
+            ..OperationObservation::default()
+        }));
+        let error = rejected
+            .validate()
+            .expect_err("an inverted window is rejected at the boundary");
+        assert!(error.to_string().contains("start before it ends"));
     }
 
     #[test]

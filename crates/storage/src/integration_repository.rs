@@ -41,6 +41,7 @@
 //! change set instead of recording the work twice. Claims are scoped to the
 //! project, tool and instance, so two adapters may both use `"1"`.
 
+use agentundo_core::integration::event::TimeWindow;
 use agentundo_core::integration::{
     AdapterCapability, AgentIdentity, AgentKind, Attribution, AttributionConfidence,
     CapabilitySupport, IngestOutcome, IntegrationMechanism, ModelContext, OperationKind, RunState,
@@ -190,6 +191,43 @@ impl IngestRequest {
     fn instance_scope(&self) -> &str {
         self.instance.as_ref().map_or("", |key| key.as_str())
     }
+}
+
+/// One adapter operation offered for correlation with observed file changes.
+///
+/// A tool that reports *when* one of its operations ran, but not which files it
+/// touched, can still be attributed: the changes the watcher recorded inside
+/// that window are candidates. The repository applies the whole policy, so a
+/// caller cannot skip a safety check; see
+/// [`SqliteIntegrationRepository::attribute_operation_window`].
+pub struct OperationAttributionRequest<'a> {
+    /// Project the operation ran in.
+    pub project: ProjectId,
+    /// Local session the operation belongs to.
+    pub session: SessionId,
+    /// Time range the tool reported for the operation.
+    pub window: TimeWindow,
+    /// Tool that reported the operation.
+    pub tool: ToolId,
+    /// Instance scope string used by every uniqueness rule.
+    pub scope: &'a str,
+    /// Tool instance the adapter reported, when it reports one.
+    pub instance: Option<&'a ToolInstanceKey>,
+    /// Agent the session reported, when it reported one.
+    ///
+    /// `None` keeps the agent unknown: a window proves the work ran while the
+    /// session was open, not who was driving it.
+    pub agent: Option<&'a AgentIdentity>,
+    /// Router, provider and model reported for the operation.
+    pub model: &'a ModelContext,
+    /// The adapter's own identifier for the operation.
+    pub external_ref: Option<&'a str>,
+    /// Idempotency key of the delivering event.
+    pub dedup_key: Option<&'a str>,
+    /// Where the correlation came from and how reliable it is.
+    pub attribution: &'a Attribution,
+    /// When the tool observed the operation.
+    pub at: Timestamp,
 }
 
 /// Attribution read back from one recorded change set.
@@ -1072,6 +1110,158 @@ impl SqliteIntegrationRepository {
         })
     }
 
+    /// Attributes the changes the watcher recorded inside one operation window.
+    ///
+    /// A tool such as a shell reports *when* one of its operations ran and *what
+    /// command* it ran, but not which files the command wrote. The only honest
+    /// use of such a window is correlation, and correlation is an inference, so
+    /// it is recorded only when every competing explanation has been ruled out:
+    ///
+    /// 1. the emitting session is recorded and is the **only** adapter session
+    ///    active in the project during the window (a second agent would make the
+    ///    work ambiguous),
+    /// 2. at least one change set was recorded inside the window and is still
+    ///    unattributed, and
+    /// 3. every such change set was recorded by the built-in watcher, never by
+    ///    another adapter's change delivery.
+    ///
+    /// All of it happens in one immediate transaction, so a failure leaves no
+    /// ledger row, no annotation, no agent and no segment behind. This path only
+    /// annotates existing change sets; it never inserts one, which is what keeps
+    /// double-recording the watcher's work impossible.
+    ///
+    /// The delivery's deduplication key is claimed only after a window turns out
+    /// to have candidates: a window with nothing to attribute is `Applied`
+    /// without consuming the key, so a retry can still attribute it.
+    pub fn attribute_operation_window(
+        &self,
+        request: OperationAttributionRequest<'_>,
+    ) -> StorageResult<IngestOutcome> {
+        validate_reference(request.external_ref, "external reference")?;
+        validate_reference(request.dedup_key, "deduplication key")?;
+        let start = request.window.start().as_millis();
+        // The watcher debounces a burst of filesystem events before it reads the
+        // tree, so it records a revision shortly *after* the write. This grace
+        // covers exactly that observation lag. It is small on purpose: it must
+        // never turn into permission to capture work that happened later.
+        let end = request
+            .window
+            .end()
+            .as_millis()
+            .saturating_add(OBSERVATION_GRACE_MILLIS);
+
+        self.in_transaction(|transaction| {
+            // A recorded delivery is a duplicate even though its annotations make
+            // the candidate query below find nothing left to do.
+            if let Some(key) = request.dedup_key {
+                if let Some(change_set) = completed_claim_change_set_tx(
+                    transaction,
+                    request.project,
+                    request.tool,
+                    request.scope,
+                    key,
+                )? {
+                    return Ok(IngestOutcome::Duplicate {
+                        change_set: Some(change_set),
+                    });
+                }
+            }
+
+            let sessions =
+                overlapping_adapter_sessions_tx(transaction, request.project, start, end)?;
+            if sessions.len() != 1 || sessions[0] != request.session {
+                return Ok(IngestOutcome::Applied);
+            }
+
+            let change_sets =
+                unattributed_change_sets_tx(transaction, request.project, start, end)?;
+            if change_sets.is_empty() {
+                return Ok(IngestOutcome::Applied);
+            }
+
+            if let Some(key) = request.dedup_key {
+                match claim_event_tx(
+                    transaction,
+                    request.project,
+                    request.tool,
+                    request.scope,
+                    key,
+                    request.at,
+                )? {
+                    ClaimOutcome::Claimed => {}
+                    ClaimOutcome::Duplicate(change_set) => {
+                        return Ok(IngestOutcome::Duplicate {
+                            change_set: Some(change_set),
+                        });
+                    }
+                }
+            }
+
+            let instance = ensure_instance_tx(
+                transaction,
+                request.project,
+                request.tool,
+                request.instance,
+                request.at,
+            )?;
+            let (agent, segment) = match request.agent {
+                Some(identity) => {
+                    let agent = ensure_agent_tx(
+                        transaction,
+                        request.project,
+                        request.tool,
+                        instance,
+                        request.scope,
+                        identity,
+                        request.at,
+                    )?;
+                    let segment = ensure_segment_tx(
+                        transaction,
+                        request.project,
+                        request.session,
+                        agent,
+                        request.model,
+                        request.at,
+                    )?;
+                    (Some(agent), Some(segment))
+                }
+                None => (None, None),
+            };
+
+            // One shell command may create, edit, delete and rename several
+            // files, so every candidate of the window is annotated, still inside
+            // this one transaction.
+            for change_set in &change_sets {
+                annotate_change_set_tx(
+                    transaction,
+                    request.project,
+                    *change_set,
+                    request.tool,
+                    instance,
+                    agent,
+                    segment,
+                    request.model,
+                    request.external_ref,
+                    request.attribution,
+                    request.at,
+                )?;
+            }
+            if let Some(key) = request.dedup_key {
+                // The ledger points at the first candidate as the representative
+                // change set of the delivery; all of them were annotated above.
+                complete_event_tx(
+                    transaction,
+                    request.project,
+                    request.tool,
+                    request.scope,
+                    key,
+                    change_sets[0],
+                )?;
+            }
+            Ok(IngestOutcome::Applied)
+        })
+    }
+
     /// Reads the attribution of one recorded change set.
     pub fn change_set_attribution(
         &self,
@@ -1615,6 +1805,15 @@ fn ensure_segment_tx(
     ExecutionSegmentId::new(transaction.last_insert_rowid()).map_err(StorageError::from)
 }
 
+/// Duration added to the reported end of a window when it is correlated with
+/// observed changes.
+///
+/// The watcher collects a burst of filesystem events for a short quiet period
+/// and only then reads the working tree, so the change set it records carries a
+/// timestamp slightly later than the write that caused it. The grace covers that
+/// observation lag and nothing else.
+const OBSERVATION_GRACE_MILLIS: i64 = 5_000;
+
 /// Result of claiming a deduplication key inside the ingest transaction.
 enum ClaimOutcome {
     /// The caller owns the key and must complete it.
@@ -1699,6 +1898,108 @@ fn complete_event_tx(
         });
     }
     Ok(())
+}
+
+/// Returns the change set a completed claim points at.
+///
+/// A row whose `change_set_id` is still `NULL` is an in-progress legacy claim;
+/// it is deliberately not reported here, because [`claim_event_tx`] owns the
+/// staleness rules for those rows.
+fn completed_claim_change_set_tx(
+    transaction: &Transaction<'_>,
+    project: ProjectId,
+    tool: ToolId,
+    scope: &str,
+    key: &str,
+) -> StorageResult<Option<ChangeSetId>> {
+    transaction
+        .query_row(
+            "SELECT change_set_id FROM integration_events
+             WHERE project_id = ?1 AND tool_id = ?2
+               AND instance_scope = ?3 AND dedup_key = ?4",
+            params![project.get(), tool.get(), scope, key],
+            |row| row.get::<_, Option<i64>>(0),
+        )
+        .optional()?
+        .flatten()
+        .map(ChangeSetId::new)
+        .transpose()
+        .map_err(StorageError::from)
+}
+
+/// Sessions of adapter tools that overlap one reported window.
+///
+/// A session is active during the window when it had started by the window's
+/// end and had not ended before its start. The built-in filesystem watcher is
+/// excluded: it opens one session row per observed batch and never ends it, so
+/// it would otherwise overlap every window forever. The watcher is observation,
+/// not an identity: it can never be the agent a change is attributed to.
+fn overlapping_adapter_sessions_tx(
+    transaction: &Transaction<'_>,
+    project: ProjectId,
+    start: i64,
+    end: i64,
+) -> StorageResult<Vec<SessionId>> {
+    let mut statement = transaction.prepare(
+        "SELECT DISTINCT s.id
+         FROM sessions s
+         JOIN adapter_sessions a ON a.session_id = s.id
+         JOIN tools t ON t.id = a.tool_id
+         WHERE s.project_id = ?1
+           AND t.key <> ?2
+           AND s.started_at <= ?3
+           AND (s.ended_at IS NULL OR s.ended_at >= ?4)
+         ORDER BY s.id",
+    )?;
+    let rows = statement
+        .query_map(
+            params![project.get(), ToolKey::WATCHER, end, start],
+            |row| row.get::<_, i64>(0),
+        )?
+        .collect::<Result<Vec<_>, _>>()?;
+    rows.into_iter()
+        .map(SessionId::new)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(StorageError::from)
+}
+
+/// Change sets recorded inside one window that still carry no identity.
+///
+/// Only the records the built-in watcher wrote qualify. A change set an
+/// adapter's own change delivery recorded is attributed already; one whose
+/// effective provider or agent is set belongs to someone. Both are somebody's
+/// work, and stealing either would overwrite a correct attribution with a timing
+/// guess. A change set with no tool at all comes from manual tracking (the CLI)
+/// and is not observation evidence, so timing alone must not claim it.
+fn unattributed_change_sets_tx(
+    transaction: &Transaction<'_>,
+    project: ProjectId,
+    start: i64,
+    end: i64,
+) -> StorageResult<Vec<ChangeSetId>> {
+    let mut statement = transaction.prepare(
+        "SELECT cs.id
+         FROM change_sets cs
+         JOIN operations o ON o.id = cs.operation_id
+         LEFT JOIN change_set_annotations a ON a.change_set_id = cs.id
+         JOIN tools t ON t.id = COALESCE(a.tool_id, o.tool_id)
+         WHERE cs.project_id = ?1
+           AND cs.created_at >= ?2 AND cs.created_at <= ?3
+           AND COALESCE(a.agent_id, o.agent_id) IS NULL
+           AND COALESCE(a.provider, o.provider) IS NULL
+           AND t.key = ?4
+         ORDER BY cs.id",
+    )?;
+    let rows = statement
+        .query_map(
+            params![project.get(), start, end, ToolKey::WATCHER],
+            |row| row.get::<_, i64>(0),
+        )?
+        .collect::<Result<Vec<_>, _>>()?;
+    rows.into_iter()
+        .map(ChangeSetId::new)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(StorageError::from)
 }
 
 /// Validates an optional reference supplied outside the typed event model.

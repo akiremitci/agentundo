@@ -365,6 +365,7 @@ pub fn poll_file(
                                     .map(str::to_owned),
                                 dedup_key: dedup,
                                 model,
+                                window: None,
                             },
                             files,
                         },
