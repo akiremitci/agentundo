@@ -30,7 +30,7 @@ use agentundo_core::integration::{
 };
 use agentundo_core::{CoreError, CoreResult, Project, ProjectId};
 
-use crate::integration_repository::IngestRequest;
+use crate::integration_repository::{IngestRequest, OperationAttributionRequest};
 use crate::observe::observe_changes;
 use crate::storage::Storage;
 
@@ -190,6 +190,61 @@ impl StorageEventSink {
                 files: changes,
             })?;
         Ok(outcome)
+    }
+
+    /// Attributes the changes the watcher recorded inside one reported window.
+    ///
+    /// A shell command reports when it ran and what it ran, never which files it
+    /// wrote; its file changes therefore reach the history through the built-in
+    /// watcher, with no identity. This handler turns that honest "unknown" into
+    /// an attribution only when the evidence supports it, and leaves it unknown
+    /// otherwise:
+    ///
+    /// - no window: the legacy "an operation happened" event, recorded nowhere;
+    /// - no stored session: nothing to attribute to;
+    /// - a second adapter session active during the window: ambiguous;
+    /// - no unattributed change set inside the window: nothing to attribute.
+    ///
+    /// Every check runs inside the repository's single transaction, so a failed
+    /// or ambiguous delivery claims no deduplication key and writes nothing. The
+    /// handler never records a change set: the watcher already did.
+    fn record_operation(
+        &self,
+        event: &AdapterEvent,
+        operation: &agentundo_core::integration::OperationObservation,
+    ) -> CoreResult<IngestOutcome> {
+        let Some(window) = operation.window else {
+            // Without a reported window the event carries no correlation
+            // evidence. It is accepted so a push adapter need not filter it.
+            return Ok(IngestOutcome::Applied);
+        };
+        let Some(session) = self.session_id(event)? else {
+            return Ok(IngestOutcome::Applied);
+        };
+        let tool = self.registered_tool()?;
+        let scope = Self::scope_of(event);
+        // The agent comes only from stored evidence: the session row or an
+        // existing segment. A session that never reported one keeps a NULL
+        // agent, because a window proves the work ran while the session was open,
+        // not who was driving it.
+        let agent = self.known_agent(&event.session, scope)?;
+        self.storage
+            .integrations()
+            .attribute_operation_window(OperationAttributionRequest {
+                project: self.project,
+                session,
+                window,
+                tool,
+                scope,
+                instance: event.context.instance.as_ref(),
+                agent: agent.as_ref(),
+                model: &operation.model,
+                external_ref: operation.external_ref.as_deref(),
+                dedup_key: operation.dedup_key.as_deref(),
+                attribution: &event.context.attribution,
+                at: event.at,
+            })
+            .map_err(CoreError::from)
     }
 
     /// Links trusted adapter metadata to a change set the watcher recorded first.
@@ -463,10 +518,8 @@ impl EventSink for StorageEventSink {
                 }
                 Ok(IngestOutcome::Applied)
             }
-            AdapterEventKind::OperationRecorded(_) => {
-                // An operation without a change set carries no recoverable work.
-                // It is accepted so a push adapter does not have to filter it.
-                Ok(IngestOutcome::Applied)
+            AdapterEventKind::OperationRecorded(operation) => {
+                self.record_operation(&event, operation)
             }
         }
     }
@@ -475,12 +528,16 @@ impl EventSink for StorageEventSink {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use agentundo_core::integration::event::TimeWindow;
     use agentundo_core::integration::{
         AdapterCapability, AgentIdentity, AgentKind, Attribution, AttributionConfidence,
         CapabilitySet, CapabilitySupport, IntegrationMechanism, ObservedFile, OperationKind,
         OperationObservation, RunState, ToolEventContext, ToolKey, UsageReport,
     };
-    use agentundo_core::{ChangeSetId, ProjectRepository, SessionId, Timestamp};
+    use agentundo_core::{
+        AgentId, ChangeSet, ChangeSetId, FileChange, FileState, ProjectRepository, SessionId,
+        SnapshotStore, Timestamp,
+    };
     use std::path::Path;
 
     use crate::data_dir::DataPaths;
@@ -617,6 +674,7 @@ mod tests {
                         model: ModelContext::unknown()
                             .with_model("deepseek")
                             .expect("model"),
+                        window: None,
                     },
                     files: vec![ObservedFile::new("src/a.rs").expect("file")],
                 },
@@ -666,6 +724,7 @@ mod tests {
                         external_ref: Some("part-1".to_string()),
                         dedup_key: Some("opencode:ses-1:part-1".to_string()),
                         model: ModelContext::unknown(),
+                        window: None,
                     },
                     files: vec![ObservedFile::new("src/a.rs").expect("file")],
                 },
@@ -719,6 +778,7 @@ mod tests {
                     external_ref: None,
                     dedup_key: Some("first".to_string()),
                     model: ModelContext::unknown(),
+                    window: None,
                 },
                 files: vec![ObservedFile::new("src/a.rs").expect("file")],
             },
@@ -736,6 +796,7 @@ mod tests {
                         external_ref: None,
                         dedup_key: Some("second".to_string()),
                         model: ModelContext::unknown(),
+                        window: None,
                     },
                     files: vec![ObservedFile::new("src/b.rs").expect("file")],
                 },
@@ -794,6 +855,7 @@ mod tests {
                         external_ref: Some("call_1".to_string()),
                         dedup_key: Some("opencode:ses-1:msg_1:0".to_string()),
                         model: model.clone(),
+                        window: None,
                     },
                     files: vec![ObservedFile::new("src/a.rs").expect("file")],
                 },
@@ -934,6 +996,7 @@ mod tests {
                     external_ref: external_ref.map(ToString::to_string),
                     dedup_key: dedup_key.map(ToString::to_string),
                     model,
+                    window: None,
                 },
                 files: vec![ObservedFile::new(path).expect("file")],
             },
@@ -1379,6 +1442,495 @@ mod tests {
                 .run_state,
             Some(RunState::Working)
         );
+        let _ = temp;
+    }
+
+    // --- Shell operation windows ------------------------------------------------
+    //
+    // A shell call reports when it ran but never which files it wrote. These
+    // tests cover the only safe use of that window: attributing changes the
+    // watcher already recorded, and only when nothing else could explain them.
+
+    /// Builds one `OperationRecorded` event, optionally carrying a window.
+    fn operation_event(
+        project: ProjectId,
+        session: &str,
+        window: Option<TimeWindow>,
+        dedup_key: &str,
+        external_ref: Option<&str>,
+        model: ModelContext,
+        at: Timestamp,
+    ) -> AdapterEvent {
+        let mut built = event(
+            project,
+            session,
+            AdapterEventKind::OperationRecorded(OperationObservation {
+                kind: OperationKind::Agent,
+                instruction: None,
+                external_ref: external_ref.map(ToString::to_string),
+                dedup_key: Some(dedup_key.to_string()),
+                model,
+                window,
+            }),
+            at,
+        );
+        built.context.attribution =
+            Attribution::new("opencode.shell-window", AttributionConfidence::Observed)
+                .expect("attribution");
+        built
+    }
+
+    fn window(start: i64, end: i64) -> TimeWindow {
+        TimeWindow::new(at(start), at(end)).expect("a valid window")
+    }
+
+    /// Effective tool of a change set, as the tracking tree resolves it.
+    fn effective_tool(storage: &Storage, change_set: ChangeSetId) -> Option<String> {
+        storage
+            .database()
+            .with_connection(|connection| {
+                Ok(connection.query_row(
+                    "SELECT t.key FROM change_set_facts f
+                     LEFT JOIN tools t ON t.id = f.tool_id
+                     WHERE f.change_set_id = ?1",
+                    [change_set.get()],
+                    |row| row.get::<_, Option<String>>(0),
+                )?)
+            })
+            .expect("reads the tool")
+    }
+
+    /// Records the session and returns a model context the shell event carries.
+    fn reported_model() -> ModelContext {
+        ModelContext::unknown()
+            .with_provider("evren")
+            .expect("provider")
+            .with_model("glm-5.3")
+            .expect("model")
+    }
+
+    /// The happy path: one session, one watcher-recorded revision inside the
+    /// window. The change set the watcher recorded gains the session's agent, a
+    /// segment and the reported model, and the delivery is recorded once in the
+    /// ledger.
+    #[test]
+    fn a_shell_window_attributes_the_watcher_change_to_the_session_agent() {
+        let (temp, storage, project, descriptor) = project_fixture();
+        std::fs::write(project.root.join("src/a.rs"), b"fn main() {}\n").expect("writes");
+        let sink = StorageEventSink::new(storage.clone(), &project, descriptor);
+        sink.submit(event(
+            project.id,
+            "ses-1",
+            AdapterEventKind::SessionStarted {
+                agent: Some(AgentIdentity::new("build", AgentKind::Main).expect("agent")),
+                task_ref: None,
+                parent: None,
+            },
+            at(1_000),
+        ))
+        .expect("session");
+
+        let change_set = watcher_records(&storage, &project, "src/a.rs", at(3_000));
+
+        let outcome = sink
+            .submit(operation_event(
+                project.id,
+                "ses-1",
+                Some(window(2_000, 4_000)),
+                "opencode:ses-1:call_shell:shell",
+                Some("call_shell"),
+                reported_model(),
+                at(4_000),
+            ))
+            .expect("submits");
+        assert_eq!(outcome, IngestOutcome::Applied);
+
+        let (agent_id, segment_id, provider, model) = fact(&storage, change_set);
+        assert!(agent_id.is_some(), "the session agent is attributed");
+        assert!(segment_id.is_some(), "the attribution opens a segment");
+        assert_eq!(provider.as_deref(), Some("evren"));
+        assert_eq!(model.as_deref(), Some("glm-5.3"));
+        assert_eq!(annotation_count(&storage, change_set), 1);
+        assert_eq!(
+            effective_tool(&storage, change_set).as_deref(),
+            Some("opencode"),
+            "the tool that ran the command now owns the change"
+        );
+        let attributed = storage
+            .integrations()
+            .agent_by_id(AgentId::new(agent_id.expect("agent")).expect("agent id"))
+            .expect("lookup")
+            .expect("stored");
+        assert_eq!(attributed.name, "build");
+        assert_eq!(
+            ledger_change_sets(&storage, "opencode:ses-1:call_shell:shell"),
+            vec![Some(change_set.get())],
+            "the delivery points at the change set it attributed"
+        );
+        let _ = temp;
+    }
+
+    /// A second adapter session active during the same window makes the work
+    /// ambiguous. Nothing may be attributed, because either agent could have
+    /// produced the revision.
+    #[test]
+    fn a_second_active_agent_session_blocks_attribution() {
+        let (temp, storage, project, descriptor) = project_fixture();
+        std::fs::write(project.root.join("src/a.rs"), b"fn main() {}\n").expect("writes");
+        let sink = StorageEventSink::new(storage.clone(), &project, descriptor);
+        for (session, name, at_ms) in [("ses-1", "build", 1_000), ("ses-2", "review", 1_500)] {
+            sink.submit(event(
+                project.id,
+                session,
+                AdapterEventKind::SessionStarted {
+                    agent: Some(AgentIdentity::new(name, AgentKind::Main).expect("agent")),
+                    task_ref: None,
+                    parent: None,
+                },
+                at(at_ms),
+            ))
+            .expect("session");
+        }
+        let change_set = watcher_records(&storage, &project, "src/a.rs", at(3_000));
+
+        let outcome = sink
+            .submit(operation_event(
+                project.id,
+                "ses-1",
+                Some(window(2_000, 4_000)),
+                "opencode:ses-1:call_shell:shell",
+                Some("call_shell"),
+                reported_model(),
+                at(4_000),
+            ))
+            .expect("submits");
+        assert_eq!(outcome, IngestOutcome::Applied);
+
+        assert_eq!(annotation_count(&storage, change_set), 0);
+        assert_eq!(fact(&storage, change_set).0, None);
+        assert!(
+            ledger_change_sets(&storage, "opencode:ses-1:call_shell:shell").is_empty(),
+            "an ambiguous window consumes no deduplication key"
+        );
+        let _ = temp;
+    }
+
+    /// Only unattributed revisions recorded inside the window qualify. A revision
+    /// another delivery already attributed, and a revision recorded long after
+    /// the window closed, must be left alone.
+    #[test]
+    fn only_unattributed_changes_inside_the_window_are_attributed() {
+        let (temp, storage, project, descriptor) = project_fixture();
+        let sink = StorageEventSink::new(storage.clone(), &project, descriptor);
+        sink.submit(event(
+            project.id,
+            "ses-1",
+            AdapterEventKind::SessionStarted {
+                agent: Some(AgentIdentity::new("build", AgentKind::Main).expect("agent")),
+                task_ref: None,
+                parent: None,
+            },
+            at(1_000),
+        ))
+        .expect("session");
+
+        // Inside the window, still unattributed: the one real candidate.
+        std::fs::write(project.root.join("src/a.rs"), b"fn a() {}\n").expect("writes");
+        let inside = watcher_records(&storage, &project, "src/a.rs", at(3_000));
+        // Inside the window, but already attributed by its own delivery.
+        std::fs::write(project.root.join("src/c.rs"), b"fn c() {}\n").expect("writes");
+        let attributed = match sink
+            .submit(changes_event(
+                project.id,
+                "ses-1",
+                "src/c.rs",
+                Some("opencode:ses-1:call_edit"),
+                Some("call_edit"),
+                reported_model(),
+                at(3_500),
+            ))
+            .expect("records")
+        {
+            IngestOutcome::Recorded { change_set } => change_set,
+            other => panic!("a new revision must be recorded: {other:?}"),
+        };
+        // Well after the window (and its observation grace) closed.
+        std::fs::write(project.root.join("src/b.rs"), b"fn b() {}\n").expect("writes");
+        let outside = watcher_records(&storage, &project, "src/b.rs", at(60_000));
+
+        let outcome = sink
+            .submit(operation_event(
+                project.id,
+                "ses-1",
+                Some(window(2_000, 4_000)),
+                "opencode:ses-1:call_shell:shell",
+                Some("call_shell"),
+                reported_model(),
+                at(4_000),
+            ))
+            .expect("submits");
+        assert_eq!(outcome, IngestOutcome::Applied);
+
+        assert_eq!(
+            annotation_count(&storage, inside),
+            1,
+            "the candidate is attributed"
+        );
+        assert!(fact(&storage, inside).0.is_some());
+        assert_eq!(
+            annotation_count(&storage, attributed),
+            0,
+            "a change set with its own attribution is never stolen"
+        );
+        assert_eq!(
+            annotation_count(&storage, outside),
+            0,
+            "a revision recorded after the window is not this command's work"
+        );
+        assert_eq!(fact(&storage, outside).0, None);
+        let _ = temp;
+    }
+
+    /// A session that never reported an agent keeps the agent unknown. The window
+    /// still proves the tool ran, so the tool is recorded, but no identity is
+    /// invented.
+    #[test]
+    fn a_session_without_an_agent_keeps_the_agent_unknown() {
+        let (temp, storage, project, descriptor) = project_fixture();
+        std::fs::write(project.root.join("src/a.rs"), b"fn main() {}\n").expect("writes");
+        let sink = StorageEventSink::new(storage.clone(), &project, descriptor);
+        sink.submit(event(
+            project.id,
+            "ses-1",
+            AdapterEventKind::SessionStarted {
+                agent: None,
+                task_ref: None,
+                parent: None,
+            },
+            at(1_000),
+        ))
+        .expect("session");
+        let change_set = watcher_records(&storage, &project, "src/a.rs", at(3_000));
+
+        let outcome = sink
+            .submit(operation_event(
+                project.id,
+                "ses-1",
+                Some(window(2_000, 4_000)),
+                "opencode:ses-1:call_shell:shell",
+                Some("call_shell"),
+                ModelContext::unknown(),
+                at(4_000),
+            ))
+            .expect("submits");
+        assert_eq!(outcome, IngestOutcome::Applied);
+
+        assert_eq!(
+            fact(&storage, change_set),
+            (None, None, None, None),
+            "no identity and no model were ever reported"
+        );
+        assert_eq!(agent_rows(&storage), 0, "no agent is fabricated");
+        assert_eq!(
+            effective_tool(&storage, change_set).as_deref(),
+            Some("opencode")
+        );
+        let _ = temp;
+    }
+
+    /// A repeated delivery of the same shell call reports `Duplicate` and leaves
+    /// exactly one ledger row and one annotation behind.
+    #[test]
+    fn a_repeated_shell_delivery_is_recorded_once() {
+        let (temp, storage, project, descriptor) = project_fixture();
+        std::fs::write(project.root.join("src/a.rs"), b"fn main() {}\n").expect("writes");
+        let sink = StorageEventSink::new(storage.clone(), &project, descriptor);
+        sink.submit(event(
+            project.id,
+            "ses-1",
+            AdapterEventKind::SessionStarted {
+                agent: Some(AgentIdentity::new("build", AgentKind::Main).expect("agent")),
+                task_ref: None,
+                parent: None,
+            },
+            at(1_000),
+        ))
+        .expect("session");
+        let change_set = watcher_records(&storage, &project, "src/a.rs", at(3_000));
+
+        let build = || {
+            operation_event(
+                project.id,
+                "ses-1",
+                Some(window(2_000, 4_000)),
+                "opencode:ses-1:call_shell:shell",
+                Some("call_shell"),
+                reported_model(),
+                at(4_000),
+            )
+        };
+        assert_eq!(
+            sink.submit(build()).expect("submits"),
+            IngestOutcome::Applied
+        );
+        assert_eq!(
+            sink.submit(build()).expect("submits"),
+            IngestOutcome::Duplicate {
+                change_set: Some(change_set)
+            }
+        );
+
+        assert_eq!(annotation_count(&storage, change_set), 1);
+        assert_eq!(
+            ledger_change_sets(&storage, "opencode:ses-1:call_shell:shell"),
+            vec![Some(change_set.get())],
+            "the ledger still carries one row"
+        );
+        let _ = temp;
+    }
+
+    /// A window with nothing to attribute writes nothing at all, and in
+    /// particular consumes no deduplication key, so a later delivery can still
+    /// attribute a revision that the watcher had not recorded yet.
+    #[test]
+    fn a_shell_window_with_nothing_to_attribute_writes_nothing() {
+        let (temp, storage, project, descriptor) = project_fixture();
+        let sink = StorageEventSink::new(storage.clone(), &project, descriptor);
+        sink.submit(event(
+            project.id,
+            "ses-1",
+            AdapterEventKind::SessionStarted {
+                agent: Some(AgentIdentity::new("build", AgentKind::Main).expect("agent")),
+                task_ref: None,
+                parent: None,
+            },
+            at(1_000),
+        ))
+        .expect("session");
+
+        let outcome = sink
+            .submit(operation_event(
+                project.id,
+                "ses-1",
+                Some(window(2_000, 4_000)),
+                "opencode:ses-1:call_shell:shell",
+                Some("call_shell"),
+                reported_model(),
+                at(4_000),
+            ))
+            .expect("submits");
+        assert_eq!(outcome, IngestOutcome::Applied);
+        assert!(
+            ledger_change_sets(&storage, "opencode:ses-1:call_shell:shell").is_empty(),
+            "nothing was attributed, so no key may be claimed"
+        );
+        assert_eq!(agent_rows(&storage), 1, "only the session agent exists");
+        let _ = temp;
+    }
+
+    /// The legacy "an operation happened" event carries no window, so it has no
+    /// correlation evidence. It must stay an exact no-op even when an
+    /// unattributed revision is sitting inside a plausible time range.
+    #[test]
+    fn a_legacy_operation_without_a_window_is_ignored() {
+        let (temp, storage, project, descriptor) = project_fixture();
+        std::fs::write(project.root.join("src/a.rs"), b"fn main() {}\n").expect("writes");
+        let sink = StorageEventSink::new(storage.clone(), &project, descriptor);
+        sink.submit(event(
+            project.id,
+            "ses-1",
+            AdapterEventKind::SessionStarted {
+                agent: Some(AgentIdentity::new("build", AgentKind::Main).expect("agent")),
+                task_ref: None,
+                parent: None,
+            },
+            at(1_000),
+        ))
+        .expect("session");
+        let change_set = watcher_records(&storage, &project, "src/a.rs", at(3_000));
+
+        let outcome = sink
+            .submit(operation_event(
+                project.id,
+                "ses-1",
+                None,
+                "opencode:ses-1:legacy:shell",
+                Some("legacy"),
+                reported_model(),
+                at(4_000),
+            ))
+            .expect("submits");
+        assert_eq!(outcome, IngestOutcome::Applied);
+        assert_eq!(annotation_count(&storage, change_set), 0);
+        assert_eq!(fact(&storage, change_set).0, None);
+        assert!(ledger_change_sets(&storage, "opencode:ses-1:legacy:shell").is_empty());
+        let _ = temp;
+    }
+
+    /// Manual tracking (the CLI) records a change set with no tool and no
+    /// identity. It is somebody's work, but it is not observation evidence, so a
+    /// shell window must not claim it even when it lands inside the range.
+    #[test]
+    fn a_manual_change_set_inside_the_window_is_not_attributed() {
+        let (temp, storage, project, descriptor) = project_fixture();
+        let sink = StorageEventSink::new(storage.clone(), &project, descriptor);
+        sink.submit(event(
+            project.id,
+            "ses-1",
+            AdapterEventKind::SessionStarted {
+                agent: Some(AgentIdentity::new("build", AgentKind::Main).expect("agent")),
+                task_ref: None,
+                parent: None,
+            },
+            at(1_000),
+        ))
+        .expect("session");
+
+        let snapshot = storage
+            .snapshots()
+            .expect("snapshots")
+            .store_bytes(b"fn manual() {}\n")
+            .expect("stores");
+        let change = FileChange::created(
+            "src/manual.rs",
+            FileState::new(snapshot.hash, snapshot.size, false),
+        )
+        .expect("change");
+        let changes = storage.changes();
+        let manual_session = changes
+            .record_session_with_tracking(project.id, Some("manual"), None, None, None, at(3_000))
+            .expect("session");
+        let manual_operation = changes
+            .record_operation_with_model(manual_session, "cli", "cli", None, None, None, at(3_000))
+            .expect("operation");
+        let manual_set = ChangeSet::new(
+            project.id,
+            manual_session,
+            manual_operation,
+            at(3_000),
+            vec![change],
+        )
+        .expect("change set");
+        let manual = changes.record_change_set(&manual_set).expect("records");
+
+        let outcome = sink
+            .submit(operation_event(
+                project.id,
+                "ses-1",
+                Some(window(2_000, 4_000)),
+                "opencode:ses-1:call_shell:shell",
+                Some("call_shell"),
+                reported_model(),
+                at(4_000),
+            ))
+            .expect("submits");
+        assert_eq!(outcome, IngestOutcome::Applied);
+        assert_eq!(
+            annotation_count(&storage, manual),
+            0,
+            "a manual record is not the shell's work"
+        );
+        assert_eq!(fact(&storage, manual).0, None);
         let _ = temp;
     }
 }
