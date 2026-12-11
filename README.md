@@ -95,7 +95,7 @@ _The diff view: the exact lines a plan would restore, before anything is written
 
 - [Installation guide](docs/install.md) — DMG, first run, permissions, uninstall.
 - [Usage guide](docs/usage.md) — projects, monitoring, recovery and review screens.
-- Releases and packages: [github.com/ahmetkiremitci/agentundo/releases](https://github.com/ahmetkiremitci/agentundo/releases)
+- Releases and packages: [github.com/akiremitci/agentundo/releases](https://github.com/akiremitci/agentundo/releases)
 
 The application is currently at `0.1.0-alpha`. See [CHANGELOG.md](CHANGELOG.md)
 for the exact state of each feature.

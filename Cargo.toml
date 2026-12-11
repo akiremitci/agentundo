@@ -14,7 +14,7 @@ version = "0.1.0-alpha"
 edition = "2021"
 license = "Apache-2.0"
 authors = ["Ahmet Kiremitci"]
-repository = "https://github.com/ahmetkiremitci/agentundo"
+repository = "https://github.com/akiremitci/agentundo"
 
 [workspace.dependencies]
 agentundo-core = { path = "crates/core", version = "0.1.0-alpha" }

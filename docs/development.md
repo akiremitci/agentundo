@@ -204,7 +204,7 @@ npm --version
 ## 5. Cloning the source
 
 ```bash
-git clone https://github.com/ahmetkiremitci/agentundo.git
+git clone https://github.com/akiremitci/agentundo.git
 cd agentundo
 ```
 

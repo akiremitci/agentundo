@@ -397,5 +397,5 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 Initial alpha milestone. Not yet released.
 
-[Unreleased]: https://github.com/ahmetkiremitci/agentundo/compare/v0.1.0-alpha...HEAD
-[0.1.0-alpha]: https://github.com/ahmetkiremitci/agentundo/releases/tag/v0.1.0-alpha
+[Unreleased]: https://github.com/akiremitci/agentundo/compare/v0.1.0-alpha...HEAD
+[0.1.0-alpha]: https://github.com/akiremitci/agentundo/releases/tag/v0.1.0-alpha

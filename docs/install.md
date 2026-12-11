@@ -15,7 +15,7 @@ application on macOS. It describes the `0.1.0-alpha` build.
 ## 1. Download the DMG
 
 Download the latest `AgentUndo_<version>_aarch64.dmg` from
-[GitHub Releases](https://github.com/ahmetkiremitci/agentundo/releases).
+[GitHub Releases](https://github.com/akiremitci/agentundo/releases).
 
 The release page also carries the version number and the changelog entry for that
 build. Only Apple Silicon (arm64) packages are produced today.
@@ -97,7 +97,7 @@ There is no in-app updater yet.
 
 1. Quit AgentUndo from the menu bar.
 2. Download the new DMG from
-   [GitHub Releases](https://github.com/ahmetkiremitci/agentundo/releases).
+   [GitHub Releases](https://github.com/akiremitci/agentundo/releases).
 3. Drag the new **AgentUndo** into `Applications`, replacing the old copy.
 4. Launch the app again.
 
@@ -174,5 +174,5 @@ removes its key from the Keychain and keeps the review history readable.
 ## Getting help
 
 - Report a bug or ask a question on
-  [GitHub Issues](https://github.com/ahmetkiremitci/agentundo/issues).
+  [GitHub Issues](https://github.com/akiremitci/agentundo/issues).
 - Report security problems privately, as described in [SECURITY.md](../SECURITY.md).
