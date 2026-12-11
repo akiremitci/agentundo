@@ -279,4 +279,67 @@ describe('treeChildRequest', () => {
             limit: 50,
         });
     });
+
+    it('keeps the agent identity but omits the provider, model and router sentinels', () => {
+        // An agent node aggregates no provider, model or router: its children
+        // ARE those groups, and `map_agent` reports them as `None`. Sending the
+        // sentinels would apply `IS NULL` clauses and hide every reported
+        // identity, so the agent request must carry only its own identity.
+        const request = treeChildRequest(
+            node({
+                level: 'agent',
+                tool: 'opencode',
+                instance: 'main',
+                agentId: 4,
+                provider: null,
+                model: null,
+                router: null,
+                segmentId: null,
+            }),
+            {
+                filterAgent: 'build',
+                filterModel: 'deepseek',
+                fromMs: 1_000,
+                toMs: 2_000,
+                search: 'lib',
+            },
+        );
+        expect(request).toStrictEqual({
+            level: 'agent',
+            tool: 'opencode',
+            instance: 'main',
+            agentId: 4,
+            filterAgent: 'build',
+            filterModel: 'deepseek',
+            fromMs: 1_000,
+            toMs: 2_000,
+            search: 'lib',
+            limit: 50,
+        });
+        expect(request).not.toHaveProperty('provider');
+        expect(request).not.toHaveProperty('model');
+        expect(request).not.toHaveProperty('router');
+        expect(request).not.toHaveProperty('segmentId');
+    });
+
+    it('keeps the unreported agent sentinel without adding identity sentinels', () => {
+        // The `agentId ?? -1` sentinel IS the agent node's identity and stays;
+        // the identity fields the agent node does not carry are still omitted.
+        expect(
+            treeChildRequest(
+                node({
+                    level: 'agent',
+                    tool: 'opencode',
+                    instance: null,
+                    agentId: null,
+                }),
+            ),
+        ).toStrictEqual({
+            level: 'agent',
+            tool: 'opencode',
+            instance: '',
+            agentId: -1,
+            limit: 50,
+        });
+    });
 });
