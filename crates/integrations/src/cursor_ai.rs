@@ -243,6 +243,7 @@ pub fn poll_file(
                         external_ref: part.get("id").and_then(|id| id.as_str()).map(str::to_owned),
                         dedup_key: Some(dedup),
                         model: model_context.clone(),
+                        window: None,
                     },
                     files: vec![observed],
                 },

@@ -4,12 +4,32 @@
  *
  * File: DashboardPage.tsx
  * Author: Ahmet Kiremitci
- * Description: Dashboard overview of registered projects, recent activity and recovery readiness
+ * Description: Dashboard overview of workspace metrics, recorded activity and recovery readiness
  */
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 
+import {
+    BarChart,
+    BreakdownChart,
+    ChartCard,
+    ChartNote,
+    TrendChart,
+    type ChartPoint,
+} from '../components/charts';
+import { DashboardMetric } from '../components/dashboard/DashboardMetric';
+import { DashboardPanel } from '../components/dashboard/DashboardPanel';
+import { activitySeries, fileCompositionSlices } from '../components/dashboard/dashboardSeries';
+import {
+    IconActivity,
+    IconHistory,
+    IconProjects,
+    IconRecovery,
+    IconRefresh,
+    IconReview,
+} from '../components/icons';
+import { Badge, Button, EmptyState, Field, PageHeader, Select, Skeleton } from '../components/ui';
 import { useI18n, type TranslationKey } from '../i18n';
 import { ipc, isTauriRuntime } from '../ipc/client';
 import type {
@@ -45,6 +65,26 @@ const OPERATION_STATUS_LABEL: Readonly<Record<RecoveryOperationStatus, Translati
     applied: 'recovery.statusApplied',
     failed: 'recovery.statusFailed',
     rolled_back: 'recovery.statusRolledBack',
+};
+
+/** Badge tone of every journaled operation status. */
+const OPERATION_STATUS_TONE: Readonly<
+    Record<RecoveryOperationStatus, 'neutral' | 'info' | 'success' | 'warning' | 'danger'>
+> = {
+    planned: 'neutral',
+    applying: 'info',
+    applied: 'success',
+    failed: 'danger',
+    rolled_back: 'warning',
+};
+
+/** Badge tone of every recorded file change kind. */
+const ACTIVITY_COUNT_TONE: Readonly<
+    Record<'created' | 'modified' | 'deleted', 'success' | 'accent' | 'danger'>
+> = {
+    created: 'success',
+    modified: 'accent',
+    deleted: 'danger',
 };
 
 /**
@@ -104,11 +144,6 @@ function messageOf(cause: unknown): string {
     return String(cause);
 }
 
-/** Converts a status value into a CSS modifier. */
-function statusClass(value: string): string {
-    return value.replaceAll('_', '-');
-}
-
 /**
  * Compact created/modified/deleted badges of one activity entry.
  *
@@ -122,7 +157,7 @@ function ActivityCountBadges({ entry }: { readonly entry: ActivityEntryDto }) {
     if (counts.length === 0) {
         return (
             <span className="dashboard-latest__counts">
-                <span className="recovery-badge">{t('activity.noFiles')}</span>
+                <Badge tone="neutral">{t('activity.noFiles')}</Badge>
             </span>
         );
     }
@@ -130,25 +165,22 @@ function ActivityCountBadges({ entry }: { readonly entry: ActivityEntryDto }) {
     return (
         <span className="dashboard-latest__counts">
             {counts.map((count) => (
-                <span
+                <Badge
                     key={count.kind}
-                    className={`recovery-badge dashboard-count dashboard-count--${count.kind}`}
+                    tone={ACTIVITY_COUNT_TONE[count.kind]}
+                    className="dashboard-count"
                     title={`${count.count} ${t(count.labelKey)}`}
                 >
                     <span aria-hidden="true">{`${count.sign}${count.count}`}</span>
                     <span className="sr-only">{`${count.count} ${t(count.labelKey)}`}</span>
-                </span>
+                </Badge>
             ))}
         </span>
     );
 }
 
 /** One journaled operation row: time, identifier, kind and lifecycle status. */
-function RecoveryOperationRow({
-    operation,
-}: {
-    readonly operation: RecoveryOperationDto;
-}) {
+function RecoveryOperationRow({ operation }: { readonly operation: RecoveryOperationDto }) {
     const { t, locale } = useI18n();
 
     return (
@@ -156,12 +188,22 @@ function RecoveryOperationRow({
             <time className="dashboard-latest__time" dateTime={operation.createdAt}>
                 {formatTimestamp(operation.createdAt, locale)}
             </time>
-            <span className="recovery-mono">{`#${operation.id}`}</span>
+            <span className="dashboard-mono">{`#${operation.id}`}</span>
             <span>{t(OPERATION_KIND_LABEL[operation.kind])}</span>
-            <span className={`recovery-badge recovery-badge--${statusClass(operation.status)}`}>
+            <Badge tone={OPERATION_STATUS_TONE[operation.status]}>
                 {t(OPERATION_STATUS_LABEL[operation.status])}
-            </span>
+            </Badge>
         </li>
+    );
+}
+
+/** Placeholder that keeps a panel footprint while its read is in flight. */
+function PanelSkeleton({ label, lines }: { readonly label: string; readonly lines: number }) {
+    return (
+        <div className="dashboard-panel__loading" role="status" aria-busy="true">
+            <span className="sr-only">{label}</span>
+            <Skeleton variant="text" lines={lines} />
+        </div>
     );
 }
 
@@ -409,81 +451,198 @@ export function DashboardPage() {
     const activityHasMore =
         activityPreview.length > 0 && activity.total > activityPreview.length;
 
+    // Every chart point is a count of recorded change sets and of the files they
+    // recorded; nothing is estimated. The composition answers a different
+    // question from the trend, so both read the same loaded window.
+    const trend = activitySeries(activity.entries, locale);
+    const composition = fileCompositionSlices(activity.entries, t);
+    const statusCounts = recoveryStatus === null ? [] : recoveryStatusCounts(recoveryStatus);
+    const journalPoints: readonly ChartPoint[] = statusCounts
+        .filter((counter) => counter.labelKey !== 'recovery.statusTotal')
+        .map((counter) => ({
+            label: t(counter.labelKey),
+            values: { count: counter.value },
+        }));
+    const latestActivity = activityPreview[0];
+    const trendScope =
+        trend.points.length > 0
+            ? t('dashboard.trendScope')
+                  .replace('{loaded}', String(activityPreview.length))
+                  .replace('{total}', String(activity.total))
+            : null;
+
     return (
         <section className="dashboard" aria-labelledby="dashboard-title">
-            <div className="dashboard__header">
-                <div className="dashboard__identity">
-                    <span className="section__eyebrow">{t('dashboard.eyebrow')}</span>
-                    <h1 className="section__title" id="dashboard-title">
-                        {t('sections.dashboard.title')}
-                    </h1>
-                </div>
-                <button
-                    type="button"
-                    className="recovery-button"
-                    disabled={refreshing}
-                    aria-busy={refreshing}
-                    onClick={() => void handleRefresh()}
-                >
-                    {refreshing ? t('dashboard.refreshing') : t('dashboard.refresh')}
-                </button>
-            </div>
-            <p className="section__description">{t('sections.dashboard.description')}</p>
+            <PageHeader
+                id="dashboard-title"
+                eyebrow={t('dashboard.eyebrow')}
+                title={t('sections.dashboard.title')}
+                description={t('sections.dashboard.description')}
+                actions={
+                    <Button
+                        variant="secondary"
+                        icon={<IconRefresh size={16} />}
+                        loading={refreshing}
+                        onClick={() => void handleRefresh()}
+                    >
+                        {refreshing ? t('dashboard.refreshing') : t('dashboard.refresh')}
+                    </Button>
+                }
+            />
 
             {!isTauriRuntime() && (
-                <p className="recovery-note" role="note">
+                <p className="dashboard__note" role="note">
                     {t('dashboard.browserPreviewNote')}
                 </p>
             )}
 
-            <div className="dashboard__grid">
-                <section
-                    className="recovery-panel dashboard-card"
-                    aria-labelledby="dashboard-projects-title"
-                >
-                    <div className="recovery-panel__header">
-                        <h2 className="recovery-panel__title" id="dashboard-projects-title">
-                            {t('dashboard.projectsTitle')}
-                        </h2>
-                        {!projectsLoading && projects.length > 0 && (
-                            <span className="recovery-badge">
-                                {`${projects.length} ${t('dashboard.projectsRegistered')}`}
-                            </span>
-                        )}
-                    </div>
+            <section className="dashboard__metrics" aria-label={t('dashboard.metricsLabel')}>
+                <DashboardMetric
+                    label={t('dashboard.metricsProjects')}
+                    value={projects.length}
+                    icon={<IconProjects size={16} />}
+                    loading={projectsLoading}
+                    secondary={projects[0]?.name ?? t('dashboard.metricsNone')}
+                />
+                <DashboardMetric
+                    label={t('dashboard.metricsOperations')}
+                    value={activity.total}
+                    icon={<IconActivity size={16} />}
+                    loading={activity.loading}
+                    secondary={
+                        activity.error !== null
+                            ? t('dashboard.metricsUnavailable')
+                            : latestActivity === undefined
+                              ? t('dashboard.noRecords')
+                              : `${t('dashboard.latestRecord')}: ${formatTimestamp(
+                                    latestActivity.createdAt,
+                                    locale,
+                                )}`
+                    }
+                    sparkline={{
+                        values: trend.operations,
+                        label: t('dashboard.metricsOperations'),
+                        tone: 'accent',
+                    }}
+                />
+                <DashboardMetric
+                    label={t('dashboard.agentsRecorded')}
+                    value={activity.agents.length}
+                    icon={<IconReview size={16} />}
+                    loading={activity.loading}
+                    secondary={
+                        activity.error !== null
+                            ? t('dashboard.metricsUnavailable')
+                            : activity.agents.length === 0
+                              ? t('dashboard.metricsNone')
+                              : activity.agents.join(' · ')
+                    }
+                />
+                <DashboardMetric
+                    label={t('dashboard.metricsJournal')}
+                    value={recoveryStatus?.total ?? 0}
+                    icon={<IconRecovery size={16} />}
+                    loading={projectsLoading || recoveryLoading}
+                    secondary={
+                        projects.length === 0
+                            ? t('dashboard.metricsNoProject')
+                            : recoveryStatus === null
+                              ? t('dashboard.metricsUnavailable')
+                              : t('dashboard.metricsApplied').replace(
+                                    '{count}',
+                                    String(recoveryStatus.applied),
+                                )
+                    }
+                />
+            </section>
 
+            <div className="dashboard__charts">
+                <ChartCard
+                    className="dashboard__chart"
+                    title={t('dashboard.trendTitle')}
+                    subtitle={t('dashboard.trendHint')}
+                    footer={
+                        trendScope === null ? undefined : <ChartNote text={trendScope} />
+                    }
+                >
+                    {activity.error !== null ? (
+                        <ChartNote text={t('dashboard.chartUnavailable')} />
+                    ) : (
+                        <TrendChart
+                            series={[
+                                {
+                                    id: 'operations',
+                                    label: t('dashboard.seriesOperations'),
+                                },
+                                { id: 'files', label: t('dashboard.seriesFiles') },
+                            ]}
+                            points={trend.points}
+                            variant="area"
+                            height={220}
+                            loading={activity.loading}
+                        />
+                    )}
+                </ChartCard>
+
+                <ChartCard
+                    className="dashboard__chart"
+                    title={t('dashboard.compositionTitle')}
+                    subtitle={t('dashboard.compositionHint')}
+                >
+                    {activity.error !== null ? (
+                        <ChartNote text={t('dashboard.chartUnavailable')} />
+                    ) : (
+                        <BreakdownChart
+                            slices={composition}
+                            height={220}
+                            loading={activity.loading}
+                        />
+                    )}
+                </ChartCard>
+            </div>
+
+            <div className="dashboard__panels">
+                <DashboardPanel
+                    id="dashboard-projects-title"
+                    title={t('dashboard.projectsTitle')}
+                    actions={
+                        !projectsLoading && projects.length > 0 ? (
+                            <Badge tone="neutral">
+                                {`${projects.length} ${t('dashboard.projectsRegistered')}`}
+                            </Badge>
+                        ) : undefined
+                    }
+                >
                     {projectsError !== null && (
-                        <div className="recovery-alert" role="alert">
+                        <div className="dashboard__alert" role="alert">
                             <div>
                                 <strong>{t('dashboard.projectsErrorTitle')}</strong>
                                 <p>{projectsError}</p>
                             </div>
-                            <button
-                                type="button"
-                                className="recovery-button recovery-button--ghost"
+                            <Button
+                                variant="ghost"
+                                size="sm"
                                 onClick={() => void loadProjects()}
                             >
                                 {t('dashboard.retry')}
-                            </button>
+                            </Button>
                         </div>
                     )}
 
                     {projectsLoading ? (
-                        <p className="recovery-empty" role="status">
-                            {t('dashboard.projectsLoading')}
-                        </p>
+                        <PanelSkeleton label={t('dashboard.projectsLoading')} lines={4} />
                     ) : projectsUnavailable ? null : projects.length === 0 ? (
-                        <div className="recovery-empty-card">
-                            <p>{t('dashboard.projectsEmpty')}</p>
-                            <p className="recovery-panel__hint">
-                                {t('dashboard.projectsEmptyHint')}
-                            </p>
-                            <div className="recovery-actions">
-                                <Link className="recovery-button" to="/projects">
+                        <EmptyState
+                            compact
+                            icon={<IconProjects size={22} />}
+                            title={t('dashboard.projectsEmpty')}
+                            description={t('dashboard.projectsEmptyHint')}
+                            action={
+                                <Link className="au-btn au-btn--primary au-btn--md" to="/projects">
                                     {t('dashboard.openProjects')}
                                 </Link>
-                            </div>
-                        </div>
+                            }
+                        />
                     ) : (
                         <>
                             <ul
@@ -510,9 +669,9 @@ export function DashboardPage() {
                                     </li>
                                 ))}
                             </ul>
-                            <div className="recovery-actions">
+                            <div className="dashboard-panel__footer">
                                 <Link
-                                    className="recovery-button recovery-button--ghost"
+                                    className="au-btn au-btn--secondary au-btn--sm"
                                     to="/projects"
                                 >
                                     {t('dashboard.openProjects')}
@@ -520,104 +679,71 @@ export function DashboardPage() {
                             </div>
                         </>
                     )}
-                </section>
+                </DashboardPanel>
 
-                <section
-                    className="recovery-panel dashboard-card"
-                    aria-labelledby="dashboard-activity-title"
-                >
-                    <div className="recovery-panel__header">
-                        <h2 className="recovery-panel__title" id="dashboard-activity-title">
-                            {t('dashboard.activityTitle')}
-                        </h2>
-                        {!activity.loading && activity.error === null && (
-                            <span className="recovery-badge">
+                <DashboardPanel
+                    id="dashboard-activity-title"
+                    title={t('dashboard.activityTitle')}
+                    actions={
+                        !activity.loading && activity.error === null ? (
+                            <Badge tone="neutral">
                                 {`${activity.total} ${t('dashboard.operationsRecorded')}`}
-                            </span>
-                        )}
-                    </div>
-
+                            </Badge>
+                        ) : undefined
+                    }
+                >
                     {activity.loading ? (
-                        <p className="recovery-empty" role="status">
-                            {t('dashboard.activityLoading')}
-                        </p>
+                        <PanelSkeleton label={t('dashboard.activityLoading')} lines={5} />
                     ) : activity.error !== null ? (
-                        <div className="recovery-alert" role="alert">
+                        <div className="dashboard__alert" role="alert">
                             <div>
                                 <strong>{t('dashboard.activityErrorTitle')}</strong>
                                 <p>{activity.error}</p>
                             </div>
-                            <button
-                                type="button"
-                                className="recovery-button recovery-button--ghost"
+                            <Button
+                                variant="ghost"
+                                size="sm"
                                 onClick={() => void loadActivity()}
                             >
                                 {t('dashboard.retry')}
-                            </button>
+                            </Button>
                         </div>
+                    ) : activityPreview.length === 0 ? (
+                        <EmptyState
+                            compact
+                            icon={<IconHistory size={22} />}
+                            title={t('dashboard.activityEmpty')}
+                            description={t('dashboard.activityEmptyHint')}
+                        />
                     ) : (
                         <>
-                            <dl className="recovery-meta">
-                                <div>
-                                    <dt>{t('dashboard.agentsRecorded')}</dt>
-                                    <dd>{activity.agents.length}</dd>
-                                </div>
-                                <div>
-                                    <dt>{t('dashboard.latestRecord')}</dt>
-                                    <dd>
-                                        {activityPreview.length === 0 ? (
-                                            t('dashboard.noRecords')
-                                        ) : (
-                                            <time
-                                                dateTime={activityPreview[0]?.createdAt ?? ''}
-                                            >
-                                                {formatTimestamp(
-                                                    activityPreview[0]?.createdAt ?? null,
-                                                    locale,
-                                                )}
-                                            </time>
-                                        )}
-                                    </dd>
-                                </div>
-                            </dl>
-
-                            {activityPreview.length === 0 ? (
-                                <div className="recovery-empty-card">
-                                    <p>{t('dashboard.activityEmpty')}</p>
-                                    <p className="recovery-panel__hint">
-                                        {t('dashboard.activityEmptyHint')}
-                                    </p>
-                                </div>
-                            ) : (
-                                <ul
-                                    className="dashboard-latest"
-                                    aria-label={t('dashboard.latestOperations')}
-                                >
-                                    {activityPreview.map((entry) => (
-                                        <li
-                                            key={entry.changeSetId}
-                                            className="dashboard-latest__item"
+                            <ul
+                                className="dashboard-latest"
+                                aria-label={t('dashboard.latestOperations')}
+                            >
+                                {activityPreview.map((entry) => (
+                                    <li
+                                        key={entry.changeSetId}
+                                        className="dashboard-latest__item"
+                                    >
+                                        <time
+                                            className="dashboard-latest__time"
+                                            dateTime={entry.createdAt}
                                         >
-                                            <time
-                                                className="dashboard-latest__time"
-                                                dateTime={entry.createdAt}
-                                            >
-                                                {formatTimestamp(entry.createdAt, locale)}
-                                            </time>
-                                            <span className="dashboard-latest__project">
-                                                {projectLabel(entry.projectId)}
-                                            </span>
-                                            <span className="dashboard-latest__agent">
-                                                {entry.agentName ?? t('activity.noAgent')}
-                                            </span>
-                                            <ActivityCountBadges entry={entry} />
-                                        </li>
-                                    ))}
-                                </ul>
-                            )}
-
+                                            {formatTimestamp(entry.createdAt, locale)}
+                                        </time>
+                                        <span className="dashboard-latest__project">
+                                            {projectLabel(entry.projectId)}
+                                        </span>
+                                        <span className="dashboard-latest__agent">
+                                            {entry.agentName ?? t('activity.noAgent')}
+                                        </span>
+                                        <ActivityCountBadges entry={entry} />
+                                    </li>
+                                ))}
+                            </ul>
                             {activityHasMore && (
-                                <p className="recovery-panel__hint">
+                                <p className="dashboard-panel__note">
                                     {`${t('dashboard.showingNewest')} ${activityPreview.length} ${t(
                                         'dashboard.ofTotal',
                                     )} ${activity.total}`}
@@ -626,71 +752,65 @@ export function DashboardPage() {
                         </>
                     )}
 
-                    <div className="recovery-actions">
-                        <Link className="recovery-button recovery-button--ghost" to="/activity">
+                    <div className="dashboard-panel__footer">
+                        <Link className="au-btn au-btn--secondary au-btn--sm" to="/activity">
                             {t('dashboard.openActivity')}
                         </Link>
                     </div>
-                </section>
+                </DashboardPanel>
 
-                <section
-                    className="recovery-panel dashboard-card"
-                    aria-labelledby="dashboard-recovery-title"
-                >
-                    <div className="recovery-panel__header">
-                        <h2 className="recovery-panel__title" id="dashboard-recovery-title">
-                            {t('dashboard.recoveryTitle')}
-                        </h2>
-                        {recoveryStatus !== null && (
-                            <span
-                                className={`recovery-badge ${
-                                    recoveryStatus.lockHeld
-                                        ? 'recovery-badge--conflict'
-                                        : 'recovery-badge--idempotent'
-                                }`}
+                <DashboardPanel
+                    id="dashboard-recovery-title"
+                    title={t('dashboard.recoveryTitle')}
+                    actions={
+                        recoveryStatus !== null ? (
+                            <Badge
+                                tone={recoveryStatus.lockHeld ? 'danger' : 'success'}
                             >
                                 {recoveryStatus.lockHeld
                                     ? t('recovery.lockHeld')
                                     : t('recovery.lockFree')}
-                            </span>
-                        )}
-                    </div>
-
+                            </Badge>
+                        ) : undefined
+                    }
+                >
                     {projectsLoading && projects.length === 0 ? (
-                        <p className="recovery-empty" role="status">
-                            {t('dashboard.recoveryLoading')}
-                        </p>
+                        <PanelSkeleton label={t('dashboard.recoveryLoading')} lines={4} />
                     ) : projectsUnavailable ? null : projects.length === 0 ? (
-                        <div className="recovery-empty-card">
-                            <p>{t('dashboard.recoveryNoProject')}</p>
-                            <div className="recovery-actions">
-                                <Link className="recovery-button" to="/projects">
+                        <EmptyState
+                            compact
+                            icon={<IconRecovery size={22} />}
+                            title={t('dashboard.recoveryNoProject')}
+                            action={
+                                <Link className="au-btn au-btn--primary au-btn--md" to="/projects">
                                     {t('dashboard.openProjects')}
                                 </Link>
-                            </div>
-                        </div>
+                            }
+                        />
                     ) : (
                         <>
-                            <label className="recovery-field">
-                                <span>{t('dashboard.recoveryProjectLabel')}</span>
-                                <select
+                            <Field label={t('dashboard.recoveryProjectLabel')}>
+                                <Select
                                     value={projectId ?? ''}
-                                    onChange={(event) => handleProjectChange(event.target.value)}
+                                    onChange={(event) =>
+                                        handleProjectChange(event.target.value)
+                                    }
                                 >
                                     {projects.map((project) => (
                                         <option key={project.id} value={project.id}>
                                             {project.name}
                                         </option>
                                     ))}
-                                </select>
-                            </label>
+                                </Select>
+                            </Field>
 
                             {recoveryLoading ? (
-                                <p className="recovery-empty" role="status">
-                                    {t('dashboard.recoveryLoading')}
-                                </p>
+                                <PanelSkeleton
+                                    label={t('dashboard.recoveryLoading')}
+                                    lines={4}
+                                />
                             ) : recoveryView === null || recoveryView.error !== null ? (
-                                <div className="recovery-alert" role="alert">
+                                <div className="dashboard__alert" role="alert">
                                     <div>
                                         <strong>{t('dashboard.recoveryErrorTitle')}</strong>
                                         <p>
@@ -698,9 +818,9 @@ export function DashboardPage() {
                                                 t('dashboard.recoveryErrorHint')}
                                         </p>
                                     </div>
-                                    <button
-                                        type="button"
-                                        className="recovery-button recovery-button--ghost"
+                                    <Button
+                                        variant="ghost"
+                                        size="sm"
                                         onClick={() => {
                                             if (projectId !== null) {
                                                 void loadRecovery(projectId);
@@ -708,15 +828,15 @@ export function DashboardPage() {
                                         }}
                                     >
                                         {t('dashboard.retry')}
-                                    </button>
+                                    </Button>
                                 </div>
                             ) : recoveryStatus !== null ? (
                                 <>
-                                    <dl className="recovery-meta">
+                                    <dl className="dashboard-facts">
                                         <div>
                                             <dt>{t('dashboard.recoveryRoot')}</dt>
                                             <dd
-                                                className="recovery-mono"
+                                                className="dashboard-mono"
                                                 title={selectedProject?.root ?? ''}
                                             >
                                                 {selectedProject?.root ?? '—'}
@@ -728,7 +848,7 @@ export function DashboardPage() {
                                         </div>
                                         <div>
                                             <dt>{t('dashboard.recoveryChangeSet')}</dt>
-                                            <dd className="recovery-mono">
+                                            <dd className="dashboard-mono">
                                                 {recoveryStatus.latestChangeSetId === null
                                                     ? '—'
                                                     : `#${recoveryStatus.latestChangeSetId}`}
@@ -736,27 +856,37 @@ export function DashboardPage() {
                                         </div>
                                     </dl>
 
-                                    <dl className="recovery-status">
-                                        {recoveryStatusCounts(recoveryStatus).map(
-                                            ({ labelKey, value }) => (
-                                                <div
-                                                    key={labelKey}
-                                                    className="recovery-status__item"
-                                                >
-                                                    <dt>{t(labelKey)}</dt>
-                                                    <dd>{value}</dd>
-                                                </div>
-                                            ),
-                                        )}
+                                    <dl className="dashboard-journal">
+                                        {statusCounts.map(({ labelKey, value }) => (
+                                            <div key={labelKey} className="dashboard-journal__item">
+                                                <dt>{t(labelKey)}</dt>
+                                                <dd>{value}</dd>
+                                            </div>
+                                        ))}
                                     </dl>
 
+                                    <h3 className="dashboard-panel__subtitle">
+                                        {t('dashboard.journalTitle')}
+                                    </h3>
+                                    <BarChart
+                                        series={[
+                                            {
+                                                id: 'count',
+                                                label: t('dashboard.journalSeries'),
+                                            },
+                                        ]}
+                                        points={journalPoints}
+                                        height={180}
+                                        legend={false}
+                                    />
+
                                     {recoveryStatus.total === 0 ? (
-                                        <p className="recovery-empty">
+                                        <p className="dashboard-panel__note">
                                             {t('dashboard.recoveryEmpty')}
                                         </p>
                                     ) : (
                                         <>
-                                            <h3 className="recovery-subtitle">
+                                            <h3 className="dashboard-panel__subtitle">
                                                 {t('dashboard.latestRecovery')}
                                             </h3>
                                             <ul
@@ -771,7 +901,7 @@ export function DashboardPage() {
                                                 ))}
                                             </ul>
                                             {recoveryStatus.total > recoveryPreview.length && (
-                                                <p className="recovery-panel__hint">
+                                                <p className="dashboard-panel__note">
                                                     {`${t(
                                                         'dashboard.showingNewest',
                                                     )} ${recoveryPreview.length} ${t(
@@ -784,9 +914,9 @@ export function DashboardPage() {
                                 </>
                             ) : null}
 
-                            <div className="recovery-actions">
+                            <div className="dashboard-panel__footer">
                                 <Link
-                                    className="recovery-button recovery-button--ghost"
+                                    className="au-btn au-btn--secondary au-btn--sm"
                                     to={
                                         projectId === null
                                             ? '/recovery'
@@ -796,12 +926,12 @@ export function DashboardPage() {
                                     {t('dashboard.openRecovery')}
                                 </Link>
                             </div>
-                            <p className="recovery-panel__hint">
+                            <p className="dashboard-panel__note">
                                 {t('dashboard.recoveryReadOnlyHint')}
                             </p>
                         </>
                     )}
-                </section>
+                </DashboardPanel>
             </div>
         </section>
     );

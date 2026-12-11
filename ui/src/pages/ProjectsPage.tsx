@@ -9,6 +9,12 @@
 
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 
+import { ProjectFilter } from '../components/projects/ProjectFilter';
+import { ProjectOverview } from '../components/projects/ProjectOverview';
+import { RecoveryReadinessChart } from '../components/projects/RecoveryReadinessChart';
+import { IconSearch } from '../components/icons';
+import { LastObserved } from '../components/status';
+import { EmptyState, Skeleton } from '../components/ui';
 import { useI18n, type TranslationKey } from '../i18n';
 import { ipc, isTauriRuntime } from '../ipc/client';
 import type {
@@ -82,6 +88,8 @@ export function ProjectsPage() {
     const [projects, setProjects] = useState<readonly ProjectSummary[]>([]);
     const [loading, setLoading] = useState(true);
     const [loadError, setLoadError] = useState<string | null>(null);
+    /** Client-side filter over the already loaded registry; no IPC read. */
+    const [search, setSearch] = useState('');
 
     const [root, setRoot] = useState('');
     const [name, setName] = useState('');
@@ -311,6 +319,18 @@ export function ProjectsPage() {
 
     const bannerError = requestError ?? loadError;
 
+    // Search only narrows the rows on screen: it never changes the selection,
+    // the registry itself, or which project the detail panel reads.
+    const needle = search.trim().toLocaleLowerCase(locale);
+    const visibleProjects =
+        needle === ''
+            ? projects
+            : projects.filter(
+                  (project) =>
+                      project.name.toLocaleLowerCase(locale).includes(needle) ||
+                      project.root.toLocaleLowerCase(locale).includes(needle),
+              );
+
     const selectedProject =
         selectedId === null ? null : (projects.find((project) => project.id === selectedId) ?? null);
     // The payload is only usable for the selection it was read for; a mismatch
@@ -362,6 +382,13 @@ export function ProjectsPage() {
                     {notice}
                 </p>
             )}
+
+            <ProjectOverview
+                projects={projects}
+                status={detailStatus}
+                loading={loading}
+                hasSelection={selectedProject !== null}
+            />
 
             <form
                 className="recovery-controls"
@@ -446,10 +473,20 @@ export function ProjectsPage() {
                     )}
                 </div>
 
+                {projects.length > 0 && (
+                    <ProjectFilter
+                        value={search}
+                        onChange={setSearch}
+                        matched={visibleProjects.length}
+                        total={projects.length}
+                    />
+                )}
+
                 {loading ? (
-                    <p className="recovery-empty" role="status">
-                        {t('projects.loading')}
-                    </p>
+                    <div className="projects-list-skeleton" role="status">
+                        <Skeleton variant="text" lines={4} />
+                        <p className="recovery-empty">{t('projects.loading')}</p>
+                    </div>
                 ) : loadError !== null && projects.length === 0 ? (
                     // A failed read must not masquerade as an empty registry.
                     <p className="recovery-empty">{t('projects.loadFailedHint')}</p>
@@ -458,9 +495,15 @@ export function ProjectsPage() {
                         <p>{t('projects.emptyTitle')}</p>
                         <p className="recovery-panel__hint">{t('projects.emptyHint')}</p>
                     </div>
+                ) : visibleProjects.length === 0 ? (
+                    <EmptyState
+                        icon={<IconSearch size={22} />}
+                        title={t('projects.searchEmpty')}
+                        compact
+                    />
                 ) : (
                     <ul className="projects-list">
-                        {projects.map((project) => {
+                        {visibleProjects.map((project) => {
                             const selected = project.id === selectedId;
                             return (
                                 <li
@@ -490,6 +533,11 @@ export function ProjectsPage() {
                                             >
                                                 {project.root}
                                             </span>
+                                            <LastObserved
+                                                className="projects-list__observed"
+                                                observedAt={project.updatedAt}
+                                                label={t('projects.registryUpdated')}
+                                            />
                                         </span>
                                         <span className="projects-list__meta">
                                             <span className="recovery-badge">
@@ -752,6 +800,10 @@ export function ProjectsPage() {
                         </>
                     )}
                 </section>
+            )}
+
+            {!loading && projects.length > 0 && (
+                <RecoveryReadinessChart status={detailStatus} loading={detailLoading} />
             )}
 
             {removing !== null && (

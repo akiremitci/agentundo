@@ -1,0 +1,297 @@
+/**
+ * Copyright (c) 2026 Ahmet Kiremitci.
+ * Licensed under the Apache License, Version 2.0.
+ *
+ * File: standards.css
+ * Author: Ahmet Kiremitci
+ * Description: Standards compliance screen styles
+ */
+
+/* ---------- Standards ---------- */
+
+.standards {
+    display: flex;
+    flex-direction: column;
+    gap: var(--au-space-5);
+    max-width: 84rem;
+    padding-bottom: var(--au-space-7);
+    min-width: 0;
+}
+
+.standards__header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: var(--au-space-3);
+}
+
+.standards__identity {
+    display: flex;
+    flex-direction: column;
+    gap: var(--au-space-2);
+    min-width: 0;
+}
+
+.standards__actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--au-space-3);
+}
+
+.standards__grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(19rem, 1fr));
+    gap: var(--au-space-5);
+    align-items: start;
+    min-width: 0;
+}
+
+.standards-card {
+    min-width: 0;
+}
+
+.standards-card--wide {
+    grid-column: 1 / -1;
+}
+
+/* Summary ----------------------------------------------------------------- */
+
+.standards-summary {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(8rem, 1fr));
+    gap: var(--au-space-4);
+    margin-top: var(--au-space-3);
+}
+
+.standards-summary dt {
+    color: var(--au-text-muted);
+    font-size: var(--au-text-sm);
+}
+
+.standards-summary dd {
+    font-size: var(--au-text-lg);
+    font-weight: var(--au-weight-semibold);
+}
+
+.standards-coverage {
+    display: grid;
+    grid-template-columns: minmax(9rem, 18rem);
+    gap: var(--au-space-2);
+    margin-top: var(--au-space-4);
+}
+
+.standards-summary-skeleton {
+    display: flex;
+    flex-direction: column;
+    gap: var(--au-space-3);
+}
+
+/* Findings ---------------------------------------------------------------- */
+
+.standards-badge {
+    display: inline-block;
+    padding: var(--au-space-1) var(--au-space-2);
+    border-radius: var(--au-radius-pill);
+    font-size: var(--au-text-xs);
+    font-weight: var(--au-weight-semibold);
+    text-transform: uppercase;
+}
+
+.standards-badge--error {
+    background: var(--au-danger-soft-bg);
+    color: var(--au-danger-text);
+}
+
+.standards-badge--warning {
+    background: var(--au-warning-soft-bg);
+    color: var(--au-warning-text);
+}
+
+.standards-findings {
+    display: flex;
+    flex-direction: column;
+    gap: var(--au-space-3);
+    margin-top: var(--au-space-3);
+    min-width: 0;
+}
+
+.standards-findings__group {
+    display: flex;
+    flex-direction: column;
+    gap: var(--au-space-2);
+    min-width: 0;
+    padding: var(--au-space-3);
+    background: var(--au-surface-muted);
+    border: 1px solid var(--au-border);
+    border-radius: var(--au-radius-md);
+}
+
+.standards-findings__group-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--au-space-2);
+}
+
+.standards-findings__rule {
+    font-family: var(--au-font-mono);
+    font-size: var(--au-text-sm);
+    overflow-wrap: anywhere;
+}
+
+.standards-findings__count {
+    margin-left: auto;
+    color: var(--au-text-subtle);
+    font-size: var(--au-text-xs);
+    font-variant-numeric: tabular-nums;
+}
+
+.standards-findings__items {
+    display: flex;
+    flex-direction: column;
+    gap: var(--au-space-1);
+    min-width: 0;
+}
+
+.standards-finding {
+    min-width: 0;
+    border-top: 1px solid var(--au-border);
+}
+
+.standards-finding__details {
+    min-width: 0;
+}
+
+.standards-finding__header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: var(--au-space-2) var(--au-space-3);
+    padding: var(--au-space-2) 0;
+    cursor: pointer;
+    min-width: 0;
+}
+
+.standards-finding__header::marker {
+    color: var(--au-text-subtle);
+}
+
+.standards-finding__path {
+    color: var(--au-text-muted);
+    font-size: var(--au-text-sm);
+    min-width: 0;
+    overflow-wrap: anywhere;
+}
+
+.standards-finding__path code {
+    font-family: var(--au-font-mono);
+}
+
+.standards-finding__line {
+    color: var(--au-accent-text);
+}
+
+.standards-finding__message {
+    flex: 1 1 16rem;
+    color: var(--au-text);
+    font-size: var(--au-text-sm);
+    overflow-wrap: anywhere;
+}
+
+.standards-finding__context {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--au-space-1) var(--au-space-2);
+    margin: 0 0 var(--au-space-2);
+    color: var(--au-text-muted);
+    font-size: var(--au-text-xs);
+}
+
+.standards-finding__context dd {
+    margin: 0;
+    overflow-wrap: anywhere;
+}
+
+.standards-findings-unavailable {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--au-space-3);
+    margin-top: var(--au-space-3);
+    padding: var(--au-space-4);
+    background: var(--au-surface-muted);
+    border: 1px dashed var(--au-border-strong);
+    border-radius: var(--au-radius-md);
+}
+
+/* Rule catalogue ---------------------------------------------------------- */
+
+.standards-rules {
+    display: flex;
+    flex-direction: column;
+    gap: var(--au-space-3);
+    margin-top: var(--au-space-3);
+    min-width: 0;
+}
+
+.standards-rule {
+    display: flex;
+    flex-direction: column;
+    gap: var(--au-space-1);
+    padding: var(--au-space-3);
+    background: var(--au-surface-muted);
+    border: 1px solid var(--au-border);
+    border-radius: var(--au-radius-md);
+}
+
+.standards-rule__header {
+    display: flex;
+    align-items: center;
+    gap: var(--au-space-2);
+    flex-wrap: wrap;
+}
+
+.standards-rule__id {
+    font-family: var(--au-font-mono);
+    font-size: var(--au-text-sm);
+    color: var(--au-text-subtle);
+    overflow-wrap: anywhere;
+}
+
+.standards-rule__title {
+    font-weight: var(--au-weight-semibold);
+}
+
+.standards-rule__description {
+    color: var(--au-text-muted);
+    font-size: var(--au-text-sm);
+    overflow-wrap: anywhere;
+}
+
+.standards-unchecked {
+    margin-top: var(--au-space-4);
+}
+
+.standards-unchecked summary {
+    cursor: pointer;
+    color: var(--au-text-subtle);
+    font-size: var(--au-text-sm);
+}
+
+.standards-empty {
+    text-align: center;
+    color: var(--au-text-muted);
+    padding: var(--au-space-6);
+}
+
+@media (max-width: 640px) {
+    .standards-findings__count {
+        margin-left: 0;
+    }
+
+    .standards-coverage {
+        grid-template-columns: minmax(0, 1fr);
+    }
+}

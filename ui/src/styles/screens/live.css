@@ -1,0 +1,628 @@
+/**
+ * Copyright (c) 2026 Ahmet Kiremitci.
+ * Licensed under the Apache License, Version 2.0.
+ *
+ * File: live.css
+ * Author: Ahmet Kiremitci
+ * Description: Live monitoring command center styles: agent network, charts, stream, health
+ */
+
+/* ---------- Command center shell ----------
+ * Every grid child declares `min-width: 0`; charts live in `minmax(0, ...)`
+ * tracks; no rule uses a fixed offset or a horizontal scrollbar. Colours come
+ * from `--au-*` tokens only, so both themes render intentionally.
+ */
+
+.live {
+    display: flex;
+    flex-direction: column;
+    gap: var(--au-space-5);
+    max-width: 96rem;
+    min-width: 0;
+    padding-bottom: var(--au-space-7);
+}
+
+.live:fullscreen {
+    overflow: auto;
+    padding: var(--au-space-6);
+    background-color: var(--au-bg);
+}
+
+.live-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--au-space-2);
+    align-items: center;
+}
+
+.live-note {
+    margin: 0;
+    color: var(--au-text-subtle);
+    font-size: var(--au-text-xs);
+    line-height: var(--au-leading-normal);
+    overflow-wrap: anywhere;
+}
+
+.live-banner {
+    padding: var(--au-space-3) var(--au-space-4);
+    border: 1px solid var(--au-border);
+    border-radius: var(--au-radius-md);
+    background-color: var(--au-surface-muted);
+}
+
+.live-alert {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--au-space-2) var(--au-space-3);
+    align-items: flex-start;
+    justify-content: space-between;
+    padding: var(--au-space-3) var(--au-space-4);
+    border: 1px solid var(--au-danger-border);
+    border-radius: var(--au-radius-md);
+    background-color: var(--au-danger-soft-bg);
+    color: var(--au-danger-text);
+    font-size: var(--au-text-sm);
+}
+
+.live-alert p {
+    margin: var(--au-space-1) 0 0;
+    color: var(--au-text-muted);
+    overflow-wrap: anywhere;
+}
+
+/* ---------- Filters ---------- */
+
+.live-toolbar {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 11rem), 1fr));
+    gap: var(--au-space-3);
+    align-items: end;
+    padding: var(--au-space-4);
+    border: 1px solid var(--au-border);
+    border-radius: var(--au-radius-lg);
+    background-color: var(--au-surface);
+    box-shadow: var(--au-shadow-sm);
+}
+
+.live-toolbar__actions {
+    align-self: end;
+}
+
+.live-scope {
+    margin: 0;
+    color: var(--au-text-subtle);
+    font-size: var(--au-text-xs);
+}
+
+/* ---------- Panels ---------- */
+
+.live-panel {
+    display: flex;
+    flex-direction: column;
+    gap: var(--au-space-4);
+    min-width: 0;
+    padding: var(--au-space-5);
+    border: 1px solid var(--au-border);
+    border-radius: var(--au-radius-lg);
+    background-color: var(--au-surface);
+    box-shadow: var(--au-shadow-sm);
+}
+
+.live-panel__head {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--au-space-2) var(--au-space-4);
+    align-items: baseline;
+    justify-content: space-between;
+    min-width: 0;
+}
+
+.live-panel__title {
+    margin: 0;
+    font-size: var(--au-text-lg);
+    overflow-wrap: anywhere;
+}
+
+.live-panel__hint {
+    max-width: 46rem;
+    color: var(--au-text-muted);
+    font-size: var(--au-text-xs);
+    line-height: var(--au-leading-normal);
+}
+
+/* ---------- Counters ---------- */
+
+.live-counters {
+    display: flex;
+    flex-direction: column;
+    gap: var(--au-space-3);
+    min-width: 0;
+}
+
+.live-counters__grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 10rem), 1fr));
+    gap: var(--au-space-3);
+}
+
+.live-counter {
+    min-width: 0;
+}
+
+.live-counter .au-stat__value {
+    overflow-wrap: anywhere;
+    font-variant-numeric: tabular-nums;
+}
+
+/* ---------- Agent network ---------- */
+
+.live-network {
+    margin: 0;
+    padding: var(--au-space-3);
+    border: 1px solid var(--au-border);
+    border-radius: var(--au-radius-md);
+    background-color: var(--au-surface-muted);
+    min-width: 0;
+}
+
+.live-network__svg {
+    display: block;
+    width: 100%;
+    height: auto;
+}
+
+/* Edges. Idle edges are quiet; an active edge means recorded traffic reached
+ * the target agent. The dash offset animates only on active edges. */
+.live-network__edge {
+    stroke: var(--au-border-strong);
+    stroke-width: 1.4;
+    opacity: 0.65;
+}
+
+.live-network__edge--parent {
+    stroke: var(--au-border-strong);
+}
+
+.live-network__edge--active {
+    stroke: var(--au-accent);
+    stroke-width: 1.8;
+    opacity: 1;
+    stroke-dasharray: 5 7;
+    animation: live-network-flow 1.1s linear infinite;
+}
+
+.live-network--paused .live-network__edge--active {
+    animation-play-state: paused;
+    opacity: 0.75;
+}
+
+@keyframes live-network-flow {
+    to {
+        stroke-dashoffset: -12;
+    }
+}
+
+/* Nodes. */
+.live-network__node-box {
+    fill: var(--au-surface-raised);
+    stroke: var(--au-border-strong);
+    stroke-width: 1.2;
+}
+
+.live-network__node--hub .live-network__node-box {
+    fill: var(--au-accent-soft);
+    stroke: var(--au-accent-soft-border);
+}
+
+.live-network__node--active .live-network__node-box {
+    stroke: var(--au-accent);
+    stroke-width: 1.8;
+}
+
+.live-network__node-dot {
+    fill: var(--au-text-dim);
+}
+
+.live-network__node--active .live-network__node-dot {
+    fill: var(--au-accent);
+}
+
+.live-network__node-label {
+    fill: var(--au-text);
+    font-size: 12px;
+    font-weight: var(--au-weight-semibold);
+}
+
+.live-network__node--hub .live-network__node-label {
+    fill: var(--au-accent-text);
+    font-size: 12px;
+}
+
+.live-network__node-sublabel {
+    fill: var(--au-text-muted);
+    font-size: 10px;
+}
+
+/* ---------- Agent cards ---------- */
+
+.live-agent-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 20rem), 1fr));
+    gap: var(--au-space-3);
+}
+
+.live-agent-card {
+    display: flex;
+    flex-direction: column;
+    gap: var(--au-space-2);
+    min-width: 0;
+    padding: var(--au-space-4);
+    border: 1px solid var(--au-border);
+    border-radius: var(--au-radius-md);
+    background-color: var(--au-surface-raised);
+}
+
+.live-agent-card--active {
+    border-color: var(--au-accent-soft-border);
+    box-shadow: var(--au-shadow-sm);
+}
+
+.live-agent-card__header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--au-space-2);
+}
+
+.live-agent-card__tool {
+    color: var(--au-text-subtle);
+    font-size: var(--au-text-xs);
+    letter-spacing: var(--au-tracking-wide);
+    text-transform: uppercase;
+    overflow-wrap: anywhere;
+}
+
+.live-agent-card__name {
+    margin: 0;
+    font-size: var(--au-text-base);
+    overflow-wrap: anywhere;
+}
+
+.live-agent-card__facts {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 8.5rem), 1fr));
+    gap: var(--au-space-2) var(--au-space-3);
+    margin: 0;
+}
+
+.live-agent-card__facts div {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    min-width: 0;
+}
+
+.live-agent-card__facts dt {
+    color: var(--au-text-subtle);
+    font-size: var(--au-text-2xs);
+}
+
+.live-agent-card__facts dd {
+    margin: 0;
+    font-size: var(--au-text-sm);
+    overflow-wrap: anywhere;
+}
+
+.live-agent-card__observed {
+    margin: 0;
+    color: var(--au-text-subtle);
+    font-size: var(--au-text-xs);
+}
+
+.live-agent-card__links {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--au-space-2) var(--au-space-3);
+    margin-top: auto;
+}
+
+.live-agent-card__link {
+    color: var(--au-accent-text);
+    font-size: var(--au-text-sm);
+    font-weight: var(--au-weight-semibold);
+    text-decoration: none;
+}
+
+.live-agent-card__link:hover {
+    text-decoration: underline;
+}
+
+/* ---------- Charts ---------- */
+
+.live-charts {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 17rem), 1fr));
+    gap: var(--au-space-4);
+}
+
+.live-chart-card {
+    min-width: 0;
+    height: 100%;
+}
+
+.live-distributions {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr));
+    gap: var(--au-space-4);
+}
+
+/* ---------- Model switch timeline ---------- */
+
+.live-switches {
+    display: flex;
+    flex-direction: column;
+    gap: var(--au-space-2);
+}
+
+.live-switch-list {
+    display: flex;
+    flex-direction: column;
+    gap: var(--au-space-2);
+    margin: 0;
+    padding: 0;
+    list-style: none;
+}
+
+.live-switch-list li {
+    display: grid;
+    grid-template-columns: 5.5rem minmax(0, 1fr) minmax(0, 1.4fr);
+    gap: var(--au-space-2);
+    padding: var(--au-space-2) var(--au-space-3);
+    border-left: 2px solid var(--au-accent-soft-border);
+    background-color: var(--au-surface-muted);
+    font-size: var(--au-text-xs);
+}
+
+.live-switch-list__time {
+    color: var(--au-text-subtle);
+    font-variant-numeric: tabular-nums;
+}
+
+.live-switch-list__agent {
+    font-weight: var(--au-weight-semibold);
+    overflow-wrap: anywhere;
+}
+
+.live-switch-list__change {
+    overflow-wrap: anywhere;
+}
+
+/* ---------- Event stream ---------- */
+
+.live-stream {
+    display: flex;
+    flex-direction: column;
+    gap: var(--au-space-2);
+    max-height: 28rem;
+    margin: 0;
+    padding: 0;
+    overflow-y: auto;
+    list-style: none;
+}
+
+.live-stream--paused {
+    opacity: 0.78;
+}
+
+.live-event {
+    display: flex;
+    gap: var(--au-space-3);
+    min-width: 0;
+    padding: var(--au-space-2) var(--au-space-3);
+    border: 1px solid var(--au-border);
+    border-radius: var(--au-radius-md);
+    background-color: var(--au-surface-raised);
+    animation: live-event-in var(--au-duration-base) var(--au-ease-standard);
+}
+
+@keyframes live-event-in {
+    from {
+        opacity: 0;
+        transform: translateY(-4px);
+    }
+    to {
+        opacity: 1;
+        transform: translateY(0);
+    }
+}
+
+.live-event__marker {
+    flex: 0 0 auto;
+    width: 0.45rem;
+    height: 0.45rem;
+    margin-top: 0.5rem;
+    border-radius: 50%;
+    background-color: var(--au-text-dim);
+}
+
+.live-event[data-severity='warning'] .live-event__marker {
+    background-color: var(--au-warning-solid);
+}
+
+.live-event[data-severity='error'] .live-event__marker {
+    background-color: var(--au-danger-solid);
+}
+
+.live-event__body {
+    flex: 1;
+    min-width: 0;
+}
+
+.live-event__head {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--au-space-2);
+    align-items: baseline;
+    justify-content: space-between;
+}
+
+.live-event__kind {
+    font-size: var(--au-text-sm);
+    font-weight: var(--au-weight-semibold);
+    overflow-wrap: anywhere;
+}
+
+.live-event__when {
+    color: var(--au-text-subtle);
+    font-size: var(--au-text-xs);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+}
+
+.live-event__meta {
+    margin: 0;
+    color: var(--au-text-muted);
+    font-size: var(--au-text-xs);
+    overflow-wrap: anywhere;
+}
+
+.live-event__foot {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--au-space-2);
+    align-items: center;
+    margin-top: var(--au-space-1);
+}
+
+/* ---------- Health ---------- */
+
+.live-health {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 18rem), 1fr));
+    gap: var(--au-space-4);
+}
+
+.live-health__facts {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 8rem), 1fr));
+    gap: var(--au-space-2) var(--au-space-4);
+    margin: 0;
+}
+
+.live-health__facts div {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    min-width: 0;
+}
+
+.live-health__facts dt {
+    color: var(--au-text-subtle);
+    font-size: var(--au-text-2xs);
+}
+
+.live-health__facts dd {
+    margin: 0;
+    font-size: var(--au-text-sm);
+    overflow-wrap: anywhere;
+}
+
+.live-adapters {
+    display: flex;
+    flex-direction: column;
+    gap: var(--au-space-2);
+}
+
+.live-adapters__list {
+    display: flex;
+    flex-direction: column;
+    gap: var(--au-space-2);
+    margin: 0;
+    padding: 0;
+    list-style: none;
+}
+
+.live-adapter {
+    padding: var(--au-space-3);
+    border: 1px solid var(--au-border);
+    border-radius: var(--au-radius-md);
+    background-color: var(--au-surface-muted);
+}
+
+.live-adapter header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--au-space-2);
+    font-size: var(--au-text-sm);
+    font-weight: var(--au-weight-semibold);
+}
+
+.live-adapter__name {
+    overflow-wrap: anywhere;
+}
+
+.live-adapter__support {
+    margin: var(--au-space-1) 0 0;
+    color: var(--au-text-muted);
+    font-size: var(--au-text-xs);
+}
+
+.live-adapter__error {
+    margin: var(--au-space-1) 0 0;
+    color: var(--au-danger-text);
+    font-size: var(--au-text-xs);
+    overflow-wrap: anywhere;
+}
+
+.live-resources,
+.live-limitations-section {
+    display: flex;
+    flex-direction: column;
+    gap: var(--au-space-2);
+}
+
+.live-limitations {
+    display: flex;
+    flex-direction: column;
+    gap: 0.25rem;
+    margin: 0;
+    padding-left: 1.1rem;
+    color: var(--au-text-muted);
+    font-size: var(--au-text-xs);
+}
+
+.live-updated {
+    margin-top: var(--au-space-2);
+}
+
+/* ---------- Responsive ---------- */
+
+@media (max-width: 720px) {
+    .live-toolbar {
+        grid-template-columns: 1fr;
+    }
+
+    .live-panel {
+        padding: var(--au-space-4);
+    }
+
+    .live-switch-list li {
+        grid-template-columns: 4rem 1fr;
+    }
+
+    .live-switch-list__change {
+        grid-column: 1 / -1;
+    }
+
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .live-network__edge--active {
+        animation: none;
+    }
+
+    .live-event {
+        animation: none;
+    }
+}

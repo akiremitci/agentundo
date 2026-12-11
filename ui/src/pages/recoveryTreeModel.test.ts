@@ -235,4 +235,111 @@ describe('treeChildRequest', () => {
         });
         expect(treeChildRequest(node({ level: 'tool', tool: null })).tool).toBe('unknown');
     });
+
+    it('omits every identity field at the tool level', () => {
+        // A tool node has no identity of its own: its children are its agents
+        // across all providers, models and routers. Sending the sentinels here
+        // would over-constrain the query and hide children that do carry an
+        // identity (or label them "unknown" when they do not).
+        expect(treeChildRequest(node({ level: 'tool', tool: 'opencode' }))).toStrictEqual({
+            level: 'tool',
+            tool: 'opencode',
+            limit: 50,
+        });
+        const request = treeChildRequest(node({ level: 'tool', tool: 'opencode' }));
+        expect(request).not.toHaveProperty('instance');
+        expect(request).not.toHaveProperty('agentId');
+        expect(request).not.toHaveProperty('provider');
+        expect(request).not.toHaveProperty('model');
+        expect(request).not.toHaveProperty('router');
+        expect(request).not.toHaveProperty('segmentId');
+    });
+
+    it('still sends the tool sentinel when a tool node has no tool key', () => {
+        expect(treeChildRequest(node({ level: 'tool', tool: null }))).toStrictEqual({
+            level: 'tool',
+            tool: 'unknown',
+            limit: 50,
+        });
+    });
+
+    it('forwards user filters at the tool level without re-adding identity scope', () => {
+        // A user-selected `unknown` filter is a filter, not the parent scope;
+        // it must survive while the parent identity fields stay omitted.
+        expect(
+            treeChildRequest(node({ level: 'tool', tool: 'opencode' }), {
+                filterProvider: 'unknown',
+                search: 'lib',
+            }),
+        ).toStrictEqual({
+            level: 'tool',
+            tool: 'opencode',
+            filterProvider: 'unknown',
+            search: 'lib',
+            limit: 50,
+        });
+    });
+
+    it('keeps the agent identity but omits the provider, model and router sentinels', () => {
+        // An agent node aggregates no provider, model or router: its children
+        // ARE those groups, and `map_agent` reports them as `None`. Sending the
+        // sentinels would apply `IS NULL` clauses and hide every reported
+        // identity, so the agent request must carry only its own identity.
+        const request = treeChildRequest(
+            node({
+                level: 'agent',
+                tool: 'opencode',
+                instance: 'main',
+                agentId: 4,
+                provider: null,
+                model: null,
+                router: null,
+                segmentId: null,
+            }),
+            {
+                filterAgent: 'build',
+                filterModel: 'deepseek',
+                fromMs: 1_000,
+                toMs: 2_000,
+                search: 'lib',
+            },
+        );
+        expect(request).toStrictEqual({
+            level: 'agent',
+            tool: 'opencode',
+            instance: 'main',
+            agentId: 4,
+            filterAgent: 'build',
+            filterModel: 'deepseek',
+            fromMs: 1_000,
+            toMs: 2_000,
+            search: 'lib',
+            limit: 50,
+        });
+        expect(request).not.toHaveProperty('provider');
+        expect(request).not.toHaveProperty('model');
+        expect(request).not.toHaveProperty('router');
+        expect(request).not.toHaveProperty('segmentId');
+    });
+
+    it('keeps the unreported agent sentinel without adding identity sentinels', () => {
+        // The `agentId ?? -1` sentinel IS the agent node's identity and stays;
+        // the identity fields the agent node does not carry are still omitted.
+        expect(
+            treeChildRequest(
+                node({
+                    level: 'agent',
+                    tool: 'opencode',
+                    instance: null,
+                    agentId: null,
+                }),
+            ),
+        ).toStrictEqual({
+            level: 'agent',
+            tool: 'opencode',
+            instance: '',
+            agentId: -1,
+            limit: 50,
+        });
+    });
 });

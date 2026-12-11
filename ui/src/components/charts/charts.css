@@ -1,0 +1,404 @@
+/**
+ * Copyright (c) 2026 Ahmet Kiremitci.
+ * Licensed under the Apache License, Version 2.0.
+ *
+ * File: charts.css
+ * Author: Ahmet Kiremitci
+ * Description: Styles for the shared chart components, tokens only
+ */
+
+/*
+ * Every rule in this file reads from `tokens.css`: colours are token
+ * references (including the recharts internals, which ship with hardcoded
+ * greys that CSS overrides), and every font size is a type token. The recharts
+ * overrides are scoped under the chart plot so no other screen that draws an
+ * SVG inherits them.
+ */
+
+/* ---------- Card frame ---------- */
+
+.au-chart-card {
+    min-width: 0;
+}
+
+.au-chart-card__heading {
+    display: flex;
+    flex-direction: column;
+    gap: var(--au-space-1);
+    min-width: 0;
+}
+
+.au-chart-card__title {
+    margin: 0;
+    font-size: var(--au-text-base);
+    font-weight: var(--au-weight-semibold);
+    color: var(--au-text);
+    overflow-wrap: anywhere;
+}
+
+.au-chart-card__subtitle {
+    margin: 0;
+    font-size: var(--au-text-xs);
+    color: var(--au-text-muted);
+    overflow-wrap: anywhere;
+}
+
+.au-chart-card__legend + .au-chart,
+.au-chart-card__legend + .au-breakdown {
+    margin-top: var(--au-space-3);
+}
+
+.au-chart-card__footer {
+    margin-top: var(--au-space-3);
+    font-size: var(--au-text-xs);
+    color: var(--au-text-muted);
+}
+
+/* ---------- Chart shell ---------- */
+
+.au-chart,
+.au-sparkline {
+    display: flex;
+    flex-direction: column;
+    gap: var(--au-space-3);
+    min-width: 0;
+}
+
+.au-chart__plot {
+    position: relative;
+    width: 100%;
+    min-width: 0;
+    animation: au-chart-rise var(--au-duration-slow) var(--au-ease-standard);
+}
+
+/*
+ * Tick labels sit at the very edge of the drawing area; letting the surface
+ * overflow keeps the first and last label readable while the card and page
+ * padding absorb the few extra pixels.
+ */
+.au-chart__plot .recharts-surface {
+    overflow: visible;
+}
+
+.au-chart[data-reduced-motion='true'] .au-chart__plot,
+.au-sparkline[data-reduced-motion='true'] .au-sparkline__plot {
+    animation: none;
+}
+
+@keyframes au-chart-rise {
+    from {
+        opacity: 0;
+        transform: translateY(var(--au-space-1));
+    }
+    to {
+        opacity: 1;
+        transform: none;
+    }
+}
+
+/* ---------- recharts internals ---------- */
+
+.au-chart__plot .recharts-cartesian-axis-line,
+.au-chart__plot .recharts-cartesian-axis-tick-line {
+    stroke: var(--au-border);
+}
+
+.au-chart__plot .recharts-cartesian-axis-tick-text {
+    fill: var(--au-text-muted);
+    font-family: var(--au-font-sans);
+    font-size: var(--au-text-xs);
+}
+
+.au-chart__plot .recharts-cartesian-grid line {
+    stroke: var(--au-border-subtle);
+}
+
+.au-chart__plot .recharts-tooltip-cursor {
+    stroke: var(--au-border-strong);
+    fill: var(--au-surface-muted);
+}
+
+.au-chart__plot .recharts-label,
+.au-breakdown__plot .recharts-label {
+    fill: var(--au-text-muted);
+    font-family: var(--au-font-sans);
+    font-size: var(--au-text-2xs);
+}
+
+/* ---------- States ---------- */
+
+.au-chart__state {
+    display: flex;
+    flex-direction: column;
+    gap: var(--au-space-3);
+    min-width: 0;
+}
+
+.au-chart__state--loading {
+    justify-content: center;
+}
+
+.au-chart__state--empty,
+.au-chart__state--zero {
+    justify-content: center;
+    align-items: center;
+    text-align: center;
+    padding: var(--au-space-3) 0;
+}
+
+.au-chart__status {
+    font-size: var(--au-text-xs);
+    color: var(--au-text-muted);
+}
+
+.au-chart__skeleton {
+    flex: 1 1 auto;
+    width: 100%;
+    height: auto;
+    border-radius: var(--au-radius-md);
+}
+
+.au-chart__zero-line {
+    width: 100%;
+    height: 2.5rem;
+}
+
+.au-chart__zero-line line {
+    stroke: var(--au-border-strong);
+    stroke-width: 1.5;
+    stroke-dasharray: 6 6;
+    vector-effect: non-scaling-stroke;
+}
+
+.au-chart__note {
+    display: flex;
+    align-items: center;
+    gap: var(--au-space-2);
+    font-size: var(--au-text-xs);
+    color: var(--au-text-muted);
+    text-align: left;
+}
+
+.au-chart__note-icon {
+    display: inline-flex;
+    flex: none;
+    color: var(--au-text-subtle);
+}
+
+/* ---------- Legend ---------- */
+
+.au-chart-legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--au-space-2) var(--au-space-4);
+    min-width: 0;
+    list-style: none;
+}
+
+.au-chart-legend__item {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--au-space-2);
+    min-width: 0;
+}
+
+.au-chart-legend__swatch {
+    flex: none;
+    width: 0.75rem;
+    height: 0.75rem;
+    border: 1px solid var(--au-border);
+    border-radius: var(--au-radius-xs);
+    background-repeat: repeat;
+}
+
+/*
+ * The texture mirrors the SVG pattern of the matching palette slot, so the
+ * legend explains the bar texture as well as the colour.
+ */
+.au-chart-legend__swatch[data-series='1'] {
+    background-image: repeating-linear-gradient(
+        45deg,
+        var(--au-surface) 0 2px,
+        transparent 2px 5px
+    );
+}
+
+.au-chart-legend__swatch[data-series='2'] {
+    background-image: radial-gradient(
+        circle at 2px 2px,
+        var(--au-surface) 1.2px,
+        transparent 1.4px
+    );
+    background-size: 6px 6px;
+}
+
+.au-chart-legend__swatch[data-series='3'] {
+    background-image:
+        repeating-linear-gradient(45deg, var(--au-surface) 0 1.5px, transparent 1.5px 5px),
+        repeating-linear-gradient(-45deg, var(--au-surface) 0 1.5px, transparent 1.5px 5px);
+}
+
+.au-chart-legend__swatch[data-series='4'] {
+    background-image: repeating-linear-gradient(
+        0deg,
+        var(--au-surface) 0 2px,
+        transparent 2px 5px
+    );
+}
+
+.au-chart-legend__swatch[data-series='5'] {
+    background-image: repeating-linear-gradient(
+        90deg,
+        var(--au-surface) 0 2px,
+        transparent 2px 5px
+    );
+}
+
+.au-chart-legend__label {
+    font-size: var(--au-text-xs);
+    color: var(--au-text-muted);
+    overflow-wrap: anywhere;
+}
+
+.au-chart-legend__detail {
+    display: inline-flex;
+    gap: var(--au-space-2);
+    font-family: var(--au-font-mono);
+    font-size: var(--au-text-2xs);
+    font-variant-numeric: tabular-nums;
+    color: var(--au-text-subtle);
+}
+
+/* ---------- Tooltip ---------- */
+
+.au-chart-tooltip {
+    display: flex;
+    flex-direction: column;
+    gap: var(--au-space-1);
+    width: max-content;
+    min-width: 10rem;
+    max-width: min(16rem, calc(100vw - 2rem));
+    padding: var(--au-space-2) var(--au-space-3);
+    background-color: var(--au-surface-overlay);
+    border: 1px solid var(--au-border);
+    border-radius: var(--au-radius-md);
+    box-shadow: var(--au-shadow-lg);
+    pointer-events: none;
+    z-index: var(--au-z-tooltip);
+}
+
+.au-chart-tooltip__label {
+    font-size: var(--au-text-2xs);
+    letter-spacing: var(--au-tracking-wide);
+    color: var(--au-text-subtle);
+}
+
+.au-chart-tooltip__rows {
+    display: flex;
+    flex-direction: column;
+    gap: var(--au-space-1);
+    list-style: none;
+}
+
+.au-chart-tooltip__row {
+    display: flex;
+    align-items: center;
+    gap: var(--au-space-2);
+    font-size: var(--au-text-xs);
+    color: var(--au-text);
+}
+
+.au-chart-tooltip__swatch {
+    flex: none;
+    width: 8px;
+    height: 8px;
+    border: 1px solid var(--au-border);
+    border-radius: var(--au-radius-xs);
+}
+
+.au-chart-tooltip__name {
+    color: var(--au-text-muted);
+    overflow-wrap: anywhere;
+}
+
+.au-chart-tooltip__value {
+    margin-inline-start: auto;
+    font-family: var(--au-font-mono);
+    font-size: var(--au-text-xs);
+    font-variant-numeric: tabular-nums;
+    color: var(--au-text);
+}
+
+/* ---------- Breakdown ---------- */
+
+.au-breakdown {
+    display: flex;
+    flex-direction: column;
+    gap: var(--au-space-3);
+    align-items: center;
+    min-width: 0;
+}
+
+.au-breakdown__figure {
+    position: relative;
+    width: 100%;
+    min-width: 0;
+}
+
+.au-breakdown__plot {
+    height: 100%;
+}
+
+.au-breakdown__center {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: var(--au-space-px);
+    text-align: center;
+    pointer-events: none;
+}
+
+.au-breakdown__total {
+    font-family: var(--au-font-mono);
+    font-size: var(--au-text-lg);
+    font-variant-numeric: tabular-nums;
+    color: var(--au-text);
+}
+
+.au-breakdown__caption {
+    font-size: var(--au-text-2xs);
+    letter-spacing: var(--au-tracking-wide);
+    color: var(--au-text-subtle);
+}
+
+.au-breakdown .au-chart-legend {
+    justify-content: center;
+}
+
+/* ---------- Sparkline ---------- */
+
+.au-sparkline {
+    display: block;
+    position: relative;
+}
+
+.au-sparkline__plot {
+    position: relative;
+    width: 100%;
+    height: 100%;
+    animation: au-chart-rise var(--au-duration-slow) var(--au-ease-standard);
+}
+
+.au-sparkline__plot--empty {
+    display: flex;
+    align-items: center;
+}
+
+.au-sparkline__baseline {
+    display: block;
+    width: 100%;
+    border-top: 1px dashed var(--au-border-strong);
+}

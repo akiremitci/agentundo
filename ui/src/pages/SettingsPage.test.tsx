@@ -44,6 +44,8 @@ const { ipcMock } = vi.hoisted(() => ({
         startupStatus: vi.fn(),
         startupSetAutostart: vi.fn(),
         desktopSetLocale: vi.fn(),
+        integrationStatus: vi.fn(),
+        integrationSetEnabled: vi.fn(),
     },
 }));
 
@@ -108,6 +110,8 @@ beforeEach(() => {
         message: null,
     });
     ipcMock.desktopSetLocale.mockResolvedValue(undefined);
+    ipcMock.integrationStatus.mockResolvedValue([]);
+    ipcMock.integrationSetEnabled.mockResolvedValue([]);
 });
 
 describe('SettingsPage', () => {
@@ -340,5 +344,34 @@ describe('SettingsPage', () => {
 
         expect(ipcMock.startupSetAutostart).toHaveBeenCalledWith(true);
         expect(toggle).toBeChecked();
+    });
+
+    it('renders section structure and control labels for key settings groups', async () => {
+        renderPage();
+
+        await screen.findByRole('region', { name: 'Application information' });
+        expect(screen.getByRole('region', { name: 'Color theme' })).toBeInTheDocument();
+        expect(screen.getByRole('region', { name: 'Interface language' })).toBeInTheDocument();
+        expect(screen.getByRole('region', { name: 'Background monitoring' })).toBeInTheDocument();
+        expect(screen.getByRole('region', { name: 'Data directory' })).toBeInTheDocument();
+        expect(screen.getByRole('region', { name: 'Start at login' })).toBeInTheDocument();
+        expect(screen.getByRole('region', { name: 'Safety safeguards' })).toBeInTheDocument();
+        expect(screen.getByRole('region', { name: 'AI tool integrations' })).toBeInTheDocument();
+
+        expect(screen.getByRole('radio', { name: 'Light' })).toBeInTheDocument();
+        expect(screen.getByRole('radio', { name: 'Dark' })).toBeInTheDocument();
+        expect(screen.getByRole('radio', { name: 'English' })).toBeInTheDocument();
+        expect(screen.getByRole('radio', { name: 'Türkçe' })).toBeInTheDocument();
+    });
+
+    it('shows loading states for application and data directory reads', async () => {
+        ipcMock.appVersion.mockReturnValue(new Promise(() => {}));
+        ipcMock.storageInfo.mockReturnValue(new Promise(() => {}));
+        renderPage();
+
+        const app = screen.getByRole('region', { name: 'Application information' });
+        const data = screen.getByRole('region', { name: 'Data directory' });
+        expect(within(app).getByText('Loading application information…')).toBeInTheDocument();
+        expect(within(data).getByText('Resolving the data directory…')).toBeInTheDocument();
     });
 });

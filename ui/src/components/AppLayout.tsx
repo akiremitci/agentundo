@@ -7,11 +7,12 @@
  * Description: Application shell combining the sidebar, header and routed content
  */
 
-import { useEffect } from 'react';
+import { useEffect, useState } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 
 import { useI18n } from '../i18n';
 import { ipc, isTauriRuntime } from '../ipc/client';
+import { readSidebarCollapsed, writeSidebarCollapsed } from '../lib/sidebar';
 import { AppRoutes } from '../routes';
 import { findActiveSection, SECTIONS } from '../sections';
 import { AppHeader } from './AppHeader';
@@ -23,6 +24,11 @@ export function AppLayout() {
     const location = useLocation();
     const navigate = useNavigate();
     const section = findActiveSection(location.pathname);
+    const [sidebarCollapsed, setSidebarCollapsed] = useState(readSidebarCollapsed);
+
+    useEffect(() => {
+        writeSidebarCollapsed(sidebarCollapsed);
+    }, [sidebarCollapsed]);
 
     useEffect(() => {
         // Updates the webview document title only. The native window title is
@@ -76,12 +82,17 @@ export function AppLayout() {
     }, [navigate]);
 
     return (
-        <div className="app-shell">
-            <SidebarNav />
-            <div className="app-main">
-                <AppHeader />
+        <div className="app-shell" data-sidebar={sidebarCollapsed ? 'collapsed' : 'expanded'}>
+            <AppHeader />
+            <div className="app-body">
+                <SidebarNav
+                    collapsed={sidebarCollapsed}
+                    onToggle={() => setSidebarCollapsed((current) => !current)}
+                />
                 <main className="app-content" id="main-content">
-                    <AppRoutes />
+                    <div className="app-content__inner">
+                        <AppRoutes />
+                    </div>
                 </main>
             </div>
         </div>

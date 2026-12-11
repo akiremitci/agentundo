@@ -610,4 +610,63 @@ describe('ActivityHistoryPage', () => {
         ).toBeInTheDocument();
         expect(screen.queryByRole('button', { name: 'Load more' })).not.toBeInTheDocument();
     });
+
+    it('renders the recorded operations over time trend from the loaded entries', async () => {
+        renderPage();
+
+        expect(await screen.findByText('Recorded operations over time')).toBeInTheDocument();
+
+        const legend = screen.getByRole('list', { name: 'Chart series' });
+        expect(within(legend).getByText('Change sets')).toBeInTheDocument();
+        expect(within(legend).getByText('Files changed')).toBeInTheDocument();
+        // The footer keeps a partial page from being read as a complete history.
+        expect(
+            screen.getByText('Only loaded entries are charted. Use Load more to extend the range.'),
+        ).toBeInTheDocument();
+        expect(screen.getByText('Last recorded')).toBeInTheDocument();
+    });
+
+    it('keeps the trend card in a loading state while the first page is read', async () => {
+        const pending = deferred<ActivityPageDto>();
+        ipcMock.activityPage.mockReturnValue(pending.promise);
+
+        renderPage();
+
+        expect(await screen.findByText('Loading activity…')).toBeInTheDocument();
+        expect(screen.getByText('Loading chart…')).toBeInTheDocument();
+
+        await act(async () => {
+            pending.resolve(page([entry()]));
+            await pending.promise;
+        });
+
+        expect(
+            await screen.findByText('Recorded operations over time'),
+        ).toBeInTheDocument();
+    });
+
+    it('switches row density without refetching the history', async () => {
+        const user = userEvent.setup();
+        const { container } = renderPage();
+        await screen.findByRole('list', { name: 'Recorded operations' });
+
+        const callsBefore = ipcMock.activityPage.mock.calls.length;
+
+        await user.selectOptions(screen.getByLabelText('Row density'), 'compact');
+
+        // The compact rows only restyle the loaded rows.
+        expect(container.querySelector('.activity--compact')).not.toBeNull();
+        expect(
+            screen.getByRole('list', { name: 'Recorded operations' }),
+        ).toBeInTheDocument();
+        expect(ipcMock.activityPage.mock.calls.length).toBe(callsBefore);
+    });
+
+    it('announces an unavailable history through the status pill', async () => {
+        ipcMock.activityPage.mockRejectedValue(new Error('database is locked'));
+
+        renderPage();
+
+        expect(await screen.findByText('History unavailable')).toBeInTheDocument();
+    });
 });

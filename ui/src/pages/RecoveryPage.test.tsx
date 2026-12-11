@@ -21,6 +21,7 @@ import type {
     RecoveryPlanDto,
     RecoveryPlannedFileDto,
     RecoveryStatusDto,
+    RecoveryTreeNodeDto,
 } from '../ipc/types';
 import { RecoveryPage } from './RecoveryPage';
 
@@ -33,6 +34,7 @@ const { ipcMock } = vi.hoisted(() => ({
         recoveryPlan: vi.fn(),
         recoveryApply: vi.fn(),
         recoveryCrashRecover: vi.fn(),
+        recoveryTree: vi.fn(),
     },
 }));
 
@@ -202,6 +204,7 @@ beforeEach(() => {
     ipcMock.recoveryPlan.mockResolvedValue(plan());
     ipcMock.recoveryApply.mockResolvedValue(outcome());
     ipcMock.recoveryCrashRecover.mockResolvedValue([]);
+    ipcMock.recoveryTree.mockResolvedValue({ nodes: [], total: 0, truncated: false });
 });
 
 /** Previews the default project scope and waits for the plan panel. */
@@ -434,7 +437,7 @@ describe('RecoveryPage', () => {
 
         renderPage('/recovery?project=2&scope=session&value=7');
 
-        await screen.findByText('second');
+        await screen.findByRole('option', { name: 'second' });
         expect(screen.getByLabelText('Project')).toHaveValue('2');
         expect(screen.getByLabelText('Scope')).toHaveValue('session');
         await waitFor(() => expect(screen.getByLabelText('Session')).toHaveValue('7'));
@@ -703,4 +706,177 @@ describe('RecoveryPage', () => {
         expect(screen.queryByRole('heading', { name: 'Plan preview' })).not.toBeInTheDocument();
         expect(screen.getByRole('button', { name: 'Preview' })).toBeEnabled();
     });
+
+    it('renders loading and empty project states', async () => {
+        const loadingProjects = deferred<readonly ProjectSummary[]>();
+        ipcMock.listProjects.mockReturnValueOnce(loadingProjects.promise);
+        renderPage();
+        expect(screen.getByText('Loading projects…')).toBeInTheDocument();
+        loadingProjects.resolve([]);
+        expect(await screen.findByText(/No projects are registered yet/)).toBeInTheDocument();
+    });
+
+    it('navigates hierarchy lazily, searches and wires multi-select to diff view', async () => {
+        const user = userEvent.setup();
+        const rootNode: RecoveryTreeNodeDto = {
+            key: 'tool:codex',
+            level: 'tool',
+            label: 'codex',
+            tool: 'codex',
+            toolDisplay: 'Codex',
+            instance: null,
+            agentId: null,
+            agentName: null,
+            agentKind: null,
+            parentAgentId: null,
+            provider: null,
+            model: null,
+            router: null,
+            segmentId: null,
+            ordinal: null,
+            sessionId: null,
+            taskRef: null,
+            changeSetId: null,
+            sessionCount: 1,
+            segmentCount: 0,
+            operationCount: 1,
+            changeSetCount: 1,
+            fileCount: 2,
+            insertions: 3,
+            deletions: 1,
+            lineStatsComplete: true,
+            firstAt: 1,
+            lastAt: 2,
+            undoable: true,
+            redoable: false,
+            partiallyUndone: false,
+            unknownAttribution: false,
+        };
+        const childNode: RecoveryTreeNodeDto = {
+            ...rootNode,
+            key: 'agent:7',
+            level: 'agent',
+            label: 'agent-7',
+            tool: 'codex',
+            agentId: 7,
+            unknownAttribution: false,
+        };
+        ipcMock.recoveryTree.mockImplementation(async (_projectId: number, req: Record<string, unknown>) => {
+            if (!req || req.level === undefined) {
+                const search = typeof req?.search === 'string' ? req.search : '';
+                if (search === 'none') return { nodes: [], total: 0, truncated: false };
+                return { nodes: [rootNode], total: 1, truncated: false };
+            }
+            if (req.level === 'tool') {
+                return { nodes: [childNode], total: 1, truncated: false };
+            }
+            return { nodes: [], total: 0, truncated: false };
+        });
+
+        renderPage();
+        await screen.findByLabelText('Project');
+
+        // Lazy root load
+        expect(await screen.findByText('codex')).toBeInTheDocument();
+        expect(ipcMock.recoveryTree).toHaveBeenCalled();
+
+        // Expand loads children on demand
+        await user.click(screen.getByRole('button', { name: 'Expand' }));
+        expect(await screen.findByText('agent-7')).toBeInTheDocument();
+
+        // Multi-select drives selection callback by checking node
+        const agentCheckbox = screen.getByRole('checkbox', { name: 'agent-7' });
+        await user.click(agentCheckbox);
+        expect(agentCheckbox).toBeChecked();
+
+        // Search/filter in tree
+        const searchInputs = screen.getAllByLabelText('Search files, tools, agents or models');
+        await user.type(searchInputs[0]!, 'none');
+        await user.click(screen.getByRole('button', { name: 'Search' }));
+        await waitFor(() => {
+            expect(ipcMock.recoveryTree).toHaveBeenCalledWith(
+                1,
+                expect.objectContaining({ search: 'none' }),
+            );
+        });
+    });
+
+    it('wires plan file multi-select to diff view and supports view mode switching', async () => {
+        const user = userEvent.setup();
+        ipcMock.recoveryPlan.mockResolvedValue(
+            planOf([
+                plannedFile({ path: 'src/a.rs', diffPreview: '@@ -1,1 +1,1 @@\n-old\n+new\n', hasConflict: false, conflictReason: null, conflictOptions: [] }),
+                plannedFile({ path: 'src/b.rs', diffPreview: '@@ -1,1 +1,1 @@\n-a\n+b\n', hasConflict: false, conflictReason: null, conflictOptions: [] }),
+            ]),
+        );
+
+        renderPage();
+        await previewPlan();
+
+        // Both files listed
+        expect(screen.getByRole('button', { name: /src\/a\.rs/ })).toBeInTheDocument();
+        expect(screen.getByRole('button', { name: /src\/b\.rs/ })).toBeInTheDocument();
+
+        // Multi-select: select second file via checkbox
+        const bCheckbox = screen.getByRole('checkbox', { name: 'src/b.rs' });
+        await user.click(bCheckbox);
+        expect(bCheckbox).toBeChecked();
+
+        // Diff view shows comparison region
+        expect(screen.getByLabelText('Code comparison')).toBeInTheDocument();
+
+        // View mode switching
+        const split = screen.getByRole('button', { name: 'Side by side' });
+        await user.click(split);
+        expect(split).toHaveAttribute('aria-pressed', 'true');
+    });
+
+    it('supports hunk selection and dirty preview flow', async () => {
+        const user = userEvent.setup();
+        const hunkPlan = planOf([
+            plannedFile({
+                path: 'src/lib.rs',
+                hasConflict: false,
+                conflictReason: null,
+                conflictOptions: [],
+                merge: {
+                    expectedSnapshot: 'snap-a',
+                    targetSnapshot: 'snap-b',
+                    hunks: [
+                        { index: 0, header: '@@ -1,1 +1,1 @@', diff: '-old\n+new\n', safe: true, selected: true, reason: null },
+                        { index: 1, header: '@@ -5,1 +5,1 @@', diff: '-a\n+b\n', safe: true, selected: true, reason: null },
+                    ],
+                },
+            }),
+        ]);
+        ipcMock.recoveryPlan.mockResolvedValue(hunkPlan);
+
+        renderPage();
+        await previewPlan();
+
+        // Hunk controls visible
+        expect(screen.getByText('Hunk selection')).toBeInTheDocument();
+        const checkboxes = screen.getAllByRole('checkbox');
+        const hunkCheckbox = checkboxes.find((cb) => cb.closest('.recovery-hunk'));
+        expect(hunkCheckbox).toBeDefined();
+        await user.click(hunkCheckbox!);
+
+        expect(await screen.findByText(/The selection changed/)).toBeInTheDocument();
+        const previewSelection = screen.getByRole('button', { name: 'Preview selection' });
+        await user.click(previewSelection);
+        await waitFor(() => expect(ipcMock.recoveryPlan).toHaveBeenCalledTimes(2));
+    });
+
+    it('renders i18n strings in Turkish', async () => {
+        render(
+            <I18nProvider initialLocale="tr">
+                <MemoryRouter initialEntries={['/recovery']}>
+                    <RecoveryPage />
+                </MemoryRouter>
+            </I18nProvider>,
+        );
+        expect(await screen.findByRole('button', { name: 'Önizle' })).toBeInTheDocument();
+        expect(screen.getByRole('heading', { name: 'Geri Yükleme' })).toBeInTheDocument();
+    });
+
 });

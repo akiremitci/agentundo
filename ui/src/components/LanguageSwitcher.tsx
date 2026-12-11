@@ -8,16 +8,19 @@
  */
 
 import { isLocale, LOCALE_LABELS, useI18n } from '../i18n';
+import { IconGlobe } from './icons';
+import { Select } from './ui';
 
 /** Selects the interface language. */
 export function LanguageSwitcher() {
     const { locale, setLocale, localeOptions, t } = useI18n();
 
     return (
-        <label className="control-group">
-            <span>{t('common.language')}</span>
-            <select
-                className="control-group__select"
+        <label className="app-lang">
+            <span className="sr-only">{t('common.language')}</span>
+            <IconGlobe className="app-lang__icon" size={16} />
+            <Select
+                className="app-lang__select"
                 value={locale}
                 onChange={(event) => {
                     const next = event.target.value;
@@ -31,7 +34,7 @@ export function LanguageSwitcher() {
                         {LOCALE_LABELS[option]}
                     </option>
                 ))}
-            </select>
+            </Select>
         </label>
     );
 }

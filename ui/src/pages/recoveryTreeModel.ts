@@ -151,21 +151,72 @@ export interface TreeFilters {
 /**
  * Builds the child request for one expanded node.
  *
- * Every unreported identity is sent as an explicit sentinel. Omitting a null
- * field would let the backend read "any" and widen the level to siblings of
- * another identity, which is exactly the P312-3 defect.
+ * At every level that carries an identity, each unreported identity is sent as
+ * an explicit sentinel. Omitting a null field there would let the backend read
+ * "any" and widen the level to siblings of another identity, which is exactly
+ * the P312-3 defect. Model and segment nodes do carry provider/model/router
+ * (from `map_model`/`map_segment`), so their sentinels stay.
+ *
+ * The tool level is one exception. A tool node carries no identity of its own:
+ * its children are the tool's agents across every provider, model and router it
+ * recorded. Sending the identity sentinels here over-constrains the query: a
+ * tool whose facts do record a provider/model (for example OpenCode with
+ * `provider='opencode'`) would match no row and expand to an empty list, while
+ * a tool whose facts have NULL identities (a filesystem watcher) would label its
+ * children "unknown". The identity fields are therefore omitted at the tool
+ * level so the backend reads them as "any", which is the correct scope for a
+ * tool's children.
+ *
+ * The agent level is the other exception, for the same reason. An agent node
+ * does not aggregate a provider, model or router: `map_agent` always reports
+ * them as `None`, and its children ARE the provider/model/router groups. Sending
+ * the sentinels would filter those children with `IS NULL` clauses and hide
+ * every identity the agent actually reported — an OpenCode agent whose facts
+ * carry `provider='evren'`, `model='deepseek-v4.1-flash'` would expand to zero
+ * rows. The agent request therefore keeps only the identity the agent node really
+ * has (`tool`, `instance`, `agentId`) and omits `provider`, `model`, `router`,
+ * and `segmentId`.
+ *
+ * User filters stay distinct from the parent scope and are always forwarded.
  */
 export function treeChildRequest(
     node: RecoveryTreeNodeDto,
     filters: TreeFilters = {},
 ): RecoveryTreeRequestDto {
+    if (node.level === 'tool') {
+        return {
+            level: node.level,
+            // `unknown` is the backend's sentinel for "never reported".
+            tool: node.tool ?? 'unknown',
+            ...filters,
+            limit: 50,
+        };
+    }
+    if (node.level === 'agent') {
+        // The agent's children are its provider/model/router groups, so the
+        // agent itself has no provider, model or router to scope by. Sending
+        // the sentinels would apply `IS NULL` filters and hide every reported
+        // identity (see the contract above).
+        return {
+            level: node.level,
+            // `unknown` is the backend's sentinel for "never reported".
+            tool: node.tool ?? 'unknown',
+            // An empty instance key selects the "no instance" scope instead of
+            // widening the query to every instance.
+            instance: node.instance ?? '',
+            // A negative id is the backend's sentinel for an unreported agent.
+            agentId: node.agentId ?? -1,
+            ...filters,
+            limit: 50,
+        };
+    }
     return {
         level: node.level,
         // `unknown` is the backend's sentinel for "never reported".
         tool: node.tool ?? 'unknown',
         // An empty instance key selects the "no instance" scope instead of
         // widening the query to every instance.
-        instance: node.level === 'tool' ? undefined : (node.instance ?? ''),
+        instance: node.instance ?? '',
         // A negative id is the backend's sentinel for an unreported agent.
         agentId: node.agentId ?? -1,
         provider: node.provider ?? 'unknown',

@@ -4,8 +4,10 @@
 
   File: README.md
   Author: Ahmet Kiremitci
-  Description: Project overview and quick start for AgentUndo
+  Description: Project overview, feature status and quick links for AgentUndo
 -->
+
+![AgentUndo](docs/assets/logo.png)
 
 # AgentUndo
 
@@ -13,78 +15,117 @@
 
 _The Independent Safety Layer for AI Coding Agents_
 
-AgentUndo is a standalone, open-source desktop application that records the
-changes AI coding agents make in your projects, reviews them, detects
-anomalies, checks compliance with project standards, suggests improvements,
-and lets you roll changes back safely.
+AgentUndo is a local-first desktop application that records every change an AI
+coding agent makes inside your project, shows you exactly what changed, and lets
+you undo it safely. It stays independent of the agent, the model and the editor,
+so a session that switched tools halfway through can still be reviewed and rolled
+back as one story.
 
-It works independently of OpenCode, Codex, Claude Code, and future AI coding
-agents. It is not tied to a single AI provider, editor, operating system, or
-Git.
+## The problem
 
-## Features
+AI coding agents are fast and confident, and occasionally wrong. A broad refactor,
+an accidental deletion, a change made in the wrong file, or a run that quietly
+kept going after you walked away is hard to reconstruct afterwards. Git helps when
+the agent committed cleanly — and helps much less when it edited forty files
+across three tools and never committed at all.
+
+AgentUndo records what actually happened on disk before and after each operation,
+keeps that history locally, and restores it deterministically when you ask.
+
+## Why AgentUndo
+
+- **Independent of any single agent or provider.** OpenCode, Codex, Claude Code
+  and future tools are recorded through one neutral event model.
+- **Local-first.** History, snapshots and settings live on your machine. No
+  account, no cloud service.
+- **Deterministic recovery, no AI required.** Recording, previewing and undoing
+  changes never calls a model. AI features are optional and consent-gated.
+- **Fail-closed by design.** A conflicting or drifted file is reported and
+  skipped instead of being overwritten.
+
+## Key features
 
 | Module | Description | Status |
 | --- | --- | --- |
-| Recovery Engine | Before/after snapshots, session/file/hunk-level undo, redo, conflict detection | Available |
-| Standards Compliance | Deterministic audits of project files against configurable profiles | Available |
-| Dashboard, Projects, Activity, Settings | Desktop screens over the read-only IPC surface | Available |
-| AI Providers | Provider core, local Ollama, consent, quota and keychain | Available |
-| AI Review | Independent review of AI-generated changes with risk ratings | Planned |
-| Code Improvement | Concrete improvement suggestions with optional suggested diffs | Planned |
+| Recovery Engine | Before/after snapshots, session/agent/task/hunk-level undo and redo, dry-run preview, conflict detection | Available |
+| Standards Compliance | Deterministic, offline audits of project files against configurable profiles | Available |
+| Dashboard, Projects, Activity, Settings | Desktop screens over a read-only IPC surface | Available |
+| AI Providers | Provider core, local Ollama, consent, quota and OS keychain credentials | Available |
+| Live Monitoring | Real-time agent, model, session and change tracking with hand-over into recovery | Available |
+| AI Review | Independent review of already recorded changes, structured findings, no automatic apply | Available (alpha) |
+| Code Improvement | Scoped proposals applied only after an exact diff preview and explicit confirmation | Available (alpha) |
 
-AI usage is optional: the recovery and standards features are deterministic and
-work without any AI model configured.
+Recovery and standards work with no model configured. AI usage is optional
+throughout; a paid provider is never enabled without your explicit approval.
 
-## Technology
+## Supported agents and platforms
 
-- **Core Engine:** Rust
-- **Desktop Application:** Tauri 2
-- **Frontend:** React + TypeScript
-- **Metadata Database:** SQLite
-- **Snapshot Storage:** Content-addressed storage
-- **CLI:** Rust / clap
+**Agents.** OpenCode is verified end to end: its local session data is read
+read-only and its changes are recorded, previewed and undone on a real project.
+Codex, Claude Code, Cursor and Antigravity adapters exist, but only the OpenCode
+path has been validated as a complete workflow.
 
-## Building
+**Platforms.**
+
+| Platform | Status |
+| --- | --- |
+| macOS on Apple Silicon | Verified (the only runtime-verified configuration) |
+| macOS on Intel | Buildable from source, not verified |
+| Windows, Linux | Compile-verified, runtime-unverified |
+
+Windows and Linux builds compile in CI, but the recovery engine has never been
+executed on either target. See [docs/technical-debt.md](docs/technical-debt.md)
+(`WIN-2`) before relying on those builds.
+
+## Screenshots
+
+![Dashboard in dark theme](docs/assets/screenshots/dashboard-dark.png)
+
+_The dashboard: projects, recent activity and recovery readiness at a glance._
+
+![Recovery tree](docs/assets/screenshots/recovery-tree.png)
+
+_The tracking tree: tool, agent, model, execution segment and change set._
+
+![Diff view](docs/assets/screenshots/recovery-diff.png)
+
+_The diff view: the exact lines a plan would restore, before anything is written._
+
+## Install and use
+
+- [Installation guide](docs/install.md) — DMG, first run, permissions, uninstall.
+- [Usage guide](docs/usage.md) — projects, monitoring, recovery and review screens.
+- Releases and packages: [github.com/ahmetkiremitci/agentundo/releases](https://github.com/ahmetkiremitci/agentundo/releases)
+
+The application is currently at `0.1.0-alpha`. See [CHANGELOG.md](CHANGELOG.md)
+for the exact state of each feature.
+
+## Privacy and local-first principle
+
+- No telemetry. AgentUndo sends nothing about you or your project anywhere.
+- No automatic source code uploads. Code leaves the machine only when you start a
+  review or improvement run yourself, after a preview that names the exact data
+  that would be sent.
+- API keys are stored in the operating system credential store, never in plain
+  text in the database.
+- History and snapshots are stored in a local SQLite database and a local
+  content-addressed snapshot directory.
+- Git is never rewritten and your uncommitted work is never silently replaced.
+
+The full policy is in [SECURITY.md](SECURITY.md).
+
+## Building from source
 
 ```bash
-# Install frontend dependencies
-npm --prefix ui ci
-
-# Development shell (starts the UI dev server and the desktop window)
-npm --prefix ui run desktop:dev
-
-# Release bundle: produces .app and .dmg under target/release/bundle/
-npm --prefix ui run desktop:build
+npm --prefix ui ci          # frontend dependencies
+npm --prefix ui run desktop:dev    # development window
+npm --prefix ui run desktop:build  # release bundle under target/release/bundle/
 ```
-
-## Testing
-
-```bash
-cargo fmt --all --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
-
-npm --prefix ui run typecheck
-npm --prefix ui test
-```
-
-## Platforms
-
-macOS (Apple Silicon and Intel), Windows, Linux.
-
-Windows builds are compile-verified but **runtime-unverified**: the recovery
-test suite has not been executed on a Windows host. See
-[docs/technical-debt.md](docs/technical-debt.md) (`WIN-2`) before relying on a
-Windows build.
-
-## Status
-
-Early development — version `0.1.0-alpha`. See [CHANGELOG.md](CHANGELOG.md).
 
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md).
+See [CONTRIBUTING.md](CONTRIBUTING.md) and the project standards in
+[AGENTS.md](AGENTS.md).
 
 ## License
 

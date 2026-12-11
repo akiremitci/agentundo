@@ -297,7 +297,7 @@ describe('AiReviewPage', () => {
         expect(ipcMock.reviewStart).not.toHaveBeenCalled();
     });
 
-    it('opens a stored review and shows its findings and diff', async () => {
+    it('opens a stored review and shows its findings and diff through DiffView', async () => {
         ipcMock.reviewHistory.mockResolvedValue([SUMMARY]);
         const user = userEvent.setup();
         renderPage();
@@ -306,7 +306,7 @@ describe('AiReviewPage', () => {
         await user.click(row);
 
         expect((await screen.findAllByText('Integer overflow')).length).toBeGreaterThan(0);
-        expect(await screen.findByText('let c = a.checked_add(b);')).toBeInTheDocument();
+        expect(screen.getAllByText(/checked_add/).length).toBeGreaterThanOrEqual(2);
         expect(screen.getByText('Use checked_add.')).toBeInTheDocument();
         expect(ipcMock.reviewFileDiff).toHaveBeenCalledWith(30, 10, 'src/a.rs');
     });
@@ -327,6 +327,33 @@ describe('AiReviewPage', () => {
 
         await user.click(screen.getByRole('button', { name: 'Clear filters' }));
         expect(screen.getAllByText('Integer overflow').length).toBeGreaterThan(0);
+    });
+
+    it('filters findings by severity', async () => {
+        ipcMock.reviewHistory.mockResolvedValue([
+            {
+                ...SUMMARY,
+                findings: undefined as unknown as never,
+                severityCounts: { critical: 1, high: 1 },
+            },
+        ]);
+        ipcMock.reviewDetail.mockResolvedValue(
+            detail({ findings: [finding(), finding({ severity: 'critical', title: 'Critical one' })] }),
+        );
+        const user = userEvent.setup();
+        renderPage();
+
+        await user.click(await screen.findByRole('button', { name: /model-a/ }));
+        expect(await screen.findAllByText('Integer overflow')).toHaveLength(2);
+
+        await user.selectOptions(
+            screen.getByLabelText('Severity'),
+            'critical',
+        );
+        expect(await screen.findByText('Critical one')).toBeInTheDocument();
+        expect(
+            within(screen.getByRole('region', { name: 'Findings' })).queryByText('Integer overflow'),
+        ).not.toBeInTheDocument();
     });
 
     it('records a finding status change and keeps the list in sync', async () => {
@@ -355,6 +382,19 @@ describe('AiReviewPage', () => {
         );
     });
 
+    it('shows running, completed and failed review states in history', async () => {
+        ipcMock.reviewHistory.mockResolvedValue([
+            { ...SUMMARY, id: 31, status: 'running' },
+            { ...SUMMARY, id: 32, status: 'completed' },
+            { ...SUMMARY, id: 33, status: 'failed' },
+        ]);
+        renderPage();
+
+        await screen.findByText('Running');
+        await screen.findByText('Completed');
+        await screen.findByText('Failed');
+    });
+
     it('cancels a running review', async () => {
         const user = userEvent.setup();
         renderPage();
@@ -363,8 +403,44 @@ describe('AiReviewPage', () => {
         await user.click(await screen.findByLabelText('I reviewed this preview.'));
         await user.click(screen.getByRole('button', { name: 'Start review' }));
 
-        await user.click(await screen.findByRole('button', { name: 'Cancel review' }));
+        await user.click(screen.getAllByRole('button', { name: 'Cancel review' })[0]!);
         await waitFor(() => expect(ipcMock.reviewCancel).toHaveBeenCalledWith(30));
+    });
+
+    it('shows an empty state when a review has no findings', async () => {
+        ipcMock.reviewHistory.mockResolvedValue([{ ...SUMMARY, severityCounts: {} }]);
+        ipcMock.reviewDetail.mockResolvedValue(detail({ findings: [] }));
+        const user = userEvent.setup();
+        renderPage();
+
+        await user.click(await screen.findByRole('button', { name: /model-a/ }));
+        expect(await screen.findByText('This review produced no findings in the selected categories.')).toBeInTheDocument();
+    });
+
+    it('shows the diff loading state while the diff is fetched', async () => {
+        ipcMock.reviewHistory.mockResolvedValue([SUMMARY]);
+        ipcMock.reviewFileDiff.mockImplementation(() => new Promise(() => {}));
+        const user = userEvent.setup();
+        renderPage();
+
+        await user.click(await screen.findByRole('button', { name: /model-a/ }));
+        expect(await screen.findByText('Loading diff…')).toBeInTheDocument();
+    });
+
+    it('renders review strings in Turkish when the locale is Turkish', async () => {
+        const user = userEvent.setup();
+        render(
+            <I18nProvider initialLocale="tr">
+                <MemoryRouter initialEntries={[{ pathname: '/review' }]}>
+                    <AiReviewPage />
+                </MemoryRouter>
+            </I18nProvider>,
+        );
+
+        await user.click(await screen.findByRole('button', { name: 'İncelemeyi önizle' }));
+        expect(screen.getByText('Önizleme')).toBeInTheDocument();
+        await user.click(await screen.findByLabelText('Bu önizlemeyi inceledim.'));
+        expect(screen.getByRole('button', { name: 'İncelemeyi başlat' })).toBeEnabled();
     });
 
     it('applies a route hand-over to the project and scope selectors', async () => {

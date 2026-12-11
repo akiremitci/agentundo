@@ -18,6 +18,10 @@
 //!   row or as a block inside `session_message.content`, and some builds write
 //!   both. Both stores are read and merged by tool-call identity, so a call is
 //!   counted once whichever layout the database uses.
+//! - A completed `shell` call supplies no path, but its start and completion
+//!   times are reported as an operation window. The ingest layer may use that
+//!   window to attribute the file changes the filesystem watcher recorded while
+//!   the command ran; the adapter never guesses which paths those were.
 //! - Each message carries its own model, so a model change inside one session is
 //!   attributed to the messages that actually used that model.
 //!
@@ -28,9 +32,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 
+use agentundo_core::integration::event::TimeWindow;
 use agentundo_core::integration::{
     AdapterCapability, AdapterEvent, AdapterEventKind, AgentIdentity, AgentKind, ModelContext,
-    ObservedFile, OperationObservation, SessionRef, ToolDescriptor, ToolEventContext, UsageReport,
+    ObservedFile, OperationKind, OperationObservation, SessionRef, ToolDescriptor,
+    ToolEventContext, UsageReport,
 };
 use agentundo_core::Timestamp;
 use rusqlite::Connection;
@@ -40,6 +46,22 @@ use crate::{
     descriptor, AdapterError, CapabilityPairs, PollContext, PollCursor, ToolAdapter, ToolDetection,
     OPENCODE_KEY,
 };
+
+/// OpenCode tool that runs a shell command.
+///
+/// The tool reports the command, its working directory and its exit status, but
+/// never the paths it wrote: its file changes reach AgentUndo through the
+/// filesystem watcher. The call's start and completion times are the only
+/// correlation evidence it offers, so they are reported as an operation window.
+///
+/// `execute` is deliberately absent: OpenCode's `execute` tool evaluates a
+/// JavaScript snippet inside a sandbox (its input carries `code`, not a command,
+/// a working directory or an exit status) and has no shell to write files
+/// through.
+const SHELL_TOOL: &str = "shell";
+
+/// Source recorded for an attribution built from a shell operation window.
+const SHELL_WINDOW_SOURCE: &str = "opencode.shell-window";
 
 /// Model context reported by an OpenCode session row.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -358,6 +380,35 @@ pub fn poll_database(
             }
             cursor.set_mark(seen_key, "1");
             let Some(observed) = part.change_kind() else {
+                // A tool call that reports no path may still report when it ran.
+                // A completed shell call is exactly that: the one correlation
+                // signal the tool offers for the files it wrote.
+                if let Some(window) = part.shell_window() {
+                    let part_id = part_identity(&part.data);
+                    // A part normally carries its own call identifier. A layout
+                    // that omits it still has an identity: the message plus the
+                    // ordinal of the call inside it cannot repeat.
+                    let reference = part_id
+                        .clone()
+                        .unwrap_or_else(|| format!("{}:{}", part.message_id, part.ordinal));
+                    let dedup = format!("opencode:{}:{}:{SHELL_TOOL}", session.id, reference);
+                    let part_model = part.model.as_ref().unwrap_or(&model).context();
+                    events.push(operation_event(
+                        context,
+                        &session_ref,
+                        window.end(),
+                        OperationObservation {
+                            kind: OperationKind::Agent,
+                            // The command text is not attribution evidence and
+                            // is never parsed, so no instruction is reported.
+                            instruction: None,
+                            external_ref: part_id,
+                            dedup_key: Some(dedup),
+                            model: part_model,
+                            window: Some(window),
+                        },
+                    ));
+                }
                 continue;
             };
             let Some(relative) = normalize_reported_path(&observed.path, context.root) else {
@@ -381,11 +432,12 @@ pub fn poll_database(
                 at,
                 AdapterEventKind::ChangesObserved {
                     operation: OperationObservation {
-                        kind: agentundo_core::integration::OperationKind::Agent,
+                        kind: OperationKind::Agent,
                         instruction: None,
                         external_ref: observed.part_id.clone(),
                         dedup_key: Some(dedup),
                         model: part_model,
+                        window: None,
                     },
                     files: vec![file],
                 },
@@ -454,6 +506,7 @@ fn change_parts(
                     ordinal: i64::try_from(index).unwrap_or(0),
                     data: block.data,
                     time_created: block.time_created,
+                    time_updated: block.time_updated,
                     model: message.model.clone(),
                 });
             }
@@ -483,13 +536,21 @@ fn part_rows(
     session_id: &str,
     watermark: i64,
 ) -> Result<Vec<PartRow>, rusqlite::Error> {
-    let mut statement = connection.prepare(
-        "SELECT message_id, ordinal, data, time_created
+    // `time_updated` is the completion time of the call. A layout that does not
+    // carry it reports no separate completion, so the start time is read twice
+    // and the resulting window is empty instead of guessed.
+    let completed_at = if has_column(connection, "session_part", "time_updated")? {
+        "time_updated"
+    } else {
+        "time_created"
+    };
+    let mut statement = connection.prepare(&format!(
+        "SELECT message_id, ordinal, data, time_created, COALESCE({completed_at}, time_created)
          FROM session_part
          WHERE session_id = ?1 AND type = 'tool' AND time_created >= ?2
          ORDER BY time_created ASC
-         LIMIT 2000",
-    )?;
+         LIMIT 2000"
+    ))?;
     let rows = statement
         .query_map([session_id, &watermark.to_string()], |row| {
             Ok(PartRow {
@@ -497,6 +558,7 @@ fn part_rows(
                 ordinal: row.get(1)?,
                 data: row.get(2)?,
                 time_created: row.get(3)?,
+                time_updated: row.get(4)?,
                 model: None,
             })
         })?
@@ -573,7 +635,11 @@ fn message_model(data: &str) -> Option<ReportedModel> {
 struct ContentBlock {
     identity: Option<String>,
     data: String,
+    /// When the call started, as far as the block reports it.
     time_created: i64,
+    /// When the call finished; equal to the start when the block reports only
+    /// one time.
+    time_updated: i64,
 }
 
 /// Extracts tool calls embedded in a message's `content` array.
@@ -611,6 +677,7 @@ fn tool_blocks(data: &str) -> Option<Vec<ContentBlock>> {
             identity: part_identity(&rendered),
             data: rendered,
             time_created: at,
+            time_updated: at,
         });
     }
     Some(blocks)
@@ -666,6 +733,22 @@ fn has_table(connection: &Connection, name: &str) -> Result<bool, rusqlite::Erro
     )
 }
 
+/// Reports whether a table has a column with this exact name.
+///
+/// The table name is always a constant of this adapter, never data; the value is
+/// checked because different OpenCode layouts expose different columns.
+fn has_column(connection: &Connection, table: &str, column: &str) -> Result<bool, rusqlite::Error> {
+    let mut statement = connection.prepare(&format!("PRAGMA table_info({table})"))?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(1)?;
+        if name == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 struct SessionRow {
     id: String,
     parent_id: Option<String>,
@@ -683,7 +766,11 @@ struct PartRow {
     message_id: String,
     ordinal: i64,
     data: String,
+    /// When the call started.
     time_created: i64,
+    /// When the call finished. Equal to [`Self::time_created`] when the layout
+    /// reports one time only.
+    time_updated: i64,
     /// Model reported by the message that ran the call, when the layout
     /// records one. A `session_part` row has none and falls back to the
     /// session model.
@@ -714,6 +801,27 @@ impl PartRow {
                 .and_then(|id| id.as_str())
                 .map(str::to_owned),
         })
+    }
+
+    /// Reports the time window of one completed shell call.
+    ///
+    /// Only a completed call is an observation: a running command has not
+    /// finished writing its files, and a call that failed reports no reliable
+    /// completion. A window the core refuses (an over-long command) yields no
+    /// event at all, so nothing is attributed from it.
+    fn shell_window(&self) -> Option<TimeWindow> {
+        let value: serde_json::Value = serde_json::from_str(&self.data).ok()?;
+        if value.get("name")?.as_str()? != SHELL_TOOL {
+            return None;
+        }
+        if completion_of(&self.data) != Completion::Completed {
+            return None;
+        }
+        TimeWindow::new(
+            Timestamp::from_millis(self.time_created).ok()?,
+            Timestamp::from_millis(self.time_updated).ok()?,
+        )
+        .ok()
     }
 }
 
@@ -779,6 +887,31 @@ fn event(
     )
 }
 
+/// Builds one operation-window event.
+///
+/// The attribution is `observed`, not `reported`: the database proves the command
+/// was running during the window, not which files it touched. The time
+/// correlation is the evidence, and the ingest layer may still decline it.
+fn operation_event(
+    context: &PollContext<'_>,
+    session: &SessionRef,
+    at: Timestamp,
+    operation: OperationObservation,
+) -> AdapterEvent {
+    let mut built = event(
+        context,
+        session,
+        at,
+        AdapterEventKind::OperationRecorded(operation),
+    );
+    built.context.attribution = agentundo_core::integration::Attribution::new(
+        SHELL_WINDOW_SOURCE,
+        agentundo_core::integration::AttributionConfidence::Observed,
+    )
+    .expect("constant attribution");
+    built
+}
+
 /// Converts a tool-reported path to a project-relative path when possible.
 ///
 /// A path outside the project is ignored: the adapter must never point the
@@ -810,6 +943,7 @@ pub fn file_tools() -> BTreeSet<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use agentundo_core::integration::AttributionConfidence;
 
     #[test]
     fn model_json_is_split_into_provider_and_model() {
@@ -1198,5 +1332,279 @@ mod tests {
             "the finished call is recorded exactly once"
         );
         assert_eq!(changes[0][0].path(), Path::new("math.js"));
+    }
+
+    /// Base time of the shell fixtures: far from the epoch, so an empty window
+    /// would be obvious, and well before the poll's "now".
+    const SHELL_BASE: i64 = 1_700_000_000_000;
+
+    /// Creates one OpenCode database with a session and one message that
+    /// reports a model. Tool rows are added by [`insert_part`].
+    fn shell_database() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let temp = tempfile::tempdir().expect("temp");
+        let root = temp.path().join("project");
+        std::fs::create_dir(&root).expect("project");
+        let database = temp.path().join("opencode.db");
+        let message = format!(
+            r#"{{"agent":"build","model":{{"id":"glm-5.3","providerID":"evren"}},"time":{{"created":{SHELL_BASE}}},"content":[]}}"#
+        );
+        {
+            let connection = rusqlite::Connection::open(&database).expect("opens");
+            connection
+                .execute_batch(
+                    "CREATE TABLE session_v2 (
+                        id TEXT PRIMARY KEY, parent_id TEXT, agent TEXT, model TEXT,
+                        tokens_input INTEGER, tokens_output INTEGER,
+                        time_created INTEGER, time_updated INTEGER, time_archived INTEGER,
+                        directory TEXT, path TEXT
+                    );
+                    CREATE TABLE session_message (
+                        id TEXT PRIMARY KEY, session_id TEXT, data TEXT, time_created INTEGER
+                    );
+                    CREATE TABLE session_part (
+                        message_id TEXT, session_id TEXT, ordinal INTEGER, type TEXT,
+                        data TEXT, time_created INTEGER, time_updated INTEGER
+                    );",
+                )
+                .expect("schema");
+            connection
+                .execute(
+                    "INSERT INTO session_v2 VALUES
+                        ('ses_shell', NULL, 'build',
+                         '{\"id\":\"session-model\",\"providerID\":\"session-provider\"}',
+                         0, 0, ?1, ?1, NULL, ?2, NULL)",
+                    rusqlite::params![SHELL_BASE, root.to_string_lossy()],
+                )
+                .expect("session");
+            connection
+                .execute(
+                    "INSERT INTO session_message VALUES ('msg_shell', 'ses_shell', ?1, ?2)",
+                    rusqlite::params![message, SHELL_BASE],
+                )
+                .expect("message");
+        }
+        (temp, root, database)
+    }
+
+    /// Adds one tool row to the shell fixture.
+    fn insert_part(database: &Path, ordinal: i64, created: i64, updated: i64, data: &str) {
+        let connection = rusqlite::Connection::open(database).expect("opens");
+        connection
+            .execute(
+                "INSERT INTO session_part VALUES ('msg_shell', 'ses_shell', ?1, 'tool', ?2, ?3, ?4)",
+                rusqlite::params![ordinal, data, created, updated],
+            )
+            .expect("part");
+    }
+
+    fn shell_cursor() -> PollCursor {
+        let mut cursor = PollCursor::default();
+        cursor.set_counter("opencode.watermark", SHELL_BASE - 1);
+        cursor
+    }
+
+    fn poll_shell(
+        database: &Path,
+        home: &Path,
+        root: &Path,
+        cursor: &mut PollCursor,
+    ) -> Vec<AdapterEvent> {
+        let context = PollContext {
+            project: agentundo_core::ProjectId::new(1).expect("project"),
+            root,
+            home,
+            now: Timestamp::from_millis(SHELL_BASE + 120_000).expect("now"),
+        };
+        poll_database(database, &context, cursor).expect("polls")
+    }
+
+    /// Every operation window the poll reported, with the event time and the
+    /// confidence of the attribution it carries.
+    fn operations(
+        events: &[AdapterEvent],
+    ) -> Vec<(OperationObservation, Timestamp, AttributionConfidence)> {
+        events
+            .iter()
+            .filter_map(|event| match &event.kind {
+                AdapterEventKind::OperationRecorded(operation) => Some((
+                    operation.clone(),
+                    event.at,
+                    event.context.attribution.confidence(),
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn completed_shell(root: &Path, created: i64, updated: i64) -> String {
+        format!(
+            r#"{{"type":"tool","id":"call_shell","name":"shell","executed":false,"state":{{"status":"completed","input":{{"command":"npm test","timeout":120000,"workdir":"{root}","background":false}},"metadata":{{"exit":0,"truncated":false,"shellID":"sh_1","pid":42,"signal":null}}}},"time":{{"created":{created},"completed":{updated}}}}}"#,
+            root = root.to_string_lossy(),
+        )
+    }
+
+    fn running_shell(root: &Path) -> String {
+        format!(
+            r#"{{"type":"tool","id":"call_shell","name":"shell","executed":false,"state":{{"status":"running","input":{{"command":"npm test","workdir":"{root}"}}}}}}"#,
+            root = root.to_string_lossy(),
+        )
+    }
+
+    #[test]
+    fn a_completed_shell_call_reports_one_operation_window() {
+        let (temp, root, database) = shell_database();
+        let shell = completed_shell(&root, SHELL_BASE, SHELL_BASE + 2_000);
+        insert_part(&database, 0, SHELL_BASE, SHELL_BASE + 2_000, &shell);
+
+        let mut cursor = shell_cursor();
+        let events = poll_shell(&database, temp.path(), &root, &mut cursor);
+        let found = operations(&events);
+        assert_eq!(found.len(), 1, "one completed shell call is one operation");
+        let (operation, event_at, confidence) = &found[0];
+        let window = operation.window.expect("the call reports its window");
+        assert_eq!(window.start().as_millis(), SHELL_BASE);
+        assert_eq!(window.end().as_millis(), SHELL_BASE + 2_000);
+        assert_eq!(
+            *event_at,
+            Timestamp::from_millis(SHELL_BASE + 2_000).expect("at")
+        );
+        assert_eq!(confidence, &AttributionConfidence::Observed);
+        assert_eq!(operation.kind, OperationKind::Agent);
+        assert!(
+            operation.instruction.is_none(),
+            "the command text is never parsed into an instruction"
+        );
+        assert_eq!(operation.external_ref.as_deref(), Some("call_shell"));
+        assert_eq!(
+            operation.dedup_key.as_deref(),
+            Some("opencode:ses_shell:call_shell:shell"),
+            "the key is unique per shell part"
+        );
+        // The message's own model wins over the session model, exactly as it does
+        // for a change call.
+        assert_eq!(operation.model.provider(), Some("evren"));
+        assert_eq!(operation.model.model(), Some("glm-5.3"));
+
+        // The cursor mark is set once, so a later poll replays nothing.
+        let again = poll_shell(&database, temp.path(), &root, &mut cursor);
+        assert!(operations(&again).is_empty());
+    }
+
+    #[test]
+    fn a_running_shell_call_reports_nothing_until_it_completes() {
+        let (temp, root, database) = shell_database();
+        insert_part(
+            &database,
+            0,
+            SHELL_BASE,
+            SHELL_BASE + 10,
+            &running_shell(&root),
+        );
+        let mut cursor = shell_cursor();
+        let first = poll_shell(&database, temp.path(), &root, &mut cursor);
+        assert!(
+            operations(&first).is_empty(),
+            "a command that is still running has not finished writing its files"
+        );
+
+        let finished = completed_shell(&root, SHELL_BASE, SHELL_BASE + 3_000);
+        {
+            let connection = rusqlite::Connection::open(&database).expect("opens");
+            connection
+                .execute(
+                    "UPDATE session_part SET data = ?1, time_updated = ?2 WHERE ordinal = 0",
+                    rusqlite::params![finished, SHELL_BASE + 3_000],
+                )
+                .expect("finish part");
+        }
+        let second = poll_shell(&database, temp.path(), &root, &mut cursor);
+        let found = operations(&second);
+        assert_eq!(found.len(), 1, "the finished call is reported exactly once");
+        let window = found[0].0.window.expect("window");
+        assert_eq!(window.end().as_millis(), SHELL_BASE + 3_000);
+    }
+
+    #[test]
+    fn a_read_call_reports_no_operation_window() {
+        let (temp, root, database) = shell_database();
+        let read = format!(
+            r#"{{"type":"tool","id":"call_read","name":"read","state":{{"status":"completed","input":{{"path":"{root}/src/lib.rs"}}}}}}"#,
+            root = root.to_string_lossy(),
+        );
+        let grep = format!(
+            r#"{{"type":"tool","id":"call_grep","name":"grep","state":{{"status":"completed","input":{{"pattern":"main","path":"{root}/src"}}}}}}"#,
+            root = root.to_string_lossy(),
+        );
+        insert_part(&database, 0, SHELL_BASE, SHELL_BASE + 500, &read);
+        insert_part(&database, 1, SHELL_BASE + 600, SHELL_BASE + 700, &grep);
+
+        let mut cursor = shell_cursor();
+        let events = poll_shell(&database, temp.path(), &root, &mut cursor);
+        assert!(
+            operations(&events).is_empty(),
+            "reading files cannot change them, so no window is reported"
+        );
+    }
+
+    /// OpenCode's `execute` tool runs a JavaScript snippet in a sandbox: its input
+    /// carries `code`, not a command, a working directory or an exit status, and
+    /// it has no shell through which a file could be written. Treating it as a
+    /// shell window would attribute whatever the sandbox happened to run.
+    #[test]
+    fn an_execute_call_is_not_a_shell_window() {
+        let (temp, root, database) = shell_database();
+        let execute = r#"{"type":"tool","id":"call_exec","name":"execute","state":{"status":"completed","input":{"code":"return 1"},"metadata":{"toolCalls":[],"truncated":false}}}"#;
+        insert_part(&database, 0, SHELL_BASE, SHELL_BASE + 40, execute);
+
+        let mut cursor = shell_cursor();
+        let events = poll_shell(&database, temp.path(), &root, &mut cursor);
+        assert!(
+            operations(&events).is_empty(),
+            "execute is not a shell command and reports no window"
+        );
+    }
+
+    #[test]
+    fn an_over_long_shell_window_reports_nothing() {
+        let (temp, root, database) = shell_database();
+        let long = completed_shell(&root, SHELL_BASE, SHELL_BASE + 2 * 60 * 60 * 1_000);
+        insert_part(
+            &database,
+            0,
+            SHELL_BASE,
+            SHELL_BASE + 2 * 60 * 60 * 1_000,
+            &long,
+        );
+        let mut cursor = shell_cursor();
+        let events = poll_shell(&database, temp.path(), &root, &mut cursor);
+        assert!(
+            operations(&events).is_empty(),
+            "a window that long would correlate unrelated work, so nothing is reported"
+        );
+        // The part is still consumed, so it is not re-read on every poll.
+        let again = poll_shell(&database, temp.path(), &root, &mut cursor);
+        assert!(operations(&again).is_empty());
+    }
+
+    /// A layout that stores the call without its own identifier still needs a key
+    /// that cannot collide with another part, so the message and ordinal stand in.
+    #[test]
+    fn a_shell_part_without_an_identifier_keeps_a_unique_dedup_key() {
+        let (temp, root, database) = shell_database();
+        let shell = format!(
+            r#"{{"type":"tool","name":"shell","state":{{"status":"completed","input":{{"command":"make","workdir":"{root}"}}}}}}"#,
+            root = root.to_string_lossy(),
+        );
+        insert_part(&database, 3, SHELL_BASE, SHELL_BASE + 100, &shell);
+
+        let mut cursor = shell_cursor();
+        let events = poll_shell(&database, temp.path(), &root, &mut cursor);
+        let found = operations(&events);
+        assert_eq!(found.len(), 1);
+        assert_eq!(
+            found[0].0.dedup_key.as_deref(),
+            Some("opencode:ses_shell:msg_shell:3:shell")
+        );
+        assert!(found[0].0.external_ref.is_none());
     }
 }

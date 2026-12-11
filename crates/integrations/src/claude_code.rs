@@ -291,6 +291,7 @@ pub fn poll_file(
                                         .unwrap_or_else(|_| ModelContext::unknown())
                                 })
                                 .unwrap_or_default(),
+                            window: None,
                         },
                         files: vec![observed],
                     },
