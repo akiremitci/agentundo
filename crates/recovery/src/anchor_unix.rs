@@ -898,7 +898,9 @@ fn identity(stat: &libc::stat) -> Identity {
 }
 
 fn stat_mode(stat: &libc::stat) -> u32 {
-    stat.st_mode as u32
+    // `mode_t` is `u16` on Darwin/BSD and `u32` on Linux, so `u32::from`
+    // widens portably instead of a `as u32` cast clippy rejects as redundant.
+    u32::from(stat.st_mode)
 }
 
 fn stat_size(stat: &libc::stat) -> u64 {
