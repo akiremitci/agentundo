@@ -19,6 +19,15 @@ on:
         description: "Existing release tag to build and attach packages to"
         required: true
         default: "v0.1.0-alpha"
+      build_ref:
+        description: "Optional git ref to build instead of the tag (e.g. main for a verification run)"
+        required: false
+        default: ""
+      dry_run:
+        description: "Build and test only; skip attaching packages to the release"
+        type: choice
+        options: ["false", "true"]
+        default: "false"
 
 permissions:
   contents: write
@@ -99,8 +108,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          # Build exactly the tagged source so packages match the release tag.
-          ref: ${{ env.RELEASE_TAG }}
+          # Build exactly the tagged source so packages match the release tag,
+          # unless a verification ref was supplied explicitly.
+          ref: ${{ github.event.inputs.build_ref || env.RELEASE_TAG }}
 
       # Tauri Linux binaries resolve glib/gtk/webkit2gtk/soup3/appindicator/
       # openssl/xdo through pkg-config; the runners only ship the runtime.
@@ -258,7 +268,7 @@ jobs:
   attach:
     name: Attach packages to release
     needs: build
-    if: always() && !cancelled()
+    if: always() && !cancelled() && github.event.inputs.dry_run != 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Download built packages
