@@ -38,7 +38,7 @@ jobs:
           # canonical, so this job verifies the build but does not re-upload it.
           - slug: macos-arm64
             name: macOS ARM64 (DMG)
-            os: macos-14
+            os: macos-latest
             target: aarch64-apple-darwin
             bundles: dmg
             pkg_os: macos
@@ -48,7 +48,7 @@ jobs:
           # hosted Intel macOS runner is guaranteed to exist).
           - slug: macos-x64
             name: macOS Intel x64 (DMG)
-            os: macos-14
+            os: macos-latest
             target: x86_64-apple-darwin
             bundles: dmg
             pkg_os: macos
