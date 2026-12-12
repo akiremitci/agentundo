@@ -898,9 +898,14 @@ fn identity(stat: &libc::stat) -> Identity {
 }
 
 fn stat_mode(stat: &libc::stat) -> u32 {
-    // `mode_t` is `u16` on Darwin/BSD and `u32` on Linux, so `u32::from`
-    // widens portably instead of a `as u32` cast clippy rejects as redundant.
-    u32::from(stat.st_mode)
+    // `mode_t` is `u16` on Darwin/BSD and `u32` on Linux. A concrete `as u32`
+    // cast is a redundant-cast lint on Linux and `u32::from` is a
+    // useless-conversion lint there; widening through a generic bound keeps
+    // clippy quiet on every target without any allow attribute.
+    fn widen<T: Into<u32>>(mode: T) -> u32 {
+        mode.into()
+    }
+    widen(stat.st_mode)
 }
 
 fn stat_size(stat: &libc::stat) -> u64 {
