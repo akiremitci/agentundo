@@ -65,17 +65,22 @@ read-only and its changes are recorded, previewed and undone on a real project.
 Codex, Claude Code, Cursor and Antigravity adapters exist, but only the OpenCode
 path has been validated as a complete workflow.
 
-**Platforms.**
+**Platforms.** Every published package is built and tested by the release
+workflow; only macOS on Apple Silicon has been executed end to end.
 
-| Platform | Status |
-| --- | --- |
-| macOS on Apple Silicon | Verified (the only runtime-verified configuration) |
-| macOS on Intel | Buildable from source, not verified |
-| Windows, Linux | Compile-verified, runtime-unverified |
+| Platform | Packages | Verification |
+| --- | --- | --- |
+| macOS on Apple Silicon (arm64) | DMG | Runtime-verified (the only runtime-verified configuration) |
+| macOS on Intel (x64) | DMG | Build + tests verified in CI, runtime-unverified |
+| Linux x64 | DEB, AppImage | Build + tests verified in CI, runtime-unverified |
+| Linux ARM64 | DEB, AppImage | Build + tests verified in CI, runtime-unverified |
+| Windows x64 / ARM64 | — | Not published: the desktop test suite does not yet pass on Windows, so a patch release is required |
 
-Windows and Linux builds compile in CI, but the recovery engine has never been
-executed on either target. See [docs/technical-debt.md](docs/technical-debt.md)
-(`WIN-2`) before relying on those builds.
+The Windows build compiles, but several desktop recovery/improvement tests fail
+on Windows, so no Windows package is published. "Build + tests verified" means
+the Rust and UI test suites passed on that runner; the GUI itself was not
+launched on the hosted runners. See
+[docs/technical-debt.md](docs/technical-debt.md).
 
 ## Screenshots
 
@@ -93,9 +98,18 @@ _The diff view: the exact lines a plan would restore, before anything is written
 
 ## Install and use
 
-- [Installation guide](docs/install.md) — DMG, first run, permissions, uninstall.
+- [Installation guide](docs/install.md) — first run, permissions, uninstall.
 - [Usage guide](docs/usage.md) — projects, monitoring, recovery and review screens.
-- Releases and packages: [github.com/akiremitci/agentundo/releases](https://github.com/akiremitci/agentundo/releases)
+- All packages: [github.com/akiremitci/agentundo/releases](https://github.com/akiremitci/agentundo/releases)
+
+Direct downloads for `0.1.0-alpha` (each has a matching `.sha256` asset):
+
+| Platform | Package |
+| --- | --- |
+| macOS Apple Silicon | [AgentUndo_0.1.0-alpha_aarch64.dmg](https://github.com/akiremitci/agentundo/releases/download/v0.1.0-alpha/AgentUndo_0.1.0-alpha_aarch64.dmg) |
+| macOS Intel | [AgentUndo_0.1.0-alpha_macos_x86_64.dmg](https://github.com/akiremitci/agentundo/releases/download/v0.1.0-alpha/AgentUndo_0.1.0-alpha_macos_x86_64.dmg) |
+| Linux x64 | [.deb](https://github.com/akiremitci/agentundo/releases/download/v0.1.0-alpha/AgentUndo_0.1.0-alpha_linux_x86_64.deb) · [.AppImage](https://github.com/akiremitci/agentundo/releases/download/v0.1.0-alpha/AgentUndo_0.1.0-alpha_linux_x86_64.AppImage) |
+| Linux ARM64 | [.deb](https://github.com/akiremitci/agentundo/releases/download/v0.1.0-alpha/AgentUndo_0.1.0-alpha_linux_aarch64.deb) · [.AppImage](https://github.com/akiremitci/agentundo/releases/download/v0.1.0-alpha/AgentUndo_0.1.0-alpha_linux_aarch64.AppImage) |
 
 The application is currently at `0.1.0-alpha`. See [CHANGELOG.md](CHANGELOG.md)
 for the exact state of each feature.

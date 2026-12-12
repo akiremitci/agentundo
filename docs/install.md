@@ -12,25 +12,41 @@
 This guide covers installing, updating and removing the AgentUndo desktop
 application on macOS. It describes the `0.1.0-alpha` build.
 
-## 1. Download the DMG
+## 1. Download a package
 
-Download the latest `AgentUndo_<version>_aarch64.dmg` from
-[GitHub Releases](https://github.com/akiremitci/agentundo/releases).
+Pick the package for your platform from
+[GitHub Releases](https://github.com/akiremitci/agentundo/releases):
+
+| Platform | Package | Verification |
+| --- | --- | --- |
+| macOS Apple Silicon (arm64) | `AgentUndo_<version>_aarch64.dmg` | Runtime-verified |
+| macOS Intel (x64) | `AgentUndo_<version>_macos_x86_64.dmg` | Build + tests verified, runtime-unverified |
+| Linux x64 | `AgentUndo_<version>_linux_x86_64.deb` / `.AppImage` | Build + tests verified, runtime-unverified |
+| Linux ARM64 | `AgentUndo_<version>_linux_aarch64.deb` / `.AppImage` | Build + tests verified, runtime-unverified |
+| Windows x64 / ARM64 | Not published yet | Desktop tests do not pass on Windows; a patch release is required |
+
+Every package has a matching `.sha256` asset; verify it before installing:
+
+```bash
+shasum -a 256 -c AgentUndo_<version>_<platform>.<ext>.sha256   # macOS/Linux
+```
 
 The release page also carries the version number and the changelog entry for that
-build. Only Apple Silicon (arm64) packages are produced today.
+build.
 
 ## 2. System requirements
 
 | Requirement | Value |
 | --- | --- |
-| Operating system | macOS 12 (Monterey) or later (tested baseline) |
-| Processor | Apple Silicon (arm64) — the only runtime-verified configuration |
+| Operating system | macOS 12 (Monterey) or later on macOS; a recent 64-bit Linux distribution on Linux |
+| Processor | Apple Silicon (arm64) is the only runtime-verified configuration; Intel macOS, Linux x64 and Linux ARM64 are build- and test-verified, runtime-unverified |
 | Disk space | About 8 MB to download, about 25 MB installed, plus space for recorded history |
 | Network | Not required for recording, standards or recovery |
 
-Intel Macs can build the application from source but are not runtime-verified, and
-Windows and Linux are compile-verified only. See
+The packages are unsigned: the macOS DMG is ad-hoc signed and not notarized,
+Gatekeeper therefore blocks the first launch (see below), and the Linux packages
+carry no distributor signature. Windows packages are not published yet because
+the desktop test suite does not pass on Windows. See
 [technical-debt.md](technical-debt.md) (`WIN-2`).
 
 Recorded history is stored locally and grows with use: the database holds
