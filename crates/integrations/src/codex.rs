@@ -695,6 +695,10 @@ mod tests {
     /// A tool can report the same directory under a different spelling. On macOS
     /// `/tmp/x` and `/private/tmp/x` are one directory, so a plain string prefix
     /// made the adapter ignore a real session.
+    ///
+    /// Unix only: creating the symlink and the `/private` spelling are POSIX
+    /// behaviours; Windows has no equivalent path aliasing to verify here.
+    #[cfg(unix)]
     #[test]
     fn a_symbolic_link_spelling_of_the_root_still_matches() {
         let temp = tempfile::tempdir().expect("temp");
