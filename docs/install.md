@@ -21,8 +21,8 @@ Pick the package for your platform from
 | --- | --- | --- |
 | macOS Apple Silicon (arm64) | `AgentUndo_<version>_aarch64.dmg` | Runtime-verified |
 | macOS Intel (x64) | `AgentUndo_<version>_macos_x86_64.dmg` | Build + tests verified, runtime-unverified |
-| Linux x64 | `AgentUndo_<version>_linux_x86_64.deb` / `.AppImage` | Build + tests verified, runtime-unverified |
-| Linux ARM64 | `AgentUndo_<version>_linux_aarch64.deb` / `.AppImage` | Build + tests verified, runtime-unverified |
+| Linux x64 | `AgentUndo_<version>_linux_x86_64.deb` / `.AppImage` | Build + tests verified; AppImage launch smoke passed (headless Xvfb) |
+| Linux ARM64 | `AgentUndo_<version>_linux_aarch64.deb` / `.AppImage` | Build + tests verified; AppImage launch smoke passed (headless Xvfb) |
 | Windows x64 / ARM64 | Not published yet | Desktop tests do not pass on Windows; a patch release is required |
 
 Every package has a matching `.sha256` asset; verify it before installing:
@@ -39,7 +39,7 @@ build.
 | Requirement | Value |
 | --- | --- |
 | Operating system | macOS 12 (Monterey) or later on macOS; a recent 64-bit Linux distribution on Linux |
-| Processor | Apple Silicon (arm64) is the only runtime-verified configuration; Intel macOS, Linux x64 and Linux ARM64 are build- and test-verified, runtime-unverified |
+| Processor | Apple Silicon (arm64) is the only runtime-verified configuration; Intel macOS is build- and test-verified; Linux x64 and ARM64 are build- and test-verified and their AppImage passed a headless launch smoke |
 | Disk space | About 8 MB to download, about 25 MB installed, plus space for recorded history |
 | Network | Not required for recording, standards or recovery |
 

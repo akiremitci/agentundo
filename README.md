@@ -77,10 +77,11 @@ workflow; only macOS on Apple Silicon has been executed end to end.
 | Windows x64 / ARM64 | — | Not published: the desktop test suite does not yet pass on Windows, so a patch release is required |
 
 The Windows build compiles, but several desktop recovery/improvement tests fail
-on Windows, so no Windows package is published. "Build + tests verified" means
-the Rust and UI test suites passed on that runner; the GUI itself was not
-launched on the hosted runners. See
-[docs/technical-debt.md](docs/technical-debt.md).
+on Windows, so no Windows package is published. On Linux the AppImage was also
+launched headlessly under Xvfb and stayed alive, so the launch smoke passed
+there; the GUI was not exercised interactively and the recovery engine was not
+run through it. On macOS Intel the DMG was built and tested but not launched.
+See [docs/technical-debt.md](docs/technical-debt.md).
 
 ## Screenshots
 
