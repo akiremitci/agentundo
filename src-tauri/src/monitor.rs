@@ -648,6 +648,9 @@ mod tests {
         assert_eq!(agents, vec![None, None]);
     }
 
+    /// Unix-only: symlink creation needs a platform primitive Windows lacks
+    /// without developer mode, so the batch guard cannot be exercised there.
+    #[cfg(unix)]
     #[test]
     fn a_symlink_inside_a_batch_aborts_the_batch_without_recording() {
         use agentundo_storage::DataPaths;
@@ -658,28 +661,25 @@ mod tests {
         let root = temp.path().join("project");
         fs::create_dir(&root).expect("creates project");
 
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink(&outside, root.join("link.txt")).expect("creates link");
+        std::os::unix::fs::symlink(&outside, root.join("link.txt")).expect("creates link");
 
-            let paths = DataPaths::from_root(temp.path().join("data")).expect("valid paths");
-            let storage = Storage::open(paths).expect("opens storage");
-            let project = storage
-                .projects()
-                .register(&root, None)
-                .expect("registers project");
-            let mut relatives = BTreeSet::new();
-            relatives.insert(PathBuf::from("link.txt"));
+        let paths = DataPaths::from_root(temp.path().join("data")).expect("valid paths");
+        let storage = Storage::open(paths).expect("opens storage");
+        let project = storage
+            .projects()
+            .register(&root, None)
+            .expect("registers project");
+        let mut relatives = BTreeSet::new();
+        relatives.insert(PathBuf::from("link.txt"));
 
-            let error = record_project_batch(&storage, &root, project.id, &relatives)
-                .expect_err("must reject the link");
-            assert!(error.contains("symbolic link"), "{error}");
-            assert!(storage
-                .changes()
-                .change_sets_for_project(project.id, 10)
-                .expect("lists")
-                .is_empty());
-        }
+        let error = record_project_batch(&storage, &root, project.id, &relatives)
+            .expect_err("must reject the link");
+        assert!(error.contains("symbolic link"), "{error}");
+        assert!(storage
+            .changes()
+            .change_sets_for_project(project.id, 10)
+            .expect("lists")
+            .is_empty());
     }
 
     #[test]

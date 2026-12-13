@@ -310,6 +310,9 @@ mod tests {
         assert!(!same_tracked_state(&None, &after));
     }
 
+    /// Unix-only: symlink creation needs a platform primitive Windows lacks
+    /// without developer mode, so the case cannot run there.
+    #[cfg(unix)]
     #[test]
     fn a_symlink_leaf_is_rejected() {
         let temp = tempfile::tempdir().expect("temp dir");
@@ -318,14 +321,10 @@ mod tests {
         let root = temp.path().join("project");
         fs::create_dir(&root).expect("creates");
         let link = root.join("link.txt");
-        #[cfg(unix)]
         std::os::unix::fs::symlink(&outside, &link).expect("creates link");
 
-        #[cfg(unix)]
-        {
-            let error = read_observed(&root, Path::new("link.txt")).expect_err("must reject");
-            assert!(error.to_string().contains("symbolic link"), "{error}");
-        }
+        let error = read_observed(&root, Path::new("link.txt")).expect_err("must reject");
+        assert!(error.to_string().contains("symbolic link"), "{error}");
     }
 
     #[test]

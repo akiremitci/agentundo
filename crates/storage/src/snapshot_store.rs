@@ -918,18 +918,17 @@ mod tests {
         assert_eq!(mode, 0o700);
     }
 
+    /// Unix-only: the read-only bits it asserts do not exist on Windows.
+    #[cfg(unix)]
     #[test]
     fn blobs_are_read_only_on_unix() {
         let (_temp, store) = blob_store();
         store.store_bytes(b"immutable").expect("stores");
 
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let blob = stored_files(&store).pop().expect("blob");
-            let mode = fs::metadata(blob).expect("metadata").permissions().mode();
-            assert_eq!(mode & 0o777, 0o444);
-        }
+        use std::os::unix::fs::PermissionsExt;
+        let blob = stored_files(&store).pop().expect("blob");
+        let mode = fs::metadata(blob).expect("metadata").permissions().mode();
+        assert_eq!(mode & 0o777, 0o444);
     }
 
     #[test]
