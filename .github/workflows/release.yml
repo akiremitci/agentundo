@@ -154,7 +154,7 @@ jobs:
       # Rust tests, including the platform-specific filesystem and
       # Undo/Redo safety tests guarded by cfg(unix)/cfg(windows).
       - name: Rust tests
-        run: cargo test --workspace --target ${{ matrix.target }}
+        run: cargo test --workspace --no-fail-fast --target ${{ matrix.target }}
 
       - name: UI typecheck
         run: npm --prefix ui run typecheck
@@ -241,7 +241,7 @@ jobs:
             echo "## ${{ matrix.name }}"
             echo ""
             echo "- Build: success"
-            echo "- Rust tests: passed (\`cargo test --workspace\`)"
+            echo "- Rust tests: passed (\`cargo test --workspace --no-fail-fast\`)"
             echo "- UI tests: passed (vitest)"
             echo "- Runtime launch smoke: ${{ runner.os == 'Linux' && 'attempted under xvfb (see step)' || 'not launched (headless runner)' }}"
             echo "- Signing: ad-hoc / unsigned (no paid certificate)"

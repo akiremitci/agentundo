@@ -979,8 +979,13 @@ mod tests {
         let empty = register_for(&storage, "   ", None).expect_err("empty path");
         assert!(empty.contains("project folder is required"), "{empty}");
 
-        let missing =
-            register_for(&storage, "/does/not/exist/agentundo", None).expect_err("missing path");
+        // An absolute path that does not exist. It is derived from the fixture
+        // root instead of a hard-coded POSIX path, because `/does/not/exist` is
+        // not an absolute path on Windows and would be rejected for the wrong
+        // reason before the existence check runs.
+        let missing_path = PathBuf::from(&root).join("does-not-exist");
+        let missing = register_for(&storage, missing_path.to_str().expect("utf-8"), None)
+            .expect_err("missing path");
         assert!(missing.contains("does not exist"), "{missing}");
 
         let file = PathBuf::from(&root).join("README.md");
@@ -1027,11 +1032,26 @@ mod tests {
         assert!(json.get("project_id").is_none());
     }
 
+    /// Returns an absolute path for the demo project used by the serialisation
+    /// tests.
+    ///
+    /// The path must be absolute on the host: `Project::new` refuses a relative
+    /// root, and `/work/demo` is *not* absolute on Windows, where an absolute
+    /// path also needs a drive prefix. The value is only serialised, never
+    /// touched on disk.
+    fn demo_root() -> PathBuf {
+        if cfg!(windows) {
+            PathBuf::from(r"C:\work\demo")
+        } else {
+            PathBuf::from("/work/demo")
+        }
+    }
+
     fn project() -> Project {
         Project::new(
             ProjectId::new(7).expect("positive id"),
             ProjectName::new("demo").expect("valid name"),
-            PathBuf::from("/work/demo"),
+            demo_root(),
             Timestamp::from_millis(1_000).expect("valid timestamp"),
         )
         .expect("absolute root")
@@ -1039,11 +1059,12 @@ mod tests {
 
     #[test]
     fn project_summaries_use_the_frontend_field_names() {
+        let root = demo_root();
         let json = serde_json::to_value(ProjectSummary::from(&project())).expect("serialises");
 
         assert_eq!(json["id"], 7);
         assert_eq!(json["name"], "demo");
-        assert_eq!(json["root"], "/work/demo");
+        assert_eq!(json["root"], root.to_string_lossy().as_ref());
         assert_eq!(json["createdAt"], "1970-01-01T00:00:01.000Z");
         assert_eq!(json["updatedAt"], "1970-01-01T00:00:01.000Z");
         assert!(json.get("created_at").is_none());

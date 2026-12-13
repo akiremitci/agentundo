@@ -67,7 +67,10 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Test
-        run: cargo test --workspace
+        # `--no-fail-fast` keeps the whole workspace running after the
+        # first failing test target, so one red crate cannot hide the
+        # result of the others.
+        run: cargo test --workspace --no-fail-fast
 
   ui:
     name: UI (${{ matrix.os }})
