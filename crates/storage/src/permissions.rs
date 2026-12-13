@@ -7,9 +7,9 @@
 
 use std::path::Path;
 
-use crate::error::StorageResult;
 #[cfg(unix)]
 use crate::error::StorageError;
+use crate::error::StorageResult;
 
 /// Restricts a file or directory to the given Unix mode.
 ///
