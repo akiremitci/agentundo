@@ -357,6 +357,30 @@ pub(crate) fn directory_within(cwd: &str, root: &Path) -> bool {
     }
 }
 
+/// Returns `value` as an escaped JSON string literal, quotes included.
+///
+/// Test fixtures embed filesystem paths in transcript and database rows. A
+/// Windows path contains backslashes, which are escape characters inside JSON,
+/// so a line built with `format!` and a raw path was not parseable and every
+/// Windows fixture test observed no event at all.
+#[cfg(test)]
+pub(crate) fn json_literal(value: &str) -> String {
+    serde_json::to_string(value).expect("a string is always serializable")
+}
+
+/// Returns an absolute path for `base` spelled for the host running the test.
+///
+/// A literal POSIX path is not absolute on Windows and a drive path is not
+/// absolute on Unix, so a fixture cannot hard-code one spelling.
+#[cfg(test)]
+pub(crate) fn host_absolute(base: &str) -> PathBuf {
+    if cfg!(windows) {
+        PathBuf::from(format!("C:\\{}", base.replace('/', "\\")))
+    } else {
+        PathBuf::from(format!("/{base}"))
+    }
+}
+
 /// Converts an absolute or relative reported path into a project-relative one.
 ///
 /// Returns `None` for a path outside the project or one containing `..`, so an

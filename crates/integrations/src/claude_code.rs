@@ -501,12 +501,15 @@ mod tests {
         let root = temp.path().join("project");
         std::fs::create_dir(&root).expect("project");
         let file = temp.path().join("session.jsonl");
+        let user = serde_json::json!({
+            "type": "user",
+            "sessionId": "s1",
+            "cwd": root.to_string_lossy(),
+        });
         std::fs::write(
             &file,
             format!(
-                "{{\"type\":\"queue-operation\",\"operation\":\"enqueue\",\"timestamp\":\"2026-10-16T16:20:40.631Z\"}}\n\
-{{\"type\":\"user\",\"sessionId\":\"s1\",\"cwd\":\"{}\"}}\n",
-                root.to_string_lossy()
+                "{{\"type\":\"queue-operation\",\"operation\":\"enqueue\",\"timestamp\":\"2026-10-16T16:20:40.631Z\"}}\n{user}\n"
             ),
         )
         .expect("writes");
@@ -534,14 +537,12 @@ mod tests {
         let root = temp.path().join("project");
         std::fs::create_dir(&root).expect("project");
         let file = temp.path().join("session.jsonl");
-        std::fs::write(
-            &file,
-            format!(
-                "{{\"type\":\"user\",\"sessionId\":\"s1\",\"cwd\":\"{}\"}}\n",
-                root.to_string_lossy()
-            ),
-        )
-        .expect("writes");
+        let user = serde_json::json!({
+            "type": "user",
+            "sessionId": "s1",
+            "cwd": root.to_string_lossy(),
+        });
+        std::fs::write(&file, format!("{user}\n")).expect("writes");
 
         let now = Timestamp::from_millis(2_000_000_000_000).expect("timestamp");
         let context = PollContext {
@@ -557,17 +558,29 @@ mod tests {
             .iter()
             .all(|event| !matches!(event.kind, AdapterEventKind::ChangesObserved { .. })));
 
-        let line = format!(
-            "{{\"type\":\"assistant\",\"uuid\":\"u1\",\"sessionId\":\"s1\",\"cwd\":\"{}\",\"timestamp\":\"2026-11-25T22:10:22.972Z\",\"message\":{{\"model\":\"claude-4\",\"content\":[{{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"Edit\",\"input\":{{\"file_path\":\"{}/src/a.rs\"}}}}],\"usage\":{{\"input_tokens\":3,\"output_tokens\":2}}}}}}\n",
-            root.to_string_lossy(),
-            root.to_string_lossy()
-        );
+        let line = serde_json::json!({
+            "type": "assistant",
+            "uuid": "u1",
+            "sessionId": "s1",
+            "cwd": root.to_string_lossy(),
+            "timestamp": "2026-11-25T22:10:22.972Z",
+            "message": {
+                "model": "claude-4",
+                "content": [{
+                    "type": "tool_use",
+                    "id": "t1",
+                    "name": "Edit",
+                    "input": {"file_path": root.join("src/a.rs").to_string_lossy()},
+                }],
+                "usage": {"input_tokens": 3, "output_tokens": 2},
+            },
+        });
         use std::io::Write;
         std::fs::OpenOptions::new()
             .append(true)
             .open(&file)
             .expect("opens")
-            .write_all(line.as_bytes())
+            .write_all(format!("{line}\n").as_bytes())
             .expect("appends");
 
         let mut second = Vec::new();

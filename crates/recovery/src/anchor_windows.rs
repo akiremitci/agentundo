@@ -505,17 +505,20 @@ impl Root {
         detect_symlink_ancestors: bool,
         max_file_size: u64,
     ) -> Result<(), RemoveError> {
-        let (ancestors, leaf) =
-            split_relative(relative).map_err(|e| RemoveError::NotRemoved(e.into_io()))?;
+        let (ancestors, leaf) = split_relative(relative)
+            .map_err(|e| delete_failed("cannot resolve the file name", e.into_io()))?;
         let parent = self
             .walk(&ancestors, detect_symlink_ancestors)
-            .map_err(|e| RemoveError::NotRemoved(e.into_io()))?;
-        let parent_identity = identity(&parent).map_err(RemoveError::NotRemoved)?;
+            .map_err(|e| delete_failed("cannot reach the parent directory", e.into_io()))?;
+        let parent_identity =
+            identity(&parent).map_err(|e| delete_failed("cannot identify the parent", e))?;
 
         let fresh = self
             .walk(&ancestors, detect_symlink_ancestors)
-            .map_err(|e| RemoveError::NotRemoved(e.into_io()))?;
-        if identity(&fresh).map_err(RemoveError::NotRemoved)? != parent_identity {
+            .map_err(|e| delete_failed("cannot re-check the parent directory", e.into_io()))?;
+        if identity(&fresh).map_err(|e| delete_failed("cannot identify the parent", e))?
+            != parent_identity
+        {
             return Err(RemoveError::NotRemoved(io::Error::other(format!(
                 "the parent directory of {} changed before deleting",
                 relative.display()
@@ -531,8 +534,9 @@ impl Root {
             FILE_READ_DATA | DELETE | SYNCHRONIZE,
             FILE_OPEN,
         )
-        .map_err(RemoveError::NotRemoved)?;
-        let attributes = attributes(&reader).map_err(RemoveError::NotRemoved)?;
+        .map_err(|e| delete_failed("cannot open the file for deletion", e))?;
+        let attributes =
+            attributes(&reader).map_err(|e| delete_failed("cannot inspect the file", e))?;
         if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
             return Err(RemoveError::NotRemoved(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -545,7 +549,8 @@ impl Root {
                 format!("path is not a regular file: {}", relative.display()),
             )));
         }
-        let bytes = read_capped(&reader, max_file_size).map_err(RemoveError::NotRemoved)?;
+        let bytes = read_capped(&reader, max_file_size)
+            .map_err(|e| delete_failed("cannot read the file", e))?;
         if ContentHash::from_bytes(&bytes) != *expected {
             return Err(RemoveError::NotRemoved(io::Error::other(format!(
                 "the content of {} changed before deleting",
@@ -553,7 +558,7 @@ impl Root {
             ))));
         }
 
-        delete_file(&reader).map_err(RemoveError::NotRemoved)?;
+        delete_file(&reader).map_err(|e| delete_failed("cannot mark the file for deletion", e))?;
         // The disposition only marks the file: the name is unlinked when the
         // last handle closes. The verified handle is therefore closed *before*
         // the re-check, so the fresh open below observes the unlinked name
@@ -970,6 +975,15 @@ fn create_temp_relative(parent: &File, name: &OsStr) -> io::Result<File> {
 }
 
 /// Converts an `NTSTATUS` failure into the corresponding Win32 I/O error.
+/// Names the failing step of an anchored delete.
+///
+/// The Windows error alone is ambiguous (`ERROR_ACCESS_DENIED` covers a sharing
+/// conflict, a read-only file and a protected directory), so the step is carried
+/// with it. The kind is preserved for the callers that classify the error.
+fn delete_failed(step: &str, source: io::Error) -> RemoveError {
+    RemoveError::NotRemoved(io::Error::new(source.kind(), format!("{step}: {source}")))
+}
+
 fn nt_error(status: NTSTATUS) -> io::Error {
     let code = unsafe { RtlNtStatusToDosError(status) };
     io::Error::from_raw_os_error(i32::try_from(code).unwrap_or_default())

@@ -609,9 +609,20 @@ mod tests {
 
     #[test]
     fn patch_paths_are_project_relative() {
-        let patch = "*** Begin Patch\n*** Update File: /work/project/src/a.rs\n*** Add File: /work/project/src/b.rs\n*** Delete File: /etc/passwd\n*** End Patch";
+        let root = crate::host_absolute("work/project");
+        let outside = crate::host_absolute("etc/passwd");
+        let patch = format!(
+            "*** Begin Patch\n\
+             *** Update File: {}/src/a.rs\n\
+             *** Add File: {}/src/b.rs\n\
+             *** Delete File: {}\n\
+             *** End Patch",
+            root.display(),
+            root.display(),
+            outside.display()
+        );
         assert_eq!(
-            patch_paths(patch, Path::new("/work/project")),
+            patch_paths(&patch, &root),
             vec![PathBuf::from("src/a.rs"), PathBuf::from("src/b.rs")]
         );
     }
@@ -645,14 +656,11 @@ mod tests {
         let root = temp.path().join("project");
         std::fs::create_dir(&root).expect("project");
         let file = temp.path().join("rollout-1.jsonl");
-        std::fs::write(
-            &file,
-            format!(
-                "{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"s1\",\"cwd\":\"{}\",\"cli_version\":\"1.0\"}}}}\n",
-                root.to_string_lossy()
-            ),
-        )
-        .expect("writes");
+        let session = serde_json::json!({
+            "type": "session_meta",
+            "payload": {"id": "s1", "cwd": root.to_string_lossy(), "cli_version": "1.0"},
+        });
+        std::fs::write(&file, format!("{session}\n")).expect("writes");
 
         let now = Timestamp::from_millis(2_000_000_000_000).expect("timestamp");
         let context = PollContext {
@@ -668,16 +676,26 @@ mod tests {
             .iter()
             .all(|event| !matches!(event.kind, AdapterEventKind::ChangesObserved { .. })));
 
-        let line = format!(
-            "{{\"timestamp\":\"2026-11-25T22:10:22.972Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"custom_tool_call\",\"name\":\"apply_patch\",\"call_id\":\"call_1\",\"input\":\"*** Begin Patch\\n*** Update File: {}/src/a.rs\\n*** End Patch\"}}}}\n",
-            root.to_string_lossy()
+        let patch = format!(
+            "*** Begin Patch\n*** Update File: {}\n*** End Patch",
+            root.join("src/a.rs").display()
         );
+        let line = serde_json::json!({
+            "timestamp": "2026-11-25T22:10:22.972Z",
+            "type": "response_item",
+            "payload": {
+                "type": "custom_tool_call",
+                "name": "apply_patch",
+                "call_id": "call_1",
+                "input": patch,
+            },
+        });
         use std::io::Write;
         std::fs::OpenOptions::new()
             .append(true)
             .open(&file)
             .expect("opens")
-            .write_all(line.as_bytes())
+            .write_all(format!("{line}\n").as_bytes())
             .expect("appends");
 
         let mut second = Vec::new();
@@ -745,16 +763,23 @@ mod tests {
         let sessions = temp.path().join(".codex/sessions/2026/11/28");
         std::fs::create_dir_all(&sessions).expect("sessions");
         let file = sessions.join("rollout-short.jsonl");
-        let patch = format!(
-            "{{\"type\":\"response_item\",\"payload\":{{\"type\":\"custom_tool_call\",\
-              \"call_id\":\"c1\",\"name\":\"apply_patch\",\
-              \"input\":\"*** Begin Patch\\n*** Update File: {}\\n*** End Patch\"}}}}",
-            root.join("src/lib.rs").to_string_lossy()
-        );
-        let content = format!(
-            "{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"t1\",\"cwd\":\"{}\"}}}}\n{patch}\n",
-            root.to_string_lossy()
-        );
+        let patch = serde_json::json!({
+            "type": "response_item",
+            "payload": {
+                "type": "custom_tool_call",
+                "call_id": "c1",
+                "name": "apply_patch",
+                "input": format!(
+                    "*** Begin Patch\n*** Update File: {}\n*** End Patch",
+                    root.join("src/lib.rs").display()
+                ),
+            },
+        });
+        let session = serde_json::json!({
+            "type": "session_meta",
+            "payload": {"id": "t1", "cwd": root.to_string_lossy()},
+        });
+        let content = format!("{session}\n{patch}\n");
         std::fs::write(&file, content).expect("writes");
 
         let context = PollContext {
@@ -781,10 +806,11 @@ mod tests {
     /// path and the whole run was invisible.
     #[test]
     fn a_patch_inside_a_bridge_script_is_still_read() {
-        let script = "const patch = \"*** Begin Patch\\n*** Update File: /work/project/src/a.rs\\n@@\\n-old\\n+new\\n*** End Patch\";\ntext(await tools.apply_patch(patch));\n";
-        assert_eq!(
-            patch_paths(script, Path::new("/work/project")),
-            vec![PathBuf::from("src/a.rs")]
+        let root = crate::host_absolute("work/project");
+        let script = format!(
+            "const patch = \"*** Begin Patch\\n*** Update File: {}\\n@@\\n-old\\n+new\\n*** End Patch\";\ntext(await tools.apply_patch(patch));\n",
+            root.join("src/a.rs").display()
         );
+        assert_eq!(patch_paths(&script, &root), vec![PathBuf::from("src/a.rs")]);
     }
 }

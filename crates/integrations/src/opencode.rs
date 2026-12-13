@@ -957,18 +957,18 @@ mod tests {
 
     #[test]
     fn absolute_paths_inside_the_root_become_relative() {
+        let root = crate::host_absolute("work/project");
+        let inside = root.join("src/lib.rs");
+        let outside = crate::host_absolute("etc/passwd");
         assert_eq!(
-            normalize_reported_path("/work/project/src/lib.rs", Path::new("/work/project")),
+            normalize_reported_path(&inside.to_string_lossy(), &root),
             Some(PathBuf::from("src/lib.rs"))
         );
         assert_eq!(
-            normalize_reported_path("/etc/passwd", Path::new("/work/project")),
+            normalize_reported_path(&outside.to_string_lossy(), &root),
             None
         );
-        assert_eq!(
-            normalize_reported_path("../outside.rs", Path::new("/work/project")),
-            None
-        );
+        assert_eq!(normalize_reported_path("../outside.rs", &root), None);
     }
 
     #[test]
@@ -1069,14 +1069,16 @@ mod tests {
                  "time":{{"created":{at}}},
                  "content":[
                    {{"type":"tool","id":"call_1","name":"read",
-                     "state":{{"status":"completed","input":{{"path":"{root}/src/read.rs"}}}}}},
+                     "state":{{"status":"completed","input":{{"path":{read}}}}}}},
                    {{"type":"tool","id":"call_2","name":"edit",
-                     "state":{{"status":"completed","input":{{"path":"{root}/src/lib.rs"}}}},
+                     "state":{{"status":"completed","input":{{"path":{edit}}}}},
                      "time":{{"completed":{at}}}}},
                    {{"type":"tool","id":"call_3","name":"batch",
-                     "state":{{"status":"completed","input":{{"path":"{root}/src/ignored.rs"}}}}}}
+                     "state":{{"status":"completed","input":{{"path":{batch}}}}}}}
                  ]}}"#,
-            root = root.to_string_lossy(),
+            read = crate::json_literal(&root.join("src/read.rs").to_string_lossy()),
+            edit = crate::json_literal(&root.join("src/lib.rs").to_string_lossy()),
+            batch = crate::json_literal(&root.join("src/ignored.rs").to_string_lossy()),
             at = at
         );
         {
@@ -1158,8 +1160,8 @@ mod tests {
         );
         let part = format!(
             r#"{{"type":"tool","id":"call_edit","name":"edit",
-                 "state":{{"status":"completed","input":{{"path":"{root}/math.js"}}}}}}"#,
-            root = root.to_string_lossy()
+                 "state":{{"status":"completed","input":{{"path":{root}}}}}}}"#,
+            root = crate::json_literal(&root.join("math.js").to_string_lossy())
         );
         {
             let connection = rusqlite::Connection::open(&database).expect("opens");
@@ -1270,13 +1272,13 @@ mod tests {
         }
         let running = format!(
             r#"{{"type":"tool","id":"call_running","name":"edit",
-                 "state":{{"status":"running","input":{{"path":"{path}"}}}}}}"#,
-            path = path.to_string_lossy()
+                 "state":{{"status":"running","input":{{"path":{path}}}}}}}"#,
+            path = crate::json_literal(&path.to_string_lossy())
         );
         let finished = format!(
             r#"{{"type":"tool","id":"call_running","name":"edit",
-                 "state":{{"status":"completed","input":{{"path":"{path}"}}}}}}"#,
-            path = path.to_string_lossy()
+                 "state":{{"status":"completed","input":{{"path":{path}}}}}}}"#,
+            path = crate::json_literal(&path.to_string_lossy())
         );
         let context = PollContext {
             project: agentundo_core::ProjectId::new(1).expect("project"),
@@ -1438,15 +1440,15 @@ mod tests {
 
     fn completed_shell(root: &Path, created: i64, updated: i64) -> String {
         format!(
-            r#"{{"type":"tool","id":"call_shell","name":"shell","executed":false,"state":{{"status":"completed","input":{{"command":"npm test","timeout":120000,"workdir":"{root}","background":false}},"metadata":{{"exit":0,"truncated":false,"shellID":"sh_1","pid":42,"signal":null}}}},"time":{{"created":{created},"completed":{updated}}}}}"#,
-            root = root.to_string_lossy(),
+            r#"{{"type":"tool","id":"call_shell","name":"shell","executed":false,"state":{{"status":"completed","input":{{"command":"npm test","timeout":120000,"workdir":{root},"background":false}},"metadata":{{"exit":0,"truncated":false,"shellID":"sh_1","pid":42,"signal":null}}}},"time":{{"created":{created},"completed":{updated}}}}}"#,
+            root = crate::json_literal(&root.to_string_lossy()),
         )
     }
 
     fn running_shell(root: &Path) -> String {
         format!(
-            r#"{{"type":"tool","id":"call_shell","name":"shell","executed":false,"state":{{"status":"running","input":{{"command":"npm test","workdir":"{root}"}}}}}}"#,
-            root = root.to_string_lossy(),
+            r#"{{"type":"tool","id":"call_shell","name":"shell","executed":false,"state":{{"status":"running","input":{{"command":"npm test","workdir":{root}}}}}}}"#,
+            root = crate::json_literal(&root.to_string_lossy()),
         )
     }
 
@@ -1528,12 +1530,12 @@ mod tests {
     fn a_read_call_reports_no_operation_window() {
         let (temp, root, database) = shell_database();
         let read = format!(
-            r#"{{"type":"tool","id":"call_read","name":"read","state":{{"status":"completed","input":{{"path":"{root}/src/lib.rs"}}}}}}"#,
-            root = root.to_string_lossy(),
+            r#"{{"type":"tool","id":"call_read","name":"read","state":{{"status":"completed","input":{{"path":{root}}}}}}}"#,
+            root = crate::json_literal(&root.join("src/lib.rs").to_string_lossy()),
         );
         let grep = format!(
-            r#"{{"type":"tool","id":"call_grep","name":"grep","state":{{"status":"completed","input":{{"pattern":"main","path":"{root}/src"}}}}}}"#,
-            root = root.to_string_lossy(),
+            r#"{{"type":"tool","id":"call_grep","name":"grep","state":{{"status":"completed","input":{{"pattern":"main","path":{root}}}}}}}"#,
+            root = crate::json_literal(&root.join("src").to_string_lossy()),
         );
         insert_part(&database, 0, SHELL_BASE, SHELL_BASE + 500, &read);
         insert_part(&database, 1, SHELL_BASE + 600, SHELL_BASE + 700, &grep);
@@ -1592,8 +1594,8 @@ mod tests {
     fn a_shell_part_without_an_identifier_keeps_a_unique_dedup_key() {
         let (temp, root, database) = shell_database();
         let shell = format!(
-            r#"{{"type":"tool","name":"shell","state":{{"status":"completed","input":{{"command":"make","workdir":"{root}"}}}}}}"#,
-            root = root.to_string_lossy(),
+            r#"{{"type":"tool","name":"shell","state":{{"status":"completed","input":{{"command":"make","workdir":{root}}}}}}}"#,
+            root = crate::json_literal(&root.to_string_lossy()),
         );
         insert_part(&database, 3, SHELL_BASE, SHELL_BASE + 100, &shell);
 

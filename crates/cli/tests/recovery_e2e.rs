@@ -739,8 +739,15 @@ fn status_reports_a_foreign_stale_lock_file() {
         status.contains("project lock: held by pid 999999 for "),
         "{status}"
     );
+    // Every Unix host can prove the recorded pid is gone. Windows has no
+    // dependency-free liveness probe for a foreign process, so it reports the
+    // lock's age without claiming it is stale and takes it over only once the
+    // stale timeout has passed.
+    #[cfg(unix)]
     assert!(
         status.contains("(stale, will be taken over on the next apply)"),
         "{status}"
     );
+    #[cfg(not(unix))]
+    assert!(status.contains("(state unknown)"), "{status}");
 }
