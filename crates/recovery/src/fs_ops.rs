@@ -269,10 +269,10 @@ impl AtomicWriteError {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 type BeforeRenameHook = Box<dyn Fn(&Path) -> bool>;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 thread_local! {
     /// Test-only hook called with the staged file's display path immediately
     /// before the pre-publish validation and the rename. Returning `false`
@@ -285,7 +285,7 @@ thread_local! {
 }
 
 /// Runs the installed pre-publish hook, defaulting to "proceed".
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn before_rename_hook(path: &Path) -> bool {
     BEFORE_RENAME_HOOK.with(|slot| match slot.borrow().as_ref() {
         Some(hook) => hook(path),
@@ -294,7 +294,10 @@ pub(crate) fn before_rename_hook(path: &Path) -> bool {
 }
 
 /// Installs or clears the pre-publish hook of the current thread.
-#[cfg(test)]
+///
+/// Unix only: the Windows layer validates the destination through the pinned
+/// parent handle instead, so it has no pre-publish window to instrument.
+#[cfg(all(test, unix))]
 pub(crate) fn set_before_rename_hook(hook: Option<BeforeRenameHook>) {
     BEFORE_RENAME_HOOK.with(|slot| *slot.borrow_mut() = hook);
 }

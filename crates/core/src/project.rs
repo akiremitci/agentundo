@@ -175,6 +175,18 @@ mod tests {
         assert!(ProjectName::derive_from_path(Path::new("/")).is_err());
     }
 
+    /// Returns a path that is absolute for the host running the test.
+    ///
+    /// A literal POSIX path is not absolute on Windows and a drive path is not
+    /// absolute on Unix, so the fixture cannot hard-code one spelling.
+    fn absolute_root() -> PathBuf {
+        if cfg!(windows) {
+            PathBuf::from(r"C:\work\demo")
+        } else {
+            PathBuf::from("/work/demo")
+        }
+    }
+
     #[test]
     fn projects_require_absolute_roots() {
         let id = ProjectId::new(1).unwrap();
@@ -186,7 +198,7 @@ mod tests {
             Timestamp::EPOCH
         )
         .is_err());
-        assert!(Project::new(id, name, PathBuf::from("/work/demo"), Timestamp::EPOCH).is_ok());
+        assert!(Project::new(id, name, absolute_root(), Timestamp::EPOCH).is_ok());
     }
 
     #[test]
@@ -194,7 +206,7 @@ mod tests {
         let project = Project::new(
             ProjectId::new(1).unwrap(),
             ProjectName::new("demo").unwrap(),
-            PathBuf::from("/work/demo"),
+            absolute_root(),
             Timestamp::from_millis(1_000).unwrap(),
         )
         .unwrap();

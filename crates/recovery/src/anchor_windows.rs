@@ -27,9 +27,12 @@
 //! - the destination is validated through a relative open of the same pinned
 //!   parent handle, so the compare-and-swap read reads the file the publish would
 //!   replace instead of a path that may have been retargeted;
-//! - publishing uses `SetFileInformationByHandle(FileRenameInfo)` with the
+//! - publishing uses `NtSetInformationFile(FileRenameInformation)` with the
 //!   pinned parent handle as `RootDirectory`, so the rename is relative to the
-//!   validated directory handle and not to the path;
+//!   validated directory handle and not to the path. The Win32 wrapper
+//!   `SetFileInformationByHandle(FileRenameInfo)` cannot be used: it rejects a
+//!   non-NULL `RootDirectory` with `ERROR_INVALID_PARAMETER`, which is exactly
+//!   the anchored form this module depends on;
 //! - deleting opens the file through the pinned parent handle with read and
 //!   delete access, verifies its content through that handle, sets
 //!   `FileDispositionInfo` on the *same* handle — so the verified file and the
@@ -104,7 +107,7 @@ use windows_sys::Win32::Foundation::{
     RtlNtStatusToDosError, GENERIC_READ, GENERIC_WRITE, HANDLE, NTSTATUS, UNICODE_STRING,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    FileDispositionInfo, FileRenameInfo, GetFileInformationByHandle, SetFileInformationByHandle,
+    FileDispositionInfo, GetFileInformationByHandle, SetFileInformationByHandle,
     BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_DATA, FILE_RENAME_INFO, FILE_SHARE_DELETE,
@@ -133,6 +136,8 @@ const FILE_NON_DIRECTORY_FILE: u32 = 0x40;
 const FILE_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 /// `FILE_SYNCHRONOUS_IO_NONALERT`: synchronous handle, required by `std::fs`.
 const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x20;
+/// `FileRenameInformation`: the `NtSetInformationFile` class for a rename.
+const FILE_RENAME_INFORMATION: u32 = 10;
 
 /// Minimal `OBJECT_ATTRIBUTES` for a single relative `NtCreateFile` call.
 ///
@@ -167,6 +172,18 @@ extern "system" {
         create_options: u32,
         ea_buffer: *const c_void,
         ea_length: u32,
+    ) -> NTSTATUS;
+
+    /// Sets file information relative to an open handle.
+    ///
+    /// Declared here for the same reason as [`NtCreateFile`]: the rename needs
+    /// the native class, which the `windows-sys` bindings do not expose.
+    fn NtSetInformationFile(
+        file_handle: HANDLE,
+        io_status_block: *mut IO_STATUS_BLOCK,
+        file_information: *const c_void,
+        length: u32,
+        file_information_class: u32,
     ) -> NTSTATUS;
 }
 
@@ -385,6 +402,9 @@ impl Root {
         };
         // Display-only path used by the test hooks; no operation ever resolves it.
         #[cfg(test)]
+        // Only the POSIX test hook needs the staged file's path; every other
+        // step works through the handle, so the path is not built on Windows.
+        #[cfg(all(test, unix))]
         let temp_path = self.full(&ancestors, OsStr::new(&temp_name));
 
         (&file)
@@ -416,7 +436,10 @@ impl Root {
             )));
         }
 
-        #[cfg(test)]
+        // The pre-publish hook exists for the POSIX tests that inspect the
+        // staged bits right before the rename; the Windows tests exercise the
+        // same window through the destination validation below.
+        #[cfg(all(test, unix))]
         if !fs_ops::before_rename_hook(&temp_path) {
             return Err(AtomicWriteError::NotPublished(io::Error::other(
                 "the rename was aborted by the test hook",
@@ -999,6 +1022,11 @@ fn open_leaf(path: &Path) -> io::Result<File> {
 }
 
 /// Renames `file` to `leaf` inside the pinned `parent` directory handle.
+///
+/// The rename goes through `NtSetInformationFile` because the Win32 wrapper
+/// rejects a non-NULL `RootDirectory` with `ERROR_INVALID_PARAMETER`; the native
+/// class accepts the same structure and keeps the rename pinned to the verified
+/// parent instead of resolving a path again.
 fn rename_into(file: &File, parent: &File, leaf: &OsStr) -> io::Result<()> {
     let name: Vec<u16> = leaf.encode_wide().collect();
     if name.is_empty() {
@@ -1022,14 +1050,16 @@ fn rename_into(file: &File, parent: &File, leaf: &OsStr) -> io::Result<()> {
         (*info).FileNameLength = u32::try_from(name_bytes)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "file name is too long"))?;
         std::ptr::copy_nonoverlapping(name.as_ptr(), (*info).FileName.as_mut_ptr(), name.len());
-        let ok = SetFileInformationByHandle(
+        let mut status_block: IO_STATUS_BLOCK = std::mem::zeroed();
+        let status = NtSetInformationFile(
             file.as_raw_handle() as HANDLE,
-            FileRenameInfo,
+            &mut status_block,
             buffer.as_ptr() as *const core::ffi::c_void,
             size_u32,
+            FILE_RENAME_INFORMATION,
         );
-        if ok == 0 {
-            return Err(io::Error::last_os_error());
+        if status < 0 {
+            return Err(nt_error(status));
         }
     }
     Ok(())
@@ -1088,7 +1118,9 @@ mod tests {
 
     use super::*;
     use crate::anchor::AnchoredRoot;
-    use crate::fs_ops::{set_after_rename_hook, set_before_rename_hook, set_root_verify_hook};
+    #[cfg(unix)]
+    use crate::fs_ops::set_before_rename_hook;
+    use crate::fs_ops::{set_after_rename_hook, set_root_verify_hook};
 
     /// Size limit used by the tests; every test file is far below it.
     const TEST_LIMIT: u64 = 10 * 1024 * 1024;
@@ -1120,193 +1152,64 @@ mod tests {
         );
     }
 
-    /// TEMPORARY DIAGNOSTIC: exercises the handle-relative NT primitives with
-    /// every flag combination the production code uses and reports the raw NT
-    /// status of each. It always fails so the report reaches the CI log.
+    /// The handle-relative primitives the anchored layer relies on work on the
+    /// host filesystem, in the order a publish uses them.
+    ///
+    /// Regression: the Windows layer shipped without a successful round trip.
+    /// Every earlier test refused the operation, so a broken publish (wrong
+    /// access mask for `FlushFileBuffers`, unsupported native argument) was
+    /// invisible until the desktop suite ran on a Windows host.
     #[test]
-    fn windows_primitive_capability_probe() {
-        use std::fmt::Write as _;
-
-        const FILE_WRITE_DATA: u32 = 0x0000_0002;
-        const FILE_LIST_DIRECTORY: u32 = 0x0000_0001;
-        const FILE_TRAVERSE: u32 = 0x0000_0020;
-        const FILE_READ_ATTRIBUTES: u32 = 0x0000_0080;
-
-        fn attempt(
-            report: &mut String,
-            label: &str,
-            parent: &File,
-            name: &OsStr,
-            access: u32,
-            disposition: u32,
-            options: u32,
-        ) -> Option<File> {
-            use std::fmt::Write as _;
-            let mut encoded: Vec<u16> = name.encode_wide().collect();
-            let byte_length = u16::try_from(encoded.len() * 2).expect("short name");
-            let object_name = UNICODE_STRING {
-                Length: byte_length,
-                MaximumLength: byte_length,
-                Buffer: encoded.as_mut_ptr(),
-            };
-            let attributes = ObjectAttributes {
-                length: size_of::<ObjectAttributes>() as u32,
-                root_directory: parent.as_raw_handle() as HANDLE,
-                object_name: &object_name,
-                attributes: OBJ_CASE_INSENSITIVE,
-                security_descriptor: std::ptr::null(),
-                security_quality_of_service: std::ptr::null(),
-            };
-            let mut handle: HANDLE = std::ptr::null_mut();
-            let mut block: IO_STATUS_BLOCK = unsafe { std::mem::zeroed() };
-            let status = unsafe {
-                NtCreateFile(
-                    &mut handle,
-                    access,
-                    &attributes,
-                    &mut block,
-                    std::ptr::null(),
-                    FILE_ATTRIBUTE_NORMAL,
-                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                    disposition,
-                    options,
-                    std::ptr::null(),
-                    0,
-                )
-            };
-            if status < 0 {
-                let dos = unsafe { RtlNtStatusToDosError(status) };
-                writeln!(
-                    report,
-                    "FAIL {label:<46} nt=0x{:08X} dos={dos}",
-                    status as u32
-                )
-                .unwrap();
-                None
-            } else {
-                writeln!(report, "ok   {label}").unwrap();
-                Some(unsafe { File::from_raw_handle(handle) })
-            }
-        }
-
+    fn the_handle_relative_primitives_publish_and_delete() {
         let temp = tempfile::tempdir().expect("temp dir");
         let dir = temp.path().join("dir");
-        fs::create_dir(&dir).expect("dir");
-        fs::write(dir.join("app.txt"), b"content").expect("writes");
+        fs::create_dir(&dir).expect("creates the directory");
+        fs::write(dir.join("app.txt"), b"content").expect("writes the destination");
 
-        let mut report = String::new();
-        let parent = open_directory(&dir).expect("open_directory");
+        let parent = open_directory(&dir).expect("opens the directory");
 
-        let read = FILE_READ_DATA | SYNCHRONIZE;
-        let nondir = FILE_NON_DIRECTORY_FILE;
-        let reparse = FILE_OPEN_REPARSE_POINT;
-        let sync = FILE_SYNCHRONOUS_IO_NONALERT;
+        // Reading through the pinned handle observes the destination content.
+        let mut reader = open_relative(&parent, OsStr::new("app.txt"), FILE_READ_DATA, FILE_OPEN)
+            .expect("reads a file relative to the pinned handle");
+        let mut content = Vec::new();
+        reader
+            .read_to_end(&mut content)
+            .expect("reads the destination");
+        assert_eq!(content, b"content");
+        drop(reader);
 
-        attempt(
-            &mut report,
-            "read FILE_READ_DATA|SYNCHRONIZE all flags",
+        // A staged file is created, written and flushed through its handle.
+        let mut staged = create_temp_relative(&parent, OsStr::new("staged.tmp"))
+            .expect("creates the staged file relative to the pinned handle");
+        staged
+            .write_all(b"published")
+            .expect("writes the staged bytes");
+        staged.sync_all().expect("flushes the staged bytes");
+
+        // The staged file is published by a rename inside the pinned directory.
+        rename_into(&staged, &parent, OsStr::new("app.txt"))
+            .expect("publishes the staged file through the pinned handle");
+        assert_eq!(
+            fs::read(dir.join("app.txt")).expect("reads the published file"),
+            b"published".to_vec(),
+            "the rename must publish the staged bytes"
+        );
+        assert!(!dir.join("staged.tmp").exists(), "the staged name is gone");
+
+        // Deleting verifies and unlinks the same object through one handle.
+        let handle = open_relative(
             &parent,
             OsStr::new("app.txt"),
-            read,
+            FILE_READ_DATA | DELETE,
             FILE_OPEN,
-            nondir | reparse | sync,
+        )
+        .expect("opens the file for deletion");
+        delete_file(&handle).expect("marks the file for deletion");
+        drop(handle);
+        assert!(
+            !dir.join("app.txt").exists(),
+            "the name must be gone once its handle closed"
         );
-        attempt(
-            &mut report,
-            "read without FILE_SYNCHRONOUS_IO_NONALERT",
-            &parent,
-            OsStr::new("app.txt"),
-            read,
-            FILE_OPEN,
-            nondir | reparse,
-        );
-        attempt(
-            &mut report,
-            "read without FILE_NON_DIRECTORY_FILE",
-            &parent,
-            OsStr::new("app.txt"),
-            read,
-            FILE_OPEN,
-            reparse | sync,
-        );
-        attempt(
-            &mut report,
-            "read without FILE_OPEN_REPARSE_POINT",
-            &parent,
-            OsStr::new("app.txt"),
-            read,
-            FILE_OPEN,
-            nondir | sync,
-        );
-        attempt(
-            &mut report,
-            "read without create options",
-            &parent,
-            OsStr::new("app.txt"),
-            read,
-            FILE_OPEN,
-            0,
-        );
-        attempt(
-            &mut report,
-            "read through a FILE_TRAVERSE parent",
-            &OpenOptions::new()
-                .access_mode(
-                    FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-                )
-                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
-                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-                .open(&dir)
-                .expect("opens the parent for traversal"),
-            OsStr::new("app.txt"),
-            read,
-            FILE_OPEN,
-            nondir | reparse | sync,
-        );
-
-        if let Some(mut created) = attempt(
-            &mut report,
-            "create GENERIC_READ|GENERIC_WRITE|DELETE|SYNCHRONIZE",
-            &parent,
-            OsStr::new("created.txt"),
-            GENERIC_READ | GENERIC_WRITE | DELETE | SYNCHRONIZE,
-            FILE_CREATE,
-            nondir | reparse | sync,
-        ) {
-            let written = created.write_all(b"written");
-            writeln!(report, "write on the created handle: {written:?}").unwrap();
-            let flushed = created.sync_all();
-            writeln!(report, "sync_all on the created handle: {flushed:?}").unwrap();
-            let renamed = rename_into(&created, &parent, OsStr::new("renamed.txt"));
-            writeln!(report, "rename_into from the created handle: {renamed:?}").unwrap();
-        }
-        attempt(
-            &mut report,
-            "create FILE_READ_DATA|FILE_WRITE_DATA|DELETE|SYNCHRONIZE",
-            &parent,
-            OsStr::new("data.txt"),
-            FILE_READ_DATA | FILE_WRITE_DATA | DELETE | SYNCHRONIZE,
-            FILE_CREATE,
-            nondir | reparse | sync,
-        );
-
-        let del = dir.join("del.txt");
-        fs::write(&del, b"delete me").expect("writes the delete fixture");
-        if let Some(handle) = attempt(
-            &mut report,
-            "delete open",
-            &parent,
-            OsStr::new("del.txt"),
-            FILE_READ_DATA | DELETE | SYNCHRONIZE,
-            FILE_OPEN,
-            nondir | reparse | sync,
-        ) {
-            let removed = delete_file(&handle);
-            writeln!(report, "delete_file: {removed:?}").unwrap();
-            drop(handle);
-        }
-
-        panic!("primitive capability report:\n{report}");
     }
 
     /// Lists the staged temporary file names present in `directory`.
@@ -1323,6 +1226,13 @@ mod tests {
 
     /// The pinned parent is renamed away and replaced by a junction after the
     /// staged bytes were written and before the pre-publish validation.
+    ///
+    /// Unix only: Windows refuses to rename a directory while a handle beneath
+    /// it is open (`ERROR_ACCESS_DENIED`), so the precondition cannot be built
+    /// there. The same protection is still covered on Windows by
+    /// `a_root_replaced_by_a_junction_is_refused_before_writing` (the root name
+    /// is retargeted and refused) and by every handle-relative primitive test.
+    #[cfg(unix)]
     #[test]
     fn a_parent_replaced_by_a_junction_mid_operation_is_refused() {
         let temp = tempfile::tempdir().expect("temp dir");
@@ -1439,14 +1349,32 @@ mod tests {
         // Retarget the parent's name after the handle was pinned. The handle
         // still names the original directory object, so the create must land
         // there and never in the junction target.
-        fs::rename(&src, &moved).expect("moves the pinned parent out of the project");
-        create_junction(&src, &decoy);
+        //
+        // Windows refuses to rename a directory while a handle beneath it is
+        // open, so the retarget either succeeds (Unix, and the junction must be
+        // ignored) or is refused by the operating system (Windows, and the name
+        // still points at the pinned directory). A stale handle would land in
+        // neither case in the decoy.
+        let landed = match fs::rename(&src, &moved) {
+            Ok(()) => {
+                create_junction(&src, &decoy);
+                moved.clone()
+            }
+            Err(error) => {
+                assert_eq!(
+                    error.kind(),
+                    io::ErrorKind::PermissionDenied,
+                    "an unexpected reason kept the pinned parent in place: {error}"
+                );
+                src.clone()
+            }
+        };
 
         let staged = create_temp_relative(&parent, OsStr::new("staged.tmp"))
             .expect("creates the staged file relative to the pinned handle");
         drop(staged);
 
-        assert!(moved.join("staged.tmp").exists());
+        assert!(landed.join("staged.tmp").exists());
         assert!(!decoy.join("staged.tmp").exists());
 
         // `FILE_CREATE` is exclusive: an existing staged name is never reused.
