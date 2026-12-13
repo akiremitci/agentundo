@@ -427,7 +427,7 @@ Windows x64 and ARM64 runners, so Windows packages are published.
   test job passed. Windows and Linux packages get a best-effort install/launch
   smoke test on the runner.
 
-## [0.1.0-alpha] - 2026-12-12
+## [0.1.0-alpha] - 2026-12-11
 
 Initial alpha milestone.
 
