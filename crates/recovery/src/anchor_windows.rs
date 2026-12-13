@@ -869,6 +869,13 @@ fn open_relative(
     desired_access: u32,
     create_disposition: u32,
 ) -> io::Result<File> {
+    // The handle is opened with `FILE_SYNCHRONOUS_IO_NONALERT`, and the I/O
+    // manager rejects that option unless the requested access includes
+    // `SYNCHRONIZE` (`STATUS_INVALID_PARAMETER`, reported as
+    // `ERROR_INVALID_PARAMETER`). The requirement belongs to the open itself,
+    // not to a caller, so the bit is added here instead of being repeated at
+    // every call site.
+    let desired_access = desired_access | SYNCHRONIZE;
     let mut encoded: Vec<u16> = name.encode_wide().collect();
     if encoded.is_empty() {
         return Err(io::Error::new(
@@ -1113,134 +1120,199 @@ mod tests {
         );
     }
 
-    /// TEMPORARY DIAGNOSTIC: probes which handle-relative filesystem
-    /// primitives the host Windows filesystem permits, then reports every
-    /// outcome. It always fails so the report reaches the CI log.
+    /// TEMPORARY DIAGNOSTIC: exercises the handle-relative NT primitives with
+    /// every flag combination the production code uses and reports the raw NT
+    /// status of each. It always fails so the report reaches the CI log.
     #[test]
     fn windows_primitive_capability_probe() {
-        use std::fmt::Write as _;
+        const FILE_LIST_DIRECTORY: u32 = 0x0000_0001;
+        const FILE_TRAVERSE: u32 = 0x0000_0020;
+        const FILE_READ_ATTRIBUTES: u32 = 0x0000_0080;
 
-        // `FILE_ADD_FILE` and `FILE_ADD_SUBDIRECTORY`: directory access rights
-        // needed to create a child through a directory handle.
-        const FILE_ADD_FILE: u32 = 0x0002;
-        const FILE_ADD_SUBDIRECTORY: u32 = 0x0004;
+        fn attempt(
+            report: &mut String,
+            label: &str,
+            parent: &File,
+            name: &OsStr,
+            access: u32,
+            disposition: u32,
+            options: u32,
+        ) -> Option<File> {
+            use std::fmt::Write as _;
+            let mut encoded: Vec<u16> = name.encode_wide().collect();
+            let byte_length = u16::try_from(encoded.len() * 2).expect("short name");
+            let object_name = UNICODE_STRING {
+                Length: byte_length,
+                MaximumLength: byte_length,
+                Buffer: encoded.as_mut_ptr(),
+            };
+            let attributes = ObjectAttributes {
+                length: size_of::<ObjectAttributes>() as u32,
+                root_directory: parent.as_raw_handle() as HANDLE,
+                object_name: &object_name,
+                attributes: OBJ_CASE_INSENSITIVE,
+                security_descriptor: std::ptr::null(),
+                security_quality_of_service: std::ptr::null(),
+            };
+            let mut handle: HANDLE = std::ptr::null_mut();
+            let mut block: IO_STATUS_BLOCK = unsafe { std::mem::zeroed() };
+            let status = unsafe {
+                NtCreateFile(
+                    &mut handle,
+                    access,
+                    &attributes,
+                    &mut block,
+                    std::ptr::null(),
+                    FILE_ATTRIBUTE_NORMAL,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    disposition,
+                    options,
+                    std::ptr::null(),
+                    0,
+                )
+            };
+            if status < 0 {
+                let dos = unsafe { RtlNtStatusToDosError(status) };
+                writeln!(
+                    report,
+                    "FAIL {label:<44} nt=0x{:08X} dos={dos}",
+                    status as u32
+                )
+                .unwrap();
+                None
+            } else {
+                writeln!(report, "ok   {label}").unwrap();
+                Some(unsafe { File::from_raw_handle(handle) })
+            }
+        }
 
         let temp = tempfile::tempdir().expect("temp dir");
         let dir = temp.path().join("dir");
         fs::create_dir(&dir).expect("dir");
-        let path = dir.join("app.txt");
-        fs::write(&path, b"content").expect("writes");
+        fs::write(dir.join("app.txt"), b"content").expect("writes");
 
         let mut report = String::new();
-        macro_rules! step {
-            ($name:expr, $result:expr) => {{
-                match $result {
-                    Ok(()) => writeln!(report, "ok   {}", $name).unwrap(),
-                    Err(error) => writeln!(report, "FAIL {} : {error}", $name).unwrap(),
-                }
-            }};
-        }
-
         let parent = match open_directory(&dir) {
-            Ok(parent) => {
-                writeln!(report, "ok   open_directory").unwrap();
-                parent
-            }
+            Ok(parent) => parent,
             Err(error) => panic!("open_directory failed: {error}"),
         };
 
-        step!("open_leaf", open_leaf(&path).map(|_| ()));
-        step!(
-            "relative read",
-            open_relative(&parent, OsStr::new("app.txt"), FILE_READ_DATA, FILE_OPEN).map(|_| ())
+        let read = FILE_READ_DATA | SYNCHRONIZE;
+        let nondir = FILE_NON_DIRECTORY_FILE;
+        let reparse = FILE_OPEN_REPARSE_POINT;
+        let sync = FILE_SYNCHRONOUS_IO_NONALERT;
+
+        attempt(
+            &mut report,
+            "read FILE_READ_DATA|SYNCHRONIZE, all flags",
+            &parent,
+            OsStr::new("app.txt"),
+            read,
+            FILE_OPEN,
+            nondir | reparse | sync,
         );
-        step!(
-            "relative read+delete",
-            open_relative(
-                &parent,
-                OsStr::new("app.txt"),
-                FILE_READ_DATA | DELETE,
-                FILE_OPEN
-            )
-            .map(|_| ())
+        attempt(
+            &mut report,
+            "read, without FILE_SYNCHRONOUS_IO_NONALERT",
+            &parent,
+            OsStr::new("app.txt"),
+            read,
+            FILE_OPEN,
+            nondir | reparse,
         );
-        step!(
-            "relative delete-only",
-            open_relative(&parent, OsStr::new("app.txt"), DELETE, FILE_OPEN).map(|_| ())
+        attempt(
+            &mut report,
+            "read, without FILE_NON_DIRECTORY_FILE",
+            &parent,
+            OsStr::new("app.txt"),
+            read,
+            FILE_OPEN,
+            reparse | sync,
+        );
+        attempt(
+            &mut report,
+            "read, without FILE_OPEN_REPARSE_POINT",
+            &parent,
+            OsStr::new("app.txt"),
+            read,
+            FILE_OPEN,
+            nondir | sync,
+        );
+        attempt(
+            &mut report,
+            "read, no create options at all",
+            &parent,
+            OsStr::new("app.txt"),
+            read,
+            FILE_OPEN,
+            0,
         );
 
-        let created = open_relative(
+        let traversing_parent = OpenOptions::new()
+            .access_mode(FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(&dir)
+            .expect("opens the parent for traversal");
+        attempt(
+            &mut report,
+            "read through a FILE_TRAVERSE parent",
+            &traversing_parent,
+            OsStr::new("app.txt"),
+            read,
+            FILE_OPEN,
+            nondir | reparse | sync,
+        );
+
+        let create_access = GENERIC_READ | GENERIC_WRITE | DELETE | SYNCHRONIZE;
+        let created = attempt(
+            &mut report,
+            "create GENERIC_READ|GENERIC_WRITE|DELETE|SYNCHRONIZE",
             &parent,
             OsStr::new("created.txt"),
-            GENERIC_READ | GENERIC_WRITE | DELETE,
+            create_access,
             FILE_CREATE,
+            nondir | reparse | sync,
         );
-        match &created {
-            Ok(_) => writeln!(report, "ok   relative create").unwrap(),
-            Err(error) => writeln!(report, "FAIL relative create : {error}").unwrap(),
-        }
-        if let Ok(file) = &created {
-            let handle = file.try_clone().expect("clones the handle");
-            step!("write created", (&handle).write_all(b"written"));
-            step!("sync_all created", handle.sync_all());
-            step!("read back created", {
-                let mut buffer = Vec::new();
-                (&handle)
-                    .seek(SeekFrom::Start(0))
-                    .and_then(|_| (&handle).read_to_end(&mut buffer))
-                    .map(|_| ())
-            });
-            step!(
-                "rename_into created",
-                rename_into(&handle, &parent, OsStr::new("renamed.txt"))
-            );
+        let created = match created {
+            Some(file) => file,
+            None => attempt(
+                &mut report,
+                "create FILE_READ_DATA|FILE_WRITE_DATA|DELETE",
+                &parent,
+                OsStr::new("created.txt"),
+                FILE_READ_DATA | FILE_WRITE_DATA | DELETE | SYNCHRONIZE,
+                FILE_CREATE,
+                nondir | reparse | sync,
+            ),
+        };
+        if let Some(file) = created {
+            let mut handle = file;
+            let write = handle.write_all(b"written");
+            writeln!(report, "write on created handle: {write:?}").unwrap();
+            let flushed = handle.sync_all();
+            writeln!(report, "sync_all on created handle: {flushed:?}").unwrap();
+            let renamed = rename_into(&handle, &parent, OsStr::new("renamed.txt"));
+            writeln!(report, "rename_into from created handle: {renamed:?}").unwrap();
+            let kept = handle.try_clone().expect("clones the handle");
+            drop(kept);
         }
 
-        let add_parent = OpenOptions::new()
-            .access_mode(GENERIC_READ | FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY)
-            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(&dir)
-            .expect("opens the parent with add-file access");
-        step!(
-            "relative create with add-file parent",
-            open_relative(
-                &add_parent,
-                OsStr::new("added.txt"),
-                GENERIC_READ | GENERIC_WRITE | DELETE,
-                FILE_CREATE
-            )
-            .map(|_| ())
-        );
-
-        let del_path = dir.join("del.txt");
-        fs::write(&del_path, b"delete me").expect("writes the delete fixture");
-        match open_relative(
+        let del = dir.join("del.txt");
+        fs::write(&del, b"delete me").expect("writes the delete fixture");
+        if let Some(handle) = attempt(
+            &mut report,
+            "delete open",
             &parent,
             OsStr::new("del.txt"),
-            FILE_READ_DATA | DELETE,
+            FILE_READ_DATA | DELETE | SYNCHRONIZE,
             FILE_OPEN,
+            nondir | reparse | sync,
         ) {
-            Ok(handle) => step!("delete_file", delete_file(&handle)),
-            Err(error) => writeln!(report, "FAIL delete open : {error}").unwrap(),
+            let removed = delete_file(&handle);
+            writeln!(report, "delete_file: {removed:?}").unwrap();
+            drop(handle);
         }
-
-        let std_handle = OpenOptions::new()
-            .write(true)
-            .open(&path)
-            .expect("opens with std");
-        step!("std sync_all", std_handle.sync_all());
-
-        let keep_open = OpenOptions::new()
-            .read(true)
-            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
-            .open(&path)
-            .expect("opens the kept handle");
-        step!(
-            "directory rename with open child",
-            fs::rename(&dir, temp.path().join("moved"))
-        );
-        drop(keep_open);
 
         panic!("primitive capability report:\n{report}");
     }
