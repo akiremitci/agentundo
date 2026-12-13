@@ -15,9 +15,12 @@
 //! target, a read-only directory, a hard link, a replaced project root and a
 //! file that is replaced by a symlink between planning and applying.
 
+#[cfg(unix)]
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::path::Path;
+use std::path::PathBuf;
 
 use agentundo_core::{
     ChangeSet, ChangeSetId, FileChange, FileState, OperationId, ProjectId, ProjectRepository,
@@ -88,6 +91,8 @@ impl Harness {
         fs::write(&full, bytes).expect("write file");
     }
 
+    /// Used by the Unix-only cases below.
+    #[cfg(unix)]
     fn read(&self, path: &str) -> Vec<u8> {
         fs::read(self.root.join(path)).expect("read file")
     }
@@ -126,6 +131,8 @@ impl Harness {
             .expect("apply")
     }
 
+    /// Used by the Unix-only cases below.
+    #[cfg(unix)]
     fn history_len(&self) -> usize {
         self.engine
             .history(self.project_id, 100)

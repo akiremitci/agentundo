@@ -13,7 +13,9 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::path::Path;
+use std::path::PathBuf;
 
 use agentundo_core::{
     ChangeSet, ChangeSetId, ContentHash, FileChange, FileState, OperationId, ProjectId,
