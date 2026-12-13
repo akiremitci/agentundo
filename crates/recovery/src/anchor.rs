@@ -219,7 +219,7 @@ pub(crate) enum DeleteVerification {
 /// only because another handle keeps the file open. It cannot be opened for any
 /// access and disappears when that handle closes, so the delete is in effect.
 #[cfg(any(windows, test))]
-const ERROR_DELETE_PENDING: i32 = 303;
+pub(crate) const ERROR_DELETE_PENDING: i32 = 303;
 
 /// Classifies a fresh relative open performed after the disposition was set.
 ///

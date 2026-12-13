@@ -115,7 +115,10 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
-use super::{classify_delete_recheck, DeleteVerification, DestinationState, RemoveError};
+use super::{
+    classify_delete_recheck, DeleteVerification, DestinationState, RemoveError,
+    ERROR_DELETE_PENDING,
+};
 use crate::fs_ops::{self, AtomicWriteError, CurrentContent, InspectError};
 
 /// Upper bound for consecutive opt-out reparse-point resolutions in one walk.
@@ -138,6 +141,8 @@ const FILE_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x20;
 /// `FileRenameInformation`: the `NtSetInformationFile` class for a rename.
 const FILE_RENAME_INFORMATION: u32 = 10;
+/// `STATUS_DELETE_PENDING`: the name is unlinked but another handle holds it.
+const STATUS_DELETE_PENDING: NTSTATUS = 0xC000_0056_u32 as NTSTATUS;
 
 /// Minimal `OBJECT_ATTRIBUTES` for a single relative `NtCreateFile` call.
 ///
@@ -990,6 +995,14 @@ fn delete_failed(step: &str, source: io::Error) -> RemoveError {
 }
 
 fn nt_error(status: NTSTATUS) -> io::Error {
+    // `RtlNtStatusToDosError` folds `STATUS_DELETE_PENDING` into
+    // `ERROR_ACCESS_DENIED`, which erases the one distinction the delete
+    // re-check depends on: a name that is unlinked but still held open is a
+    // completed delete, not a permission problem. The native status is mapped
+    // back to its own Win32 error before any caller can see it.
+    if status == STATUS_DELETE_PENDING {
+        return io::Error::from_raw_os_error(ERROR_DELETE_PENDING);
+    }
     let code = unsafe { RtlNtStatusToDosError(status) };
     io::Error::from_raw_os_error(i32::try_from(code).unwrap_or_default())
 }

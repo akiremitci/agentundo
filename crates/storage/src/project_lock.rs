@@ -503,8 +503,15 @@ fn process_liveness(pid: u32) -> Liveness {
 }
 
 #[cfg(not(unix))]
-fn process_liveness(_pid: u32) -> Liveness {
-    Liveness::Unknown
+fn process_liveness(pid: u32) -> Liveness {
+    // A process can always prove that it is itself running. Windows has no
+    // dependency-free probe for a foreign pid, so those stay unknown and the age
+    // fallback decides.
+    if pid == std::process::id() {
+        Liveness::Alive
+    } else {
+        Liveness::Unknown
+    }
 }
 
 /// Maps the exit code and stderr of `kill -0` onto [`Liveness`].
