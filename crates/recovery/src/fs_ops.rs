@@ -205,9 +205,16 @@ pub(crate) enum AtomicWriteError {
     NotPublished(io::Error),
     /// The rename succeeded but the final permission bits could not be applied:
     /// the destination holds the new content with the private `0o600` bits.
+    ///
+    /// Unix only: Windows has no POSIX bits to apply after the rename.
+    #[cfg(unix)]
     ModeNotApplied(io::Error),
     /// The rename and the final bits succeeded, but fsyncing them failed: the
     /// destination holds the new content and bits, their durability is unknown.
+    ///
+    /// Unix only: Windows flushes the staged handle before the rename and
+    /// cannot fsync a directory.
+    #[cfg(unix)]
     NotDurable(io::Error),
     /// The rename succeeded, but the anchored re-check could not confirm that
     /// the destination still is the file this write renamed into place (it was
@@ -221,9 +228,11 @@ impl std::fmt::Display for AtomicWriteError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::NotPublished(source) => write!(formatter, "{source}"),
+            #[cfg(unix)]
             Self::ModeNotApplied(source) => {
                 write!(formatter, "{source} (the destination was already replaced)")
             }
+            #[cfg(unix)]
             Self::NotDurable(source) => write!(
                 formatter,
                 "{source} (the destination was already replaced and may not be durable)"
@@ -250,10 +259,12 @@ impl AtomicWriteError {
     /// Returns the underlying I/O error.
     pub(crate) fn into_io(self) -> io::Error {
         match self {
-            Self::NotPublished(source)
-            | Self::ModeNotApplied(source)
-            | Self::NotDurable(source)
-            | Self::NotStable(source) => source,
+            Self::NotPublished(source) => source,
+            #[cfg(unix)]
+            Self::ModeNotApplied(source) => source,
+            #[cfg(unix)]
+            Self::NotDurable(source) => source,
+            Self::NotStable(source) => source,
         }
     }
 }

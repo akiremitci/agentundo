@@ -225,11 +225,16 @@ impl WalkError {
     }
 }
 
-/// The canonical project root, held open as a directory handle.
+/// The canonical project root, remembered as a path plus its identity.
+///
+/// Windows does not keep the root directory handle open: every mutating step
+/// re-verifies the canonical path and then works through the pinned *parent*
+/// handle, so a held root handle would add no guarantee the identity
+/// re-verification does not already provide. The handle opened in [`Root::open`]
+/// is only used to read the attributes and the identity.
 pub(crate) struct Root {
     canonical: PathBuf,
-    dir: File,
-    /// Identity of the root handle, recorded when it was opened.
+    /// Identity of the root directory, recorded when it was opened.
     identity: Identity,
 }
 
@@ -249,7 +254,6 @@ impl Root {
         })?;
         Ok(Self {
             canonical,
-            dir,
             identity,
         })
     }
@@ -826,8 +830,6 @@ fn validate_destination(
     max_file_size: u64,
 ) -> io::Result<()> {
     match destination {
-        #[cfg(test)]
-        DestinationState::Unchecked => Ok(()),
         DestinationState::Absent => {
             match open_relative(parent, leaf, FILE_READ_DATA | SYNCHRONIZE, FILE_OPEN) {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -1073,7 +1075,7 @@ mod tests {
 
     use super::*;
     use crate::anchor::AnchoredRoot;
-    use crate::fs_ops::{set_before_rename_hook, set_root_verify_hook};
+    use crate::fs_ops::{set_after_rename_hook, set_before_rename_hook, set_root_verify_hook};
 
     /// Size limit used by the tests; every test file is far below it.
     const TEST_LIMIT: u64 = 10 * 1024 * 1024;
@@ -1313,6 +1315,56 @@ mod tests {
             fs::read(src.join("new.txt")).expect("reads"),
             b"created".to_vec()
         );
+        assert!(temp_entries(&src).is_empty());
+    }
+
+    /// A destination swapped immediately after the publish is reported as a
+    /// *published* failure instead of a success.
+    ///
+    /// The rewritten name is not the staged file any more, so the caller must
+    /// journal the change and roll the batch back; reporting success would hide
+    /// that the new content is gone.
+    #[test]
+    fn a_destination_swapped_after_the_publish_is_not_stable() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let project = temp.path().join("project");
+        let src = project.join("src");
+        fs::create_dir_all(&src).expect("creates the source directory");
+        let path = src.join("app.txt");
+        fs::write(&path, b"before").expect("writes the original content");
+        let moved = temp.path().join("published-away");
+
+        let hook_path = path.clone();
+        set_after_rename_hook(Some(Box::new(move |_published: &Path| {
+            fs::rename(&hook_path, &moved).expect("moves the published file away");
+            fs::write(&hook_path, b"replaced").expect("writes a replacement file");
+        })));
+        let anchor = AnchoredRoot::open(&project, true).expect("opens the root");
+        let destination = ContentHash::from_bytes(b"before");
+        let staged = ContentHash::from_bytes(b"after");
+        let error = anchor
+            .atomic_write(
+                Path::new("src/app.txt"),
+                b"after",
+                Some(&staged),
+                DestinationState::Hash(&destination),
+                None,
+                TEST_LIMIT,
+            )
+            .expect_err("a swapped destination is not a successful publish");
+        set_after_rename_hook(None);
+
+        assert!(error.is_published(), "the rename already happened: {error}");
+        assert!(
+            error.to_string().contains("not the published file"),
+            "{error}"
+        );
+        assert_eq!(
+            fs::read(&moved).expect("reads the moved file"),
+            b"after".to_vec(),
+            "the write did publish its bytes before the swap"
+        );
+        assert_eq!(fs::read(&path).expect("reads"), b"replaced".to_vec());
         assert!(temp_entries(&src).is_empty());
     }
 

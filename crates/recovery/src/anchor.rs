@@ -152,7 +152,10 @@ pub(crate) enum DestinationState<'a> {
     Hash(&'a ContentHash),
     /// No destination check. Only direct unit tests of the write primitive use
     /// this; every engine path passes `Absent` or `Hash`.
-    #[cfg(test)]
+    ///
+    /// Unix only: the Windows write primitive always validates a real
+    /// destination state, so the variant would be dead code there.
+    #[cfg(all(test, unix))]
     Unchecked,
 }
 
