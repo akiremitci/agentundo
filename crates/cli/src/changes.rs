@@ -1670,12 +1670,18 @@ mod tests {
             output.contains("project lock: held by pid 999999 for "),
             "{output}"
         );
-        // pid 999999 is provably gone, so the lock is reported as stale rather
-        // than looking identical to a live one.
+        // pid 999999 is provably gone on a Unix host, so the lock is reported as
+        // stale rather than looking identical to a live one. Windows has no
+        // dependency-free way to prove a foreign pid is gone, so it reports the
+        // age without claiming staleness and takes the lock over after the
+        // stale timeout.
+        #[cfg(unix)]
         assert!(
             output.contains("(stale, will be taken over on the next apply)"),
             "{output}"
         );
+        #[cfg(not(unix))]
+        assert!(output.contains("(state unknown)"), "{output}");
     }
 
     #[test]

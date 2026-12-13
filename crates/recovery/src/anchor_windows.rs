@@ -110,8 +110,8 @@ use windows_sys::Win32::Storage::FileSystem::{
     FileDispositionInfo, GetFileInformationByHandle, SetFileInformationByHandle,
     BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_DATA, FILE_RENAME_INFO, FILE_SHARE_DELETE,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, SYNCHRONIZE,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_RENAME_INFO,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, SYNCHRONIZE,
 };
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
@@ -897,13 +897,18 @@ fn open_relative(
     desired_access: u32,
     create_disposition: u32,
 ) -> io::Result<File> {
-    // The handle is opened with `FILE_SYNCHRONOUS_IO_NONALERT`, and the I/O
-    // manager rejects that option unless the requested access includes
-    // `SYNCHRONIZE` (`STATUS_INVALID_PARAMETER`, reported as
-    // `ERROR_INVALID_PARAMETER`). The requirement belongs to the open itself,
-    // not to a caller, so the bit is added here instead of being repeated at
-    // every call site.
-    let desired_access = desired_access | SYNCHRONIZE;
+    // Two rights belong to the open itself, not to a caller:
+    //
+    // - `SYNCHRONIZE`, because the I/O manager rejects
+    //   `FILE_SYNCHRONOUS_IO_NONALERT` without it (`STATUS_INVALID_PARAMETER`,
+    //   reported as `ERROR_INVALID_PARAMETER`);
+    // - `FILE_READ_ATTRIBUTES`, because every caller inspects the opened object
+    //   through `GetFileInformationByHandle` (attributes, size, identity), and
+    //   that call fails with `ERROR_ACCESS_DENIED` on a handle opened without it.
+    //
+    // Asking here keeps the two rules in one place instead of repeating them at
+    // every call site, where forgetting one would break the operation.
+    let desired_access = desired_access | SYNCHRONIZE | FILE_READ_ATTRIBUTES;
     let mut encoded: Vec<u16> = name.encode_wide().collect();
     if encoded.is_empty() {
         return Err(io::Error::new(
@@ -1208,6 +1213,9 @@ mod tests {
             b"published".to_vec(),
             "the rename must publish the staged bytes"
         );
+        // The renamed handle still holds the name open; a delete only unlinks it
+        // once every handle is closed.
+        drop(staged);
         assert!(!dir.join("staged.tmp").exists(), "the staged name is gone");
 
         // Deleting verifies and unlinks the same object through one handle.
