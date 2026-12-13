@@ -101,14 +101,14 @@ use std::path::{Component, Path, PathBuf};
 
 use agentundo_core::ContentHash;
 use windows_sys::Win32::Foundation::{
-    RtlNtStatusToDosError, GENERIC_READ, HANDLE, NTSTATUS, UNICODE_STRING,
+    RtlNtStatusToDosError, GENERIC_READ, GENERIC_WRITE, HANDLE, NTSTATUS, UNICODE_STRING,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     FileDispositionInfo, FileRenameInfo, GetFileInformationByHandle, SetFileInformationByHandle,
     BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_DATA, FILE_RENAME_INFO, FILE_SHARE_DELETE,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_DATA, SYNCHRONIZE,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, SYNCHRONIZE,
 };
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
@@ -924,11 +924,17 @@ fn open_relative(
 ///
 /// `FILE_CREATE` makes the create exclusive, so an existing name is never
 /// reused; no byte is written before this call succeeded.
+///
+/// The access mask asks for `GENERIC_WRITE`, not only `FILE_WRITE_DATA`:
+/// `FlushFileBuffers` (which [`std::fs::File::sync_all`] calls before the
+/// rename) requires the handle to hold the `GENERIC_WRITE` access right and
+/// fails with `ERROR_ACCESS_DENIED` on a handle opened with `FILE_WRITE_DATA`
+/// alone. `DELETE` is what the handle-relative rename needs afterwards.
 fn create_temp_relative(parent: &File, name: &OsStr) -> io::Result<File> {
     open_relative(
         parent,
         name,
-        FILE_READ_DATA | FILE_WRITE_DATA | DELETE | SYNCHRONIZE,
+        GENERIC_READ | GENERIC_WRITE | DELETE,
         FILE_CREATE,
     )
 }
@@ -1105,6 +1111,138 @@ mod tests {
             link.display(),
             target.display()
         );
+    }
+
+    /// TEMPORARY DIAGNOSTIC: probes which handle-relative filesystem
+    /// primitives the host Windows filesystem permits, then reports every
+    /// outcome. It always fails so the report reaches the CI log.
+    #[test]
+    fn windows_primitive_capability_probe() {
+        use std::fmt::Write as _;
+
+        // `FILE_ADD_FILE` and `FILE_ADD_SUBDIRECTORY`: directory access rights
+        // needed to create a child through a directory handle.
+        const FILE_ADD_FILE: u32 = 0x0002;
+        const FILE_ADD_SUBDIRECTORY: u32 = 0x0004;
+
+        let temp = tempfile::tempdir().expect("temp dir");
+        let dir = temp.path().join("dir");
+        fs::create_dir(&dir).expect("dir");
+        let path = dir.join("app.txt");
+        fs::write(&path, b"content").expect("writes");
+
+        let mut report = String::new();
+        macro_rules! step {
+            ($name:expr, $result:expr) => {{
+                match $result {
+                    Ok(()) => writeln!(report, "ok   {}", $name).unwrap(),
+                    Err(error) => writeln!(report, "FAIL {} : {error}", $name).unwrap(),
+                }
+            }};
+        }
+
+        let parent = match open_directory(&dir) {
+            Ok(parent) => {
+                writeln!(report, "ok   open_directory").unwrap();
+                parent
+            }
+            Err(error) => panic!("open_directory failed: {error}"),
+        };
+
+        step!("open_leaf", open_leaf(&path).map(|_| ()));
+        step!(
+            "relative read",
+            open_relative(&parent, OsStr::new("app.txt"), FILE_READ_DATA, FILE_OPEN).map(|_| ())
+        );
+        step!(
+            "relative read+delete",
+            open_relative(
+                &parent,
+                OsStr::new("app.txt"),
+                FILE_READ_DATA | DELETE,
+                FILE_OPEN
+            )
+            .map(|_| ())
+        );
+        step!(
+            "relative delete-only",
+            open_relative(&parent, OsStr::new("app.txt"), DELETE, FILE_OPEN).map(|_| ())
+        );
+
+        let created = open_relative(
+            &parent,
+            OsStr::new("created.txt"),
+            GENERIC_READ | GENERIC_WRITE | DELETE,
+            FILE_CREATE,
+        );
+        match &created {
+            Ok(_) => writeln!(report, "ok   relative create").unwrap(),
+            Err(error) => writeln!(report, "FAIL relative create : {error}").unwrap(),
+        }
+        if let Ok(file) = &created {
+            let handle = file.try_clone().expect("clones the handle");
+            step!("write created", (&handle).write_all(b"written"));
+            step!("sync_all created", handle.sync_all());
+            step!("read back created", {
+                let mut buffer = Vec::new();
+                (&handle)
+                    .seek(SeekFrom::Start(0))
+                    .and_then(|_| (&handle).read_to_end(&mut buffer))
+                    .map(|_| ())
+            });
+            step!(
+                "rename_into created",
+                rename_into(&handle, &parent, OsStr::new("renamed.txt"))
+            );
+        }
+
+        let add_parent = OpenOptions::new()
+            .access_mode(GENERIC_READ | FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&dir)
+            .expect("opens the parent with add-file access");
+        step!(
+            "relative create with add-file parent",
+            open_relative(
+                &add_parent,
+                OsStr::new("added.txt"),
+                GENERIC_READ | GENERIC_WRITE | DELETE,
+                FILE_CREATE
+            )
+            .map(|_| ())
+        );
+
+        let del_path = dir.join("del.txt");
+        fs::write(&del_path, b"delete me").expect("writes the delete fixture");
+        match open_relative(
+            &parent,
+            OsStr::new("del.txt"),
+            FILE_READ_DATA | DELETE,
+            FILE_OPEN,
+        ) {
+            Ok(handle) => step!("delete_file", delete_file(&handle)),
+            Err(error) => writeln!(report, "FAIL delete open : {error}").unwrap(),
+        }
+
+        let std_handle = OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .expect("opens with std");
+        step!("std sync_all", std_handle.sync_all());
+
+        let keep_open = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .open(&path)
+            .expect("opens the kept handle");
+        step!(
+            "directory rename with open child",
+            fs::rename(&dir, temp.path().join("moved"))
+        );
+        drop(keep_open);
+
+        panic!("primitive capability report:\n{report}");
     }
 
     /// Lists the staged temporary file names present in `directory`.
