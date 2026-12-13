@@ -190,49 +190,78 @@ mod tests {
         move |key| map.get(key).cloned()
     }
 
+    /// Returns an absolute path for a simulated environment.
+    ///
+    /// `DataPaths` validates absoluteness with the *host* rules, so a literal
+    /// POSIX path is not absolute on Windows and a drive path is relative on
+    /// Unix. The resolution rules under test are host independent, so every
+    /// input is built from an absolute path for the host running the test.
+    fn absolute(base: &str) -> PathBuf {
+        if cfg!(windows) {
+            PathBuf::from(format!(r"C:\{base}"))
+        } else {
+            PathBuf::from(format!("/{base}"))
+        }
+    }
+
     #[test]
     fn override_takes_precedence_on_every_platform() {
+        let overridden = absolute("agentundo-test");
         for platform in [Platform::MacOs, Platform::Windows, Platform::Linux] {
             let paths = DataPaths::resolve_with(
                 platform,
-                environment(&[(DATA_DIR_ENV_VAR, "/tmp/agentundo-test")]),
+                environment(&[(DATA_DIR_ENV_VAR, overridden.to_str().expect("utf-8"))]),
             )
             .expect("resolves");
-            assert_eq!(paths.root(), Path::new("/tmp/agentundo-test"));
+            assert_eq!(paths.root(), overridden);
         }
     }
 
     #[test]
     fn macos_uses_application_support() {
-        let paths =
-            DataPaths::resolve_with(Platform::MacOs, environment(&[("HOME", "/Users/tester")]))
-                .expect("resolves");
+        let home = absolute("Users/tester");
+        let paths = DataPaths::resolve_with(
+            Platform::MacOs,
+            environment(&[("HOME", home.to_str().unwrap())]),
+        )
+        .expect("resolves");
         assert_eq!(
             paths.root(),
-            Path::new("/Users/tester/Library/Application Support/AgentUndo")
+            home.join("Library")
+                .join("Application Support")
+                .join("AgentUndo")
         );
     }
 
     #[test]
     fn linux_prefers_xdg_data_home() {
+        let home = absolute("home/tester");
+        let xdg_data_home = absolute("data/tester");
         let paths = DataPaths::resolve_with(
             Platform::Linux,
-            environment(&[("HOME", "/home/tester"), ("XDG_DATA_HOME", "/data/tester")]),
+            environment(&[
+                ("HOME", home.to_str().unwrap()),
+                ("XDG_DATA_HOME", xdg_data_home.to_str().unwrap()),
+            ]),
         )
         .expect("resolves");
-        assert_eq!(paths.root(), Path::new("/data/tester/agentundo"));
+        assert_eq!(paths.root(), xdg_data_home.join("agentundo"));
     }
 
     #[test]
     fn linux_ignores_relative_xdg_data_home() {
+        let home = absolute("home/tester");
         let paths = DataPaths::resolve_with(
             Platform::Linux,
-            environment(&[("HOME", "/home/tester"), ("XDG_DATA_HOME", "relative/data")]),
+            environment(&[
+                ("HOME", home.to_str().unwrap()),
+                ("XDG_DATA_HOME", "relative/data"),
+            ]),
         )
         .expect("resolves");
         assert_eq!(
             paths.root(),
-            Path::new("/home/tester/.local/share/agentundo")
+            home.join(".local").join("share").join("agentundo")
         );
     }
 
@@ -269,25 +298,24 @@ mod tests {
 
     #[test]
     fn blank_override_falls_back_to_platform_default() {
+        let home = absolute("home/tester");
         let paths = DataPaths::resolve_with(
             Platform::Linux,
-            environment(&[(DATA_DIR_ENV_VAR, "   "), ("HOME", "/home/tester")]),
+            environment(&[(DATA_DIR_ENV_VAR, "   "), ("HOME", home.to_str().unwrap())]),
         )
         .expect("resolves");
         assert_eq!(
             paths.root(),
-            Path::new("/home/tester/.local/share/agentundo")
+            home.join(".local").join("share").join("agentundo")
         );
     }
 
     #[test]
     fn database_and_blob_paths_live_inside_the_root() {
-        let paths = DataPaths::from_root("/tmp/agentundo").expect("valid root");
-        assert_eq!(
-            paths.database_path(),
-            Path::new("/tmp/agentundo/agentundo.sqlite3")
-        );
-        assert_eq!(paths.blobs_dir(), Path::new("/tmp/agentundo/snapshots"));
+        let root = absolute("agentundo");
+        let paths = DataPaths::from_root(root.clone()).expect("valid root");
+        assert_eq!(paths.database_path(), root.join(DATABASE_FILE_NAME));
+        assert_eq!(paths.blobs_dir(), root.join(BLOBS_DIR_NAME));
     }
 
     #[test]

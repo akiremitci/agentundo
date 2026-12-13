@@ -589,6 +589,7 @@ mod tests {
         assert!(!content.contains("stale-owner"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_recent_lock_from_a_dead_process_is_taken_over_immediately() {
         let (_temp, root) = project_root();
@@ -661,6 +662,7 @@ mod tests {
         assert!(matches!(lock, StorageError::Conflict { .. }));
     }
 
+    #[cfg(unix)]
     #[test]
     fn inspect_reports_a_dead_owner_as_stale() {
         let (_temp, root) = project_root();
@@ -676,6 +678,7 @@ mod tests {
         assert!(holder.age < Duration::from_secs(5));
     }
 
+    #[cfg(unix)]
     #[test]
     fn inspect_reports_a_live_owner_as_not_stale() {
         let (_temp, root) = project_root();
@@ -721,6 +724,7 @@ mod tests {
         ));
     }
 
+    #[cfg(unix)]
     #[test]
     fn inspect_stale_agrees_with_takeover() {
         let (_temp, root) = project_root();
@@ -750,6 +754,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn an_old_lock_owned_by_a_live_process_is_not_taken_over() {
         let (_temp, root) = project_root();
@@ -767,6 +772,28 @@ mod tests {
         assert!(fs::read_to_string(lock_path(&root))
             .expect("lock kept")
             .contains("live-owner"));
+    }
+
+    /// Windows has no cheap, dependency-free liveness probe, so an old lock
+    /// whose owner cannot be proven dead is taken over after the stale timeout.
+    /// That is the documented fallback: the alternative would be to block
+    /// recovery forever after a crash.
+    #[cfg(not(unix))]
+    #[test]
+    fn an_old_lock_with_unknown_liveness_is_taken_over_after_the_timeout() {
+        let (_temp, root) = project_root();
+        write_lock_file(
+            &root,
+            std::process::id(),
+            now_ms() - 3_600_000,
+            "unknown-owner",
+        );
+
+        let lock = ProjectLock::acquire_with_stale_timeout(&root, Duration::from_secs(1))
+            .expect("takes over after the timeout");
+        assert!(!fs::read_to_string(lock.path())
+            .expect("read lock")
+            .contains("unknown-owner"));
     }
 
     #[test]
