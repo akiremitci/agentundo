@@ -789,12 +789,10 @@ mod tests {
     #[test]
     fn an_old_lock_with_unknown_liveness_is_taken_over_after_the_timeout() {
         let (_temp, root) = project_root();
-        write_lock_file(
-            &root,
-            std::process::id(),
-            now_ms() - 3_600_000,
-            "unknown-owner",
-        );
+        // The owner must be a foreign pid: Windows can prove the current
+        // process is alive, while every foreign pid stays unknown and is
+        // resolved by the age fallback.
+        write_lock_file(&root, u32::MAX, now_ms() - 3_600_000, "unknown-owner");
 
         let lock = ProjectLock::acquire_with_stale_timeout(&root, Duration::from_secs(1))
             .expect("takes over after the timeout");
