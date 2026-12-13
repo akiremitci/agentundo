@@ -1125,6 +1125,9 @@ mod tests {
     /// status of each. It always fails so the report reaches the CI log.
     #[test]
     fn windows_primitive_capability_probe() {
+        use std::fmt::Write as _;
+
+        const FILE_WRITE_DATA: u32 = 0x0000_0002;
         const FILE_LIST_DIRECTORY: u32 = 0x0000_0001;
         const FILE_TRAVERSE: u32 = 0x0000_0020;
         const FILE_READ_ATTRIBUTES: u32 = 0x0000_0080;
@@ -1175,7 +1178,7 @@ mod tests {
                 let dos = unsafe { RtlNtStatusToDosError(status) };
                 writeln!(
                     report,
-                    "FAIL {label:<44} nt=0x{:08X} dos={dos}",
+                    "FAIL {label:<46} nt=0x{:08X} dos={dos}",
                     status as u32
                 )
                 .unwrap();
@@ -1192,10 +1195,7 @@ mod tests {
         fs::write(dir.join("app.txt"), b"content").expect("writes");
 
         let mut report = String::new();
-        let parent = match open_directory(&dir) {
-            Ok(parent) => parent,
-            Err(error) => panic!("open_directory failed: {error}"),
-        };
+        let parent = open_directory(&dir).expect("open_directory");
 
         let read = FILE_READ_DATA | SYNCHRONIZE;
         let nondir = FILE_NON_DIRECTORY_FILE;
@@ -1204,7 +1204,7 @@ mod tests {
 
         attempt(
             &mut report,
-            "read FILE_READ_DATA|SYNCHRONIZE, all flags",
+            "read FILE_READ_DATA|SYNCHRONIZE all flags",
             &parent,
             OsStr::new("app.txt"),
             read,
@@ -1213,7 +1213,7 @@ mod tests {
         );
         attempt(
             &mut report,
-            "read, without FILE_SYNCHRONOUS_IO_NONALERT",
+            "read without FILE_SYNCHRONOUS_IO_NONALERT",
             &parent,
             OsStr::new("app.txt"),
             read,
@@ -1222,7 +1222,7 @@ mod tests {
         );
         attempt(
             &mut report,
-            "read, without FILE_NON_DIRECTORY_FILE",
+            "read without FILE_NON_DIRECTORY_FILE",
             &parent,
             OsStr::new("app.txt"),
             read,
@@ -1231,7 +1231,7 @@ mod tests {
         );
         attempt(
             &mut report,
-            "read, without FILE_OPEN_REPARSE_POINT",
+            "read without FILE_OPEN_REPARSE_POINT",
             &parent,
             OsStr::new("app.txt"),
             read,
@@ -1240,63 +1240,55 @@ mod tests {
         );
         attempt(
             &mut report,
-            "read, no create options at all",
+            "read without create options",
             &parent,
             OsStr::new("app.txt"),
             read,
             FILE_OPEN,
             0,
         );
-
-        let traversing_parent = OpenOptions::new()
-            .access_mode(FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE)
-            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-            .open(&dir)
-            .expect("opens the parent for traversal");
         attempt(
             &mut report,
             "read through a FILE_TRAVERSE parent",
-            &traversing_parent,
+            &OpenOptions::new()
+                .access_mode(
+                    FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                )
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .open(&dir)
+                .expect("opens the parent for traversal"),
             OsStr::new("app.txt"),
             read,
             FILE_OPEN,
             nondir | reparse | sync,
         );
 
-        let create_access = GENERIC_READ | GENERIC_WRITE | DELETE | SYNCHRONIZE;
-        let created = attempt(
+        if let Some(mut created) = attempt(
             &mut report,
             "create GENERIC_READ|GENERIC_WRITE|DELETE|SYNCHRONIZE",
             &parent,
             OsStr::new("created.txt"),
-            create_access,
+            GENERIC_READ | GENERIC_WRITE | DELETE | SYNCHRONIZE,
+            FILE_CREATE,
+            nondir | reparse | sync,
+        ) {
+            let written = created.write_all(b"written");
+            writeln!(report, "write on the created handle: {written:?}").unwrap();
+            let flushed = created.sync_all();
+            writeln!(report, "sync_all on the created handle: {flushed:?}").unwrap();
+            let renamed = rename_into(&created, &parent, OsStr::new("renamed.txt"));
+            writeln!(report, "rename_into from the created handle: {renamed:?}").unwrap();
+        }
+        attempt(
+            &mut report,
+            "create FILE_READ_DATA|FILE_WRITE_DATA|DELETE|SYNCHRONIZE",
+            &parent,
+            OsStr::new("data.txt"),
+            FILE_READ_DATA | FILE_WRITE_DATA | DELETE | SYNCHRONIZE,
             FILE_CREATE,
             nondir | reparse | sync,
         );
-        let created = match created {
-            Some(file) => file,
-            None => attempt(
-                &mut report,
-                "create FILE_READ_DATA|FILE_WRITE_DATA|DELETE",
-                &parent,
-                OsStr::new("created.txt"),
-                FILE_READ_DATA | FILE_WRITE_DATA | DELETE | SYNCHRONIZE,
-                FILE_CREATE,
-                nondir | reparse | sync,
-            ),
-        };
-        if let Some(file) = created {
-            let mut handle = file;
-            let write = handle.write_all(b"written");
-            writeln!(report, "write on created handle: {write:?}").unwrap();
-            let flushed = handle.sync_all();
-            writeln!(report, "sync_all on created handle: {flushed:?}").unwrap();
-            let renamed = rename_into(&handle, &parent, OsStr::new("renamed.txt"));
-            writeln!(report, "rename_into from created handle: {renamed:?}").unwrap();
-            let kept = handle.try_clone().expect("clones the handle");
-            drop(kept);
-        }
 
         let del = dir.join("del.txt");
         fs::write(&del, b"delete me").expect("writes the delete fixture");
