@@ -1335,8 +1335,9 @@ mod tests {
         let moved = temp.path().join("published-away");
 
         let hook_path = path.clone();
+        let hook_target = moved.clone();
         set_after_rename_hook(Some(Box::new(move |_published: &Path| {
-            fs::rename(&hook_path, &moved).expect("moves the published file away");
+            fs::rename(&hook_path, &hook_target).expect("moves the published file away");
             fs::write(&hook_path, b"replaced").expect("writes a replacement file");
         })));
         let anchor = AnchoredRoot::open(&project, true).expect("opens the root");
