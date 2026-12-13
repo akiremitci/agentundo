@@ -4,13 +4,16 @@
 
   File: install.md
   Author: Ahmet Kiremitci
-  Description: End-user installation, update and uninstall guide for AgentUndo on macOS
+  Description: End-user installation, update and uninstall guide for AgentUndo
 -->
 
 # Installing AgentUndo
 
 This guide covers installing, updating and removing the AgentUndo desktop
-application on macOS. It describes the `0.1.0-alpha` build.
+application on macOS, Windows and Linux. It describes the `0.1.0-alpha.1`
+build. The macOS sections are the most detailed because macOS is the only
+platform exercised end to end through the packaged app; the Windows and Linux
+sections cover installation and the platform-specific prompts.
 
 ## 1. Download a package
 
@@ -19,11 +22,25 @@ Pick the package for your platform from
 
 | Platform | Package | Verification |
 | --- | --- | --- |
-| macOS Apple Silicon (arm64) | `AgentUndo_<version>_aarch64.dmg` | Runtime-verified |
+| macOS Apple Silicon (arm64) | `AgentUndo_<version>_macos_aarch64.dmg` | Runtime-verified end to end |
 | macOS Intel (x64) | `AgentUndo_<version>_macos_x86_64.dmg` | Build + tests verified, runtime-unverified |
+| Windows x64 | `AgentUndo_<version>_windows_x86_64.exe` / `.msi` | Build + full test suite on a real Windows runner; install/launch smoke attempted |
+| Windows ARM64 | `AgentUndo_<version>_windows_aarch64.exe` / `.msi` | Build + full test suite on a real Windows runner; install/launch smoke attempted |
 | Linux x64 | `AgentUndo_<version>_linux_x86_64.deb` / `.AppImage` | Build + tests verified; AppImage launch smoke passed (headless Xvfb) |
 | Linux ARM64 | `AgentUndo_<version>_linux_aarch64.deb` / `.AppImage` | Build + tests verified; AppImage launch smoke passed (headless Xvfb) |
-| Windows x64 / ARM64 | Not published yet | Desktop tests do not pass on Windows; a patch release is required |
+
+For `0.1.0-alpha.1` the exact files are:
+
+- macOS: `AgentUndo_0.1.0-alpha.1_macos_aarch64.dmg`,
+  `AgentUndo_0.1.0-alpha.1_macos_x86_64.dmg`
+- Windows: `AgentUndo_0.1.0-alpha.1_windows_x86_64.exe`,
+  `AgentUndo_0.1.0-alpha.1_windows_x86_64.msi`,
+  `AgentUndo_0.1.0-alpha.1_windows_aarch64.exe`,
+  `AgentUndo_0.1.0-alpha.1_windows_aarch64.msi`
+- Linux: `AgentUndo_0.1.0-alpha.1_linux_x86_64.deb`,
+  `AgentUndo_0.1.0-alpha.1_linux_x86_64.AppImage`,
+  `AgentUndo_0.1.0-alpha.1_linux_aarch64.deb`,
+  `AgentUndo_0.1.0-alpha.1_linux_aarch64.AppImage`
 
 Every package has a matching `.sha256` asset; verify it before installing:
 
@@ -38,16 +55,15 @@ build.
 
 | Requirement | Value |
 | --- | --- |
-| Operating system | macOS 12 (Monterey) or later on macOS; a recent 64-bit Linux distribution on Linux |
-| Processor | Apple Silicon (arm64) is the only runtime-verified configuration; Intel macOS is build- and test-verified; Linux x64 and ARM64 are build- and test-verified and their AppImage passed a headless launch smoke |
+| Operating system | macOS 12 (Monterey) or later; Windows 10 1809+ or Windows 11 (x64 or ARM64); a recent 64-bit Linux distribution |
+| Processor | Apple Silicon (arm64) is the only configuration exercised through the packaged app; Intel macOS, Windows x64/ARM64 and Linux x64/ARM64 are build- and test-verified on real runners, with a best-effort launch smoke |
 | Disk space | About 8 MB to download, about 25 MB installed, plus space for recorded history |
 | Network | Not required for recording, standards or recovery |
 
-The packages are unsigned: the macOS DMG is ad-hoc signed and not notarized,
-Gatekeeper therefore blocks the first launch (see below), and the Linux packages
-carry no distributor signature. Windows packages are not published yet because
-the desktop test suite does not pass on Windows. See
-[technical-debt.md](technical-debt.md) (`WIN-2`).
+The packages are unsigned: the macOS DMG is ad-hoc signed and not notarized, so
+Gatekeeper blocks the first launch (see below); the Windows installers carry no
+Authenticode certificate, so SmartScreen shows an unknown-publisher prompt; and
+the Linux packages carry no distributor signature. No paid certificate is used.
 
 Recorded history is stored locally and grows with use: the database holds
 metadata, and a content-addressed snapshot directory holds one copy of each
@@ -55,6 +71,8 @@ distinct file content AgentUndo has seen. Expect storage roughly proportional to
 the files your agents change, not to the number of changes.
 
 ## 3. Install
+
+### macOS
 
 1. Open the downloaded `.dmg` file. A Finder window appears with the AgentUndo
    icon and an `Applications` shortcut.
@@ -64,6 +82,28 @@ the files your agents change, not to the number of changes.
 4. Open **AgentUndo** from `Applications`.
 
 The first launch of an unsigned build is described in the next section.
+
+### Windows (x64 or ARM64)
+
+1. Download the package that matches the machine: `..._windows_x86_64.exe` or
+   `..._windows_aarch64.exe`. The `.msi` installers contain the same build.
+2. Run the installer. SmartScreen shows "Windows protected your PC" because the
+   installer has no Authenticode signature: choose **More info → Run anyway**.
+3. The NSIS `.exe` installs per user; the `.msi` follows the standard Windows
+   Installer prompts.
+4. Launch **AgentUndo** from the Start menu. Closing the window does not quit
+   the application.
+
+### Linux (x64 or ARM64)
+
+1. Debian/Ubuntu: `sudo apt install ./AgentUndo_<version>_linux_<arch>.deb`
+   installs the application and its menu entry.
+2. Any distribution: make the AppImage executable
+   (`chmod +x AgentUndo_<version>_linux_<arch>.AppImage`) and run it. The
+   AppImage needs a desktop session with WebKitGTK available from the
+   distribution.
+3. The packages are not signed by a distributor; verify the `.sha256` file
+   before installing.
 
 ## 4. macOS security and permissions
 
@@ -138,10 +178,10 @@ snapshots needed to undo it — is gone.
 
 | What | Path |
 | --- | --- |
-| Metadata database (SQLite) | `~/Library/Application Support/AgentUndo/agentundo.sqlite3` |
-| Snapshot blobs | `~/Library/Application Support/AgentUndo/snapshots/` |
+| Metadata database (SQLite) | macOS: `~/Library/Application Support/AgentUndo/agentundo.sqlite3`; Windows: `%APPDATA%\AgentUndo\agentundo.sqlite3`; Linux: `$XDG_DATA_HOME/agentundo/agentundo.sqlite3` (default `~/.local/share/agentundo/`) |
+| Snapshot blobs | `snapshots/` inside the same data directory on every platform |
 | Settings (theme, language, pause state, watcher, auto-start) | Stored in the same database |
-| API keys | macOS Keychain, never in the database |
+| API keys | macOS Keychain; Windows Credential Manager; Linux Secret Service, never in the database |
 
 Snapshot files are content-addressed: each distinct file content is stored once
 under `snapshots/<two-character hash prefix>/<remaining hash>` and is written
@@ -157,6 +197,15 @@ history.
 **The app will not open and macOS reports an unidentified developer.**
 Follow section 4. Right-click → **Open** is enough in most cases; otherwise allow
 the app under **System Settings → Privacy & Security**.
+
+**Windows shows "Windows protected your PC" while installing.**
+The installers have no Authenticode certificate. Choose **More info → Run
+anyway**; the packaged `.sha256` file lets you verify the download first.
+
+**The Linux AppImage does not start.**
+Install the WebKitGTK runtime for your distribution (for example
+`libwebkit2gtk-4.1-0`) and start the AppImage from a desktop session rather than
+a bare TTY.
 
 **No projects are listed after launching.**
 This is expected on a fresh install. Register a project folder on the **Projects**

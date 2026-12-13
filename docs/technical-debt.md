@@ -25,9 +25,9 @@ Rules:
   A successful cross-compile, `cargo check`, or `clippy` run for
   `x86_64-pc-windows-msvc` is compile verification only; it is not runtime
   evidence, and it does not satisfy any exit condition in this register.
-- Windows support must never be described as "verified", "tested", or
-  "release-ready" while `WIN-2` is open. The accurate statement is
-  **compile-verified, runtime-unverified**.
+- Windows support claims must match the state of `WIN-2`: **compile-verified,
+  runtime-unverified** while it is open, and only the exact runtime evidence
+  recorded in that item once it is closed.
 
 Phase 2 (recovery and storage hardening) was closed for the macOS/Linux surface at
 commit `d7b3447`. The items below are what remains open after that close-out.
@@ -37,9 +37,9 @@ commit `d7b3447`. The items below are what remains open after that close-out.
 | Id | Severity | Status | Area | Owner |
 | --- | --- | --- | --- | --- |
 | WIN-1 | MINOR | OPEN | Windows delete batch rollback | recovery-engineer |
-| WIN-2 | MAJOR (process gap) | OPEN | Windows runtime verification | recovery-engineer |
-| WIN-3 | NIT | OPEN | Windows handle-close ordering | recovery-engineer |
-| WIN-4 | NIT | OPEN | Windows close exit condition | recovery-engineer |
+| WIN-2 | MAJOR (process gap) | CLOSED (2026-12-13) | Windows runtime verification | recovery-engineer |
+| WIN-3 | NIT | CLOSED (2026-12-13) | Windows handle-close ordering | recovery-engineer |
+| WIN-4 | NIT | CLOSED (2026-12-13) | Windows close exit condition | recovery-engineer |
 | D-1 | NIT | OPEN | Post-read growth refusal branch untested | recovery-engineer |
 | D-2 | NIT | ACCEPTED | `InspectError::too_large` clamped length | recovery-engineer |
 | D-3 | NIT | OPEN | Windows-conditioned host test comment | recovery-engineer |
@@ -141,6 +141,11 @@ If a later row of the same batch fails, the batch is rolled back; during rollbac
 check cannot confirm the entry is absent and reports "cannot inspect" instead of
 restoring it.
 
+**Runtime note (2026-12-13).** The delete-pending success half is now covered on
+real Windows by
+`removing_a_file_kept_open_with_delete_sharing_reports_removed`; the rollback
+half below is unchanged and keeps this item open.
+
 **Impact.** The affected entry is not restored, so the rollback of that batch is
 incomplete and is reported as a loud `Failed` result. There is **no data loss**:
 the journal and the safety snapshot retain the bytes, and the failure is surfaced
@@ -162,7 +167,7 @@ compiled.
 | Field | Value |
 | --- | --- |
 | Severity | MAJOR (process gap; not a code defect) |
-| Status | OPEN |
+| Status | CLOSED (2026-12-13) |
 | Discovered | 2026-11-16 |
 | Owning module | `crates/recovery` (Windows code paths) |
 | Source | Phase 2 close-out |
@@ -193,12 +198,24 @@ without this evidence.
 host satisfying the `WIN-4` environment requirements, and the run is recorded in
 this register with the host and OS build.
 
+**Closure (2026-12-13).** Met on both real Windows runners of CI run
+[49064639414](https://github.com/akiremitci/agentundo/actions/runs/49064639414):
+
+- `windows-latest`, image `windows-2025-vs2026` (Microsoft Windows Server 2025,
+  x64): `cargo test --workspace --no-fail-fast` green, including all
+  `cfg(windows)` remove, junction and anchored-temp tests.
+- `windows-11-arm`, image `windows-11-vs2026-arm64` (Microsoft Windows 11,
+  ARM64): the same suite green.
+
+Both jobs run on NTFS. The evidence was produced by the hosted runners
+themselves, not by a local cross-compile or a partial test filter.
+
 ### WIN-3 — Handle-close ordering cannot be pinned by a host test
 
 | Field | Value |
 | --- | --- |
 | Severity | NIT |
-| Status | OPEN |
+| Status | CLOSED (2026-12-13) |
 | Discovered | 2026-11-16 |
 | Owning module | `crates/recovery` (Windows remove path) |
 | Source | Phase 2 final security review |
@@ -220,12 +237,19 @@ requires executing the Windows tests.
 `removing_a_verified_file_reports_success` cases executed on Windows), or the
 ordering is enforced structurally so that it no longer depends on statement order.
 
+**Closure (2026-12-13).** Both named tests ran green on `windows-latest` and
+`windows-11-arm` in CI run
+[49064639414](https://github.com/akiremitci/agentundo/actions/runs/49064639414).
+The delete-pending case additionally proves that the post-delete re-check now
+surfaces `STATUS_DELETE_PENDING` as Win32 error 303 instead of
+`ERROR_ACCESS_DENIED`.
+
 ### WIN-4 — Windows close exit condition
 
 | Field | Value |
 | --- | --- |
 | Severity | NIT |
-| Status | OPEN |
+| Status | CLOSED (2026-12-13) |
 | Discovered | 2026-11-16 |
 | Owning module | `crates/recovery` (Windows code paths) |
 | Source | Phase 2 close-out |
@@ -243,6 +267,15 @@ means, so that `WIN-2` cannot be closed by a partial or informal run.
    rather than `ACCESS_DENIED`. If it surfaces as `ACCESS_DENIED`, `WIN-1`
    re-opens as a usability regression and must be re-triaged before `WIN-2` can
    be closed.
+
+**Closure (2026-12-13).** Condition 1 is met by the green suite on
+`windows-latest` and `windows-11-arm` (CI run
+[49064639414](https://github.com/akiremitci/agentundo/actions/runs/49064639414)).
+Condition 2 is met on the delete re-check: `nt_error` maps
+`STATUS_DELETE_PENDING` back to Win32 error 303, and
+`removing_a_file_kept_open_with_delete_sharing_reports_removed` proves it on
+both runners. The separate rollback-side `entry_exists` observation described in
+`WIN-1` is outside this exit condition and keeps `WIN-1` open.
 
 ## Accepted Phase 2 risks (informational, not debt)
 
@@ -269,9 +302,8 @@ risk. They are listed here for traceability only; they are not scheduled work.
 | F-3 | Windows delete verification misclassification: handle drop before the re-check plus explicit 303 classification. | `da33db8` (implementation) / `8cb21b9` (merge) |
 
 `F-1` was verified by executing the test suite on macOS/Linux hosts. `F-2` and
-`F-3` are Windows-only code paths; their fixes are compile- and clippy-verified for
-`x86_64-pc-windows-msvc` only, and their runtime proof is tracked by `WIN-2` and
-`WIN-3` above.
+`F-3` are Windows-only code paths; their runtime proof is the green suite on
+`windows-latest` and `windows-11-arm` recorded in `WIN-2`/`WIN-3` above.
 
 ## Deferred non-Windows items
 

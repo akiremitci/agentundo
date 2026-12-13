@@ -14,15 +14,17 @@ projects you register, lets you inspect them, and restores an earlier state
 safely when something goes wrong. Everything is recorded locally, and the
 recovery features work without any AI model configured.
 
-This guide describes the `0.1.0-alpha` build. Installation (including the
+This guide describes the `0.1.0-alpha.1` build. Installation (including the
 Gatekeeper step for the unsigned macOS build) is covered in
 [docs/install.md](install.md); the project overview, build instructions and
 current platform matrix are in [README.md](../README.md).
 
-> **Status.** AgentUndo is alpha software. macOS is the only runtime-verified
-> platform; Windows and Linux builds are compile-verified only. Some screens
-> described here are implemented but have not yet passed an independent review
-> or a packaged-app click-through — those cases are marked explicitly.
+> **Status.** AgentUndo is alpha software. macOS on Apple Silicon is the only
+> platform exercised end to end through the packaged app; Windows and Linux
+> packages are built and their full test suites pass on real runners, with a
+> best-effort launch smoke but no GUI click-through. Some screens described here
+> are implemented but have not yet passed an independent review or a
+> packaged-app click-through — those cases are marked explicitly.
 
 ## Contents
 
@@ -651,10 +653,12 @@ These are enforced by the backend, not by the screens
 
 ### Known limitations
 
-- **Alpha, macOS-first.** `0.1.0-alpha`; macOS is runtime-verified, Windows and
-  Linux are compile-verified only. The macOS package is not yet signed with a
-  Developer ID certificate or notarized, so the first launch needs the Gatekeeper
-  step in [docs/install.md](install.md). There is no in-app updater.
+- **Alpha, macOS-first.** `0.1.0-alpha.1`; macOS on Apple Silicon is
+  runtime-verified, Windows and Linux packages are build- and test-verified with
+  a best-effort launch smoke. No package is signed with a paid certificate: the
+  macOS DMG is ad-hoc signed and not notarized, so the first launch needs the
+  Gatekeeper step in [docs/install.md](install.md), and Windows shows the
+  SmartScreen prompt for an unknown publisher. There is no in-app updater.
 - **No branch or worktree model.** See section 4. Git state is invisible to
   AgentUndo by design.
 - **Projects are manual.** Nothing scans your disk for repositories, and an

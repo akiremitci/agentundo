@@ -65,23 +65,26 @@ read-only and its changes are recorded, previewed and undone on a real project.
 Codex, Claude Code, Cursor and Antigravity adapters exist, but only the OpenCode
 path has been validated as a complete workflow.
 
-**Platforms.** Every published package is built and tested by the release
-workflow; only macOS on Apple Silicon has been executed end to end.
+**Platforms.** Every published package is built by the release workflow, and
+its full Rust and UI test suites run on the matching GitHub Actions runner;
+only macOS on Apple Silicon has additionally been exercised end to end through
+the packaged application.
 
 | Platform | Packages | Verification |
 | --- | --- | --- |
-| macOS on Apple Silicon (arm64) | DMG | Runtime-verified (the only runtime-verified configuration) |
+| macOS on Apple Silicon (arm64) | DMG | Runtime-verified end to end |
 | macOS on Intel (x64) | DMG | Build + tests verified in CI, runtime-unverified |
-| Linux x64 | DEB, AppImage | Build + tests verified in CI, runtime-unverified |
-| Linux ARM64 | DEB, AppImage | Build + tests verified in CI, runtime-unverified |
-| Windows x64 / ARM64 | — | Not published: the desktop test suite does not yet pass on Windows, so a patch release is required |
+| Windows x64 | EXE, MSI | Build + full test suite on a real Windows runner; install/launch smoke attempted in CI |
+| Windows ARM64 | EXE, MSI | Build + full test suite on a real Windows runner; install/launch smoke attempted in CI |
+| Linux x64 | DEB, AppImage | Build + full test suite in CI; AppImage launch smoke under Xvfb |
+| Linux ARM64 | DEB, AppImage | Build + full test suite in CI; AppImage launch smoke under Xvfb |
 
-The Windows build compiles, but several desktop recovery/improvement tests fail
-on Windows, so no Windows package is published. On Linux the AppImage was also
-launched headlessly under Xvfb and stayed alive, so the launch smoke passed
-there; the GUI was not exercised interactively and the recovery engine was not
-run through it. On macOS Intel the DMG was built and tested but not launched.
-See [docs/technical-debt.md](docs/technical-debt.md).
+The Windows suites pass on both x64 and ARM64 runners since the recovery fixes
+in `0.1.0-alpha.1` (see [CHANGELOG.md](CHANGELOG.md)). The runners are
+headless, so no GUI is clicked through there: the Windows smoke installs the
+package silently and checks that the application process starts and stays
+alive, and the Linux smoke does the same under Xvfb. Remaining Windows
+limitations are recorded in [docs/technical-debt.md](docs/technical-debt.md).
 
 ## Screenshots
 
@@ -103,16 +106,18 @@ _The diff view: the exact lines a plan would restore, before anything is written
 - [Usage guide](docs/usage.md) — projects, monitoring, recovery and review screens.
 - All packages: [github.com/akiremitci/agentundo/releases](https://github.com/akiremitci/agentundo/releases)
 
-Direct downloads for `0.1.0-alpha` (each has a matching `.sha256` asset):
+Direct downloads for `0.1.0-alpha.1` (each has a matching `.sha256` asset):
 
 | Platform | Package |
 | --- | --- |
-| macOS Apple Silicon | [AgentUndo_0.1.0-alpha_aarch64.dmg](https://github.com/akiremitci/agentundo/releases/download/v0.1.0-alpha/AgentUndo_0.1.0-alpha_aarch64.dmg) |
-| macOS Intel | [AgentUndo_0.1.0-alpha_macos_x86_64.dmg](https://github.com/akiremitci/agentundo/releases/download/v0.1.0-alpha/AgentUndo_0.1.0-alpha_macos_x86_64.dmg) |
-| Linux x64 | [.deb](https://github.com/akiremitci/agentundo/releases/download/v0.1.0-alpha/AgentUndo_0.1.0-alpha_linux_x86_64.deb) · [.AppImage](https://github.com/akiremitci/agentundo/releases/download/v0.1.0-alpha/AgentUndo_0.1.0-alpha_linux_x86_64.AppImage) |
-| Linux ARM64 | [.deb](https://github.com/akiremitci/agentundo/releases/download/v0.1.0-alpha/AgentUndo_0.1.0-alpha_linux_aarch64.deb) · [.AppImage](https://github.com/akiremitci/agentundo/releases/download/v0.1.0-alpha/AgentUndo_0.1.0-alpha_linux_aarch64.AppImage) |
+| macOS Apple Silicon | [AgentUndo_0.1.0-alpha.1_macos_aarch64.dmg](https://github.com/akiremitci/agentundo/releases/download/v0.1.0-alpha.1/AgentUndo_0.1.0-alpha.1_macos_aarch64.dmg) |
+| macOS Intel | [AgentUndo_0.1.0-alpha.1_macos_x86_64.dmg](https://github.com/akiremitci/agentundo/releases/download/v0.1.0-alpha.1/AgentUndo_0.1.0-alpha.1_macos_x86_64.dmg) |
+| Windows x64 | [.exe](https://github.com/akiremitci/agentundo/releases/download/v0.1.0-alpha.1/AgentUndo_0.1.0-alpha.1_windows_x86_64.exe) · [.msi](https://github.com/akiremitci/agentundo/releases/download/v0.1.0-alpha.1/AgentUndo_0.1.0-alpha.1_windows_x86_64.msi) |
+| Windows ARM64 | [.exe](https://github.com/akiremitci/agentundo/releases/download/v0.1.0-alpha.1/AgentUndo_0.1.0-alpha.1_windows_aarch64.exe) · [.msi](https://github.com/akiremitci/agentundo/releases/download/v0.1.0-alpha.1/AgentUndo_0.1.0-alpha.1_windows_aarch64.msi) |
+| Linux x64 | [.deb](https://github.com/akiremitci/agentundo/releases/download/v0.1.0-alpha.1/AgentUndo_0.1.0-alpha.1_linux_x86_64.deb) · [.AppImage](https://github.com/akiremitci/agentundo/releases/download/v0.1.0-alpha.1/AgentUndo_0.1.0-alpha.1_linux_x86_64.AppImage) |
+| Linux ARM64 | [.deb](https://github.com/akiremitci/agentundo/releases/download/v0.1.0-alpha.1/AgentUndo_0.1.0-alpha.1_linux_aarch64.deb) · [.AppImage](https://github.com/akiremitci/agentundo/releases/download/v0.1.0-alpha.1/AgentUndo_0.1.0-alpha.1_linux_aarch64.AppImage) |
 
-The application is currently at `0.1.0-alpha`. See [CHANGELOG.md](CHANGELOG.md)
+The application is currently at `0.1.0-alpha.1`. See [CHANGELOG.md](CHANGELOG.md)
 for the exact state of each feature.
 
 ## Privacy and local-first principle

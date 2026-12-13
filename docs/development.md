@@ -68,7 +68,7 @@ Notes:
   exact versions above come from `Cargo.lock` and `ui/package-lock.json`.
 - `rusqlite` is built with the `bundled` feature, so SQLite itself is compiled
   into the binary and no system SQLite installation is required.
-- The workspace version is `0.1.0-alpha` (root `Cargo.toml`,
+- The workspace version is `0.1.0-alpha.1` (root `Cargo.toml`,
   `[workspace.package]`).
 
 ## 2. Architecture and layers

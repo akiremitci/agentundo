@@ -12,13 +12,13 @@ on:
   push:
     tags:
       - "v*"
-  # Manual run for an existing tag (used here for v0.1.0-alpha).
+  # Manual run for an existing tag (used for the first patch pre-release).
   workflow_dispatch:
     inputs:
       tag:
         description: "Existing release tag to build and attach packages to"
         required: true
-        default: "v0.1.0-alpha"
+        default: "v0.1.0-alpha.1"
       build_ref:
         description: "Optional git ref to build instead of the tag (e.g. main for a verification run)"
         required: false
@@ -43,8 +43,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # macOS Apple Silicon. Native build; the existing v0.1.0-alpha DMG is
-          # canonical, so this job verifies the build but does not re-upload it.
+          # macOS Apple Silicon, native build. Uploaded with the other packages
+          # so every release carries all six platform downloads.
           - slug: macos-arm64
             name: macOS ARM64 (DMG)
             os: macos-latest
@@ -52,7 +52,7 @@ jobs:
             bundles: dmg
             pkg_os: macos
             pkg_arch: aarch64
-            upload: "false"
+            upload: "true"
           # macOS Intel x64, cross-compiled from the ARM64 runner (no free
           # hosted Intel macOS runner is guaranteed to exist).
           - slug: macos-x64
@@ -235,15 +235,40 @@ jobs:
             wait "$pid" 2>/dev/null; echo "app exited early under xvfb"; exit 1
           fi
 
+      # Best-effort install and launch smoke test on Windows. A hosted runner
+      # has no interactive desktop, so the process is only observed for a few
+      # seconds after a silent install; a failure is recorded, never treated as
+      # a package failure.
+      - name: Launch smoke test (Windows, best effort)
+        if: runner.os == 'Windows'
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $installer = Get-ChildItem dist/*.exe | Select-Object -First 1
+          $dir = Join-Path $env:RUNNER_TEMP "AgentUndoSmoke"
+          Start-Process -FilePath $installer.FullName -ArgumentList "/S", "/D=$dir" -Wait
+          $exe = Join-Path $dir "AgentUndo.exe"
+          if (-not (Test-Path $exe)) { throw "installed executable not found at $exe" }
+          $proc = Start-Process -FilePath $exe -PassThru
+          Start-Sleep -Seconds 10
+          if ($proc.HasExited) { throw "app exited early with code $($proc.ExitCode)" }
+          Stop-Process -Id $proc.Id -Force
+          "app stayed alive for 10s after a silent install - smoke OK"
+
       - name: Record verification status
         run: |
+          case "${{ runner.os }}" in
+            Linux)   SMOKE="attempted under xvfb (see step)" ;;
+            Windows) SMOKE="attempted after a silent install (see step)" ;;
+            *)       SMOKE="not launched (headless macOS runner)" ;;
+          esac
           {
             echo "## ${{ matrix.name }}"
             echo ""
             echo "- Build: success"
             echo "- Rust tests: passed (\`cargo test --workspace --no-fail-fast\`)"
             echo "- UI tests: passed (vitest)"
-            echo "- Runtime launch smoke: ${{ runner.os == 'Linux' && 'attempted under xvfb (see step)' || 'not launched (headless runner)' }}"
+            echo "- Runtime launch smoke: $SMOKE"
             echo "- Signing: ad-hoc / unsigned (no paid certificate)"
             echo ""
             echo "Packages:"
@@ -268,7 +293,10 @@ jobs:
   attach:
     name: Attach packages to release
     needs: build
-    if: always() && !cancelled() && github.event.inputs.dry_run != 'true'
+    # Packages are only published when every build job passed: each one runs the
+    # full Rust and UI suites first. A failed or cancelled matrix stops the
+    # attach instead of shipping a partial or unverified set.
+    if: needs.build.result == 'success' && github.event.inputs.dry_run != 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Download built packages
@@ -290,6 +318,5 @@ jobs:
           fi
           echo "Attaching to release $TAG:"
           ls -1 dist
-          # --clobber only replaces our own same-named assets on re-runs; the
-          # existing macOS ARM64 DMG is never among these files.
+          # --clobber only replaces same-named assets on a re-run of this tag.
           gh release upload "$TAG" dist/* --clobber --repo "$GITHUB_REPOSITORY"

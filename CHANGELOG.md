@@ -393,9 +393,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - AI provider usage is optional; the recovery and standards features work
   without any AI model or provider configured.
 
-## [0.1.0-alpha] - Unreleased
+## [0.1.0-alpha.1] - 2026-12-13
 
-Initial alpha milestone. Not yet released.
+First patch pre-release: the Windows recovery surface now runs green on real
+Windows x64 and ARM64 runners, so Windows packages are published.
 
-[Unreleased]: https://github.com/akiremitci/agentundo/compare/v0.1.0-alpha...HEAD
+### Fixed
+
+- Windows publishes now go through the native rename (`NtSetInformationFile`).
+  The Win32 `SetFileInformationByHandle(FileRenameInfo)` wrapper rejects a
+  non-NULL `RootDirectory` with `ERROR_INVALID_PARAMETER`, so every anchored
+  publish of an undo, redo or improvement failed with os error 87 while the
+  rename stayed pinned to a verified parent handle.
+- Handle-relative opens on Windows ask for `SYNCHRONIZE` (required by
+  `FILE_SYNCHRONOUS_IO_NONALERT`) and `FILE_READ_ATTRIBUTES` (required by
+  `GetFileInformationByHandle`). Without them every create, read and delete
+  failed with `ERROR_INVALID_PARAMETER` or `ERROR_ACCESS_DENIED`.
+- `STATUS_DELETE_PENDING` is no longer folded into `ERROR_ACCESS_DENIED`, so a
+  name that is unlinked but still held open is a completed delete rather than an
+  unverifiable failure.
+- Windows can prove that a project lock is held by the running process; a
+  foreign pid stays unknown and the age fallback decides, as documented.
+- Test fixtures no longer hard-code POSIX paths or embed raw Windows paths in
+  JSON lines, and host-specific expectations (stale-lock wording, directory
+  retarget preconditions) are stated per platform instead of assumed.
+
+### Changed
+
+- CI permanently runs the Rust and UI suites on `windows-latest` (x64) and
+  `windows-11-arm` in addition to macOS and Linux.
+- The release workflow uploads all six platform packages (including the macOS
+  Apple Silicon DMG) and attaches them to the release only when every build and
+  test job passed. Windows and Linux packages get a best-effort install/launch
+  smoke test on the runner.
+
+## [0.1.0-alpha] - 2026-12-12
+
+Initial alpha milestone.
+
+[Unreleased]: https://github.com/akiremitci/agentundo/compare/v0.1.0-alpha.1...HEAD
+[0.1.0-alpha.1]: https://github.com/akiremitci/agentundo/releases/tag/v0.1.0-alpha.1
 [0.1.0-alpha]: https://github.com/akiremitci/agentundo/releases/tag/v0.1.0-alpha

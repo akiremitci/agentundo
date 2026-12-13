@@ -21,7 +21,7 @@ dependencies = [
 
 [[package]]
 name = "agentundo-ai"
-version = "0.1.0-alpha"
+version = "0.1.0-alpha.1"
 dependencies = [
  "agentundo-core",
  "agentundo-diff",
@@ -46,7 +46,7 @@ dependencies = [
 
 [[package]]
 name = "agentundo-app"
-version = "0.1.0-alpha"
+version = "0.1.0-alpha.1"
 dependencies = [
  "agentundo-ai",
  "agentundo-core",
@@ -67,7 +67,7 @@ dependencies = [
 
 [[package]]
 name = "agentundo-cli"
-version = "0.1.0-alpha"
+version = "0.1.0-alpha.1"
 dependencies = [
  "agentundo-core",
  "agentundo-recovery",
@@ -79,7 +79,7 @@ dependencies = [
 
 [[package]]
 name = "agentundo-core"
-version = "0.1.0-alpha"
+version = "0.1.0-alpha.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -98,7 +98,7 @@ dependencies = [
 
 [[package]]
 name = "agentundo-integrations"
-version = "0.1.0-alpha"
+version = "0.1.0-alpha.1"
 dependencies = [
  "agentundo-core",
  "rusqlite",
@@ -125,7 +125,7 @@ dependencies = [
 
 [[package]]
 name = "agentundo-storage"
-version = "0.1.0-alpha"
+version = "0.1.0-alpha.1"
 dependencies = [
  "agentundo-core",
  "agentundo-diff",

@@ -10,19 +10,19 @@ resolver = "2"
 members = ["crates/core", "crates/storage", "crates/diff", "crates/recovery", "crates/ai", "crates/integrations", "crates/cli", "src-tauri"]
 
 [workspace.package]
-version = "0.1.0-alpha"
+version = "0.1.0-alpha.1"
 edition = "2021"
 license = "Apache-2.0"
 authors = ["Ahmet Kiremitci"]
 repository = "https://github.com/akiremitci/agentundo"
 
 [workspace.dependencies]
-agentundo-core = { path = "crates/core", version = "0.1.0-alpha" }
-agentundo-storage = { path = "crates/storage", version = "0.1.0-alpha" }
+agentundo-core = { path = "crates/core", version = "0.1.0-alpha.1" }
+agentundo-storage = { path = "crates/storage", version = "0.1.0-alpha.1" }
 agentundo-diff = { path = "crates/diff", version = "0.1.0" }
 agentundo-recovery = { path = "crates/recovery", version = "0.1.0" }
-agentundo-ai = { path = "crates/ai", version = "0.1.0-alpha" }
-agentundo-integrations = { path = "crates/integrations", version = "0.1.0-alpha" }
+agentundo-ai = { path = "crates/ai", version = "0.1.0-alpha.1" }
+agentundo-integrations = { path = "crates/integrations", version = "0.1.0-alpha.1" }
 thiserror = "1"
 sha2 = "0.10"
 rusqlite = { version = "0.42", features = ["bundled"] }

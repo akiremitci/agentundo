@@ -27,7 +27,7 @@ the issue is being resolved.
 
 ## Supported versions
 
-During the `0.1.0-alpha` phase, security fixes are applied to the latest
+During the `0.1.0-alpha.1` phase, security fixes are applied to the latest
 state of the `main` branch only.
 
 ## Security principles

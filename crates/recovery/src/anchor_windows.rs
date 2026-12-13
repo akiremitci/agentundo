@@ -1074,19 +1074,28 @@ fn rename_into(file: &File, parent: &File, leaf: &OsStr) -> io::Result<()> {
 
     // The `FileName` field is declared as a one element array at the end of
     // `FILE_RENAME_INFO`; the allocated buffer is longer so the whole name fits.
-    let mut buffer = vec![0u8; size];
-    let info = buffer.as_mut_ptr() as *mut FILE_RENAME_INFO;
+    //
+    // The buffer is allocated as `u64` words so the structure starts at the
+    // alignment `FILE_RENAME_INFO` requires (a `Vec<u8>` is only byte aligned),
+    // and the name is copied through the byte view of that allocation instead of
+    // through the one element array, so nothing is written out of bounds of a
+    // typed place.
+    let words = size.div_ceil(size_of::<u64>());
+    let mut buffer = vec![0u64; words];
+    let base = buffer.as_mut_ptr() as *mut u8;
+    let info = base as *mut FILE_RENAME_INFO;
+    let name_offset = core::mem::offset_of!(FILE_RENAME_INFO, FileName);
     unsafe {
         (*info).Anonymous.ReplaceIfExists = 1;
         (*info).RootDirectory = parent.as_raw_handle() as HANDLE;
         (*info).FileNameLength = u32::try_from(name_bytes)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "file name is too long"))?;
-        std::ptr::copy_nonoverlapping(name.as_ptr(), (*info).FileName.as_mut_ptr(), name.len());
+        std::ptr::copy_nonoverlapping(name.as_ptr(), base.add(name_offset) as *mut u16, name.len());
         let mut status_block: IO_STATUS_BLOCK = std::mem::zeroed();
         let status = NtSetInformationFile(
             file.as_raw_handle() as HANDLE,
             &mut status_block,
-            buffer.as_ptr() as *const core::ffi::c_void,
+            base as *const core::ffi::c_void,
             size_u32,
             FILE_RENAME_INFORMATION,
         );
