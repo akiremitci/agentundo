@@ -2636,7 +2636,7 @@ mod tests {
         )
         .expect("applies the undo");
 
-        assert_eq!(outcome.result, "applied");
+        assert_eq!(outcome.result, "applied", "{}", outcome.message);
         assert_eq!(
             outcome.file_results.get("src/a.rs").map(String::as_str),
             Some("applied")
@@ -2789,7 +2789,7 @@ mod tests {
         )
         .expect("applies the resolved undo");
 
-        assert_eq!(outcome.result, "applied");
+        assert_eq!(outcome.result, "applied", "{}", outcome.message);
         assert_eq!(
             outcome.file_results.get("src/a.rs").map(String::as_str),
             Some("applied")
@@ -2855,7 +2855,7 @@ mod tests {
             ),
         )
         .expect("applies the undo");
-        assert_eq!(undo_outcome.result, "applied");
+        assert_eq!(undo_outcome.result, "applied", "{}", undo_outcome.message);
         assert_eq!(fixture.read("src/a.rs"), b"version one\n".to_vec());
 
         let redo_plan = plan_for(

@@ -2537,7 +2537,12 @@ mod tests {
                 },
             )
             .expect("apply");
-        assert_eq!(outcome.result, agentundo_recovery::ApplyResult::Applied);
+        assert_eq!(
+            outcome.result,
+            agentundo_recovery::ApplyResult::Applied,
+            "{}",
+            outcome.message
+        );
         assert_eq!(
             fs::read_to_string(fixture.root.join("src/a.rs")).expect("read"),
             IMPROVED
@@ -2589,7 +2594,12 @@ mod tests {
                 },
             )
             .expect("undo");
-        assert_eq!(undone.result, agentundo_recovery::ApplyResult::Applied);
+        assert_eq!(
+            undone.result,
+            agentundo_recovery::ApplyResult::Applied,
+            "{}",
+            undone.message
+        );
         assert_eq!(
             fs::read_to_string(fixture.root.join("src/a.rs")).expect("read"),
             CONTENT
@@ -2609,7 +2619,12 @@ mod tests {
                 },
             )
             .expect("redo");
-        assert_eq!(redone.result, agentundo_recovery::ApplyResult::Applied);
+        assert_eq!(
+            redone.result,
+            agentundo_recovery::ApplyResult::Applied,
+            "{}",
+            redone.message
+        );
         assert_eq!(
             fs::read_to_string(fixture.root.join("src/a.rs")).expect("read"),
             IMPROVED
@@ -2753,7 +2768,12 @@ mod tests {
                 },
             )
             .expect("apply");
-        assert_eq!(outcome.result, agentundo_recovery::ApplyResult::Applied);
+        assert_eq!(
+            outcome.result,
+            agentundo_recovery::ApplyResult::Applied,
+            "{}",
+            outcome.message
+        );
         assert_eq!(
             fs::read(fixture.root.join("src/a.rs")).expect("read"),
             IMPROVED.as_bytes()

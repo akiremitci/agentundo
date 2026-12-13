@@ -1251,6 +1251,71 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
     }
 
+    /// A successful atomic write publishes the new content over an existing
+    /// file through the handle-relative rename.
+    ///
+    /// Windows had no successful-write coverage before this test: every case
+    /// either refused the operation or only created a staged temporary file, so
+    /// the publish path (`NtCreateFile` create plus
+    /// `SetFileInformationByHandle(FileRenameInfo)`) was never exercised.
+    #[test]
+    fn a_successful_overwrite_publishes_the_new_content() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let project = temp.path().join("project");
+        let src = project.join("src");
+        fs::create_dir_all(&src).expect("creates the source directory");
+        let path = src.join("app.txt");
+        fs::write(&path, b"before").expect("writes the original content");
+
+        let anchor = AnchoredRoot::open(&project, true).expect("opens the root");
+        let destination = ContentHash::from_bytes(b"before");
+        let staged = ContentHash::from_bytes(b"after");
+        anchor
+            .atomic_write(
+                Path::new("src/app.txt"),
+                b"after",
+                Some(&staged),
+                DestinationState::Hash(&destination),
+                None,
+                TEST_LIMIT,
+            )
+            .expect("publishes the new content");
+
+        assert_eq!(fs::read(&path).expect("reads"), b"after".to_vec());
+        assert!(
+            temp_entries(&src).is_empty(),
+            "a published write must not leave a temporary file behind"
+        );
+    }
+
+    /// A successful atomic write creates a file that did not exist.
+    #[test]
+    fn a_successful_create_publishes_a_new_file() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let project = temp.path().join("project");
+        let src = project.join("src");
+        fs::create_dir_all(&src).expect("creates the source directory");
+
+        let anchor = AnchoredRoot::open(&project, true).expect("opens the root");
+        let staged = ContentHash::from_bytes(b"created");
+        anchor
+            .atomic_write(
+                Path::new("src/new.txt"),
+                b"created",
+                Some(&staged),
+                DestinationState::Absent,
+                None,
+                TEST_LIMIT,
+            )
+            .expect("publishes the new file");
+
+        assert_eq!(
+            fs::read(src.join("new.txt")).expect("reads"),
+            b"created".to_vec()
+        );
+        assert!(temp_entries(&src).is_empty());
+    }
+
     /// Creates `project/src/app.txt` with `bytes` and opens the anchored root.
     fn delete_fixture(temp: &Path, bytes: &[u8]) -> (AnchoredRoot, PathBuf) {
         let project = temp.join("project");
