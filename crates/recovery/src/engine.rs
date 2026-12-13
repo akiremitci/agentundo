@@ -2547,6 +2547,9 @@ fn report_unverifiable(path: &str, error: &std::io::Error, report: &mut Rollback
 /// restores the previous content and bits in every case.
 fn post_publish_error(path: &str, error: fs_ops::AtomicWriteError) -> RecoveryError {
     match error {
+        // Windows has no POSIX bits to apply after the rename, so this phase
+        // does not exist there and the variant is not compiled.
+        #[cfg(unix)]
         fs_ops::AtomicWriteError::ModeNotApplied(source) => RecoveryError::PermissionError {
             message: format!(
                 "{path} was written but its permission bits could not be applied: {source}"
@@ -2669,6 +2672,7 @@ mod tests {
     /// The post-rename failures must be reported by phase: a chmod failure is a
     /// permission error, a failed durability fsync is a plain failure. The
     /// caller journals the applied change for both, so the batch rollback runs.
+    #[cfg(unix)]
     #[test]
     fn a_post_rename_failure_is_reported_by_phase() {
         let mode_error = post_publish_error(
@@ -2690,7 +2694,12 @@ mod tests {
             matches!(durability_error, RecoveryError::Failed { .. }),
             "{durability_error}"
         );
+    }
 
+    /// A published-but-unstable write is a failure on every platform, and only
+    /// a failure before the rename is reported as an untouched destination.
+    #[test]
+    fn a_published_write_that_is_not_stable_is_a_failure() {
         let unstable_error = post_publish_error(
             "src/app.txt",
             fs_ops::AtomicWriteError::NotStable(std::io::Error::from(std::io::ErrorKind::Other)),
